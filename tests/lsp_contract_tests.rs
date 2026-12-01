@@ -4,8 +4,9 @@
 //! interchangeable components must satisfy identical contracts without side effects or unexpected exceptions.
 
 use anyhow::Result;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use dvd_ripper::AppContainer;
@@ -16,159 +17,28 @@ use dvd_ripper::api::{
 use dvd_ripper::application::dump_iso::{DumpIsoRequest, DumpIsoUseCase};
 use dvd_ripper::application::probe_disc::ProbeDiscUseCase;
 use dvd_ripper::application::rip_tv_batch::{RipTvBatchRequest, RipTvBatchUseCase};
-use dvd_ripper::domain::entities::disc::{
-    Chapter, DvdTitleInfo, TitleStreamDetails, TvEpisodeInfo,
-};
-use dvd_ripper::domain::entities::error::DvdError;
+use dvd_ripper::domain::entities::disc::{DvdTitleInfo, TvEpisodeInfo};
 use dvd_ripper::domain::entities::job::RipRecord;
 use dvd_ripper::domain::entities::media::{FilmMetadata, SearchCandidate, TvEpisodeMetadata};
-use dvd_ripper::domain::ports::iso_archiver::IsoArchiver;
-use dvd_ripper::domain::ports::media_probe::StreamProber;
 use dvd_ripper::domain::ports::metadata::{
     DiscFingerprintRepository, MetadataProvider, TvSeriesMetadataProvider,
 };
-use dvd_ripper::domain::ports::notification::{NotificationEvent, Notifier};
 use dvd_ripper::domain::ports::optical_drive::TrayController;
 use dvd_ripper::domain::ports::post_processor::{PostProcessContext, PostProcessor};
 use dvd_ripper::domain::ports::queue::{BoxSetRecord, BoxSetRepository};
 use dvd_ripper::domain::ports::storage::{DiskSpaceGuard, HistoryRepository};
-use dvd_ripper::domain::ports::testing::VirtualOpticalDrive;
-use dvd_ripper::domain::ports::transcoder::{ProgressObserver, TranscodeJob, Transcoder};
+use dvd_ripper::domain::ports::testing::{
+    FixedDiskSpaceGuard, InMemoryHistoryRepository, MockIsoArchiver, MockMetadataProvider,
+    MockStreamProber, MockTranscoder, MockTrayController, MockTvSeriesMetadataProvider,
+    RecordingNotifier, TestTempDir, VirtualOpticalDrive,
+};
+use dvd_ripper::domain::ports::transcoder::{TranscodeJob, Transcoder};
 use dvd_ripper::infrastructure::optical::SystemTrayController;
 use dvd_ripper::infrastructure::post_processors::{
     ArtworkPostProcessor, ChecksumPostProcessor, NfoPostProcessor, PostProcessingPipeline,
     TrayEjectPostProcessor,
 };
 use dvd_ripper::infrastructure::storage::{JsonHistoryRepository, SystemDiskSpaceGuard};
-use std::collections::HashMap;
-
-// -----------------------------------------------------------------------------
-// In-Memory Test Doubles (Mocks) for LSP Substitution Testing
-// -----------------------------------------------------------------------------
-
-#[derive(Default)]
-struct InMemoryHistoryRepository {
-    records: Mutex<Vec<RipRecord>>,
-}
-
-impl HistoryRepository for InMemoryHistoryRepository {
-    fn load_history(&self, _custom_path: Option<&Path>) -> Vec<RipRecord> {
-        self.records.lock().unwrap().clone()
-    }
-
-    fn append_record(&self, record: &RipRecord, _custom_path: Option<&Path>) -> Result<()> {
-        self.records.lock().unwrap().insert(0, record.clone());
-        Ok(())
-    }
-
-    fn clear_history(&self, _custom_path: Option<&Path>) -> Result<()> {
-        self.records.lock().unwrap().clear();
-        Ok(())
-    }
-}
-
-struct StaticDiskSpaceGuard {
-    free_gb: u64,
-}
-
-impl DiskSpaceGuard for StaticDiskSpaceGuard {
-    fn check_free_space(&self, path: &Path, min_free_gb: u64) -> Result<()> {
-        if self.free_gb < min_free_gb {
-            Err(DvdError::InsufficientDiskSpace {
-                available_gb: self.free_gb as f64,
-                required_gb: min_free_gb,
-                path: path.to_string_lossy().to_string(),
-            }
-            .into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[derive(Default)]
-struct MockTrayController {
-    ejected_drives: Mutex<Vec<PathBuf>>,
-    closed_drives: Mutex<Vec<PathBuf>>,
-    spindown_drives: Mutex<Vec<PathBuf>>,
-}
-
-impl TrayController for MockTrayController {
-    fn eject_tray(&self, drive_path: &Path) -> Result<()> {
-        self.ejected_drives
-            .lock()
-            .unwrap()
-            .push(drive_path.to_path_buf());
-        Ok(())
-    }
-
-    fn close_tray(&self, drive_path: &Path) -> Result<()> {
-        self.closed_drives
-            .lock()
-            .unwrap()
-            .push(drive_path.to_path_buf());
-        Ok(())
-    }
-
-    fn spindown(&self, drive_path: &Path) -> Result<()> {
-        self.spindown_drives
-            .lock()
-            .unwrap()
-            .push(drive_path.to_path_buf());
-        Ok(())
-    }
-}
-
-struct MockCancellableTranscoder;
-
-impl Transcoder for MockCancellableTranscoder {
-    fn transcode(
-        &self,
-        _job: &TranscodeJob,
-        _observer: Option<&dyn ProgressObserver>,
-        cancel_flag: Option<Arc<AtomicBool>>,
-    ) -> Result<()> {
-        if let Some(flag) = cancel_flag
-            && flag.load(Ordering::SeqCst)
-        {
-            return Err(anyhow::anyhow!("Operation cancelled"));
-        }
-        Ok(())
-    }
-}
-
-struct MockMetadataProvider {
-    candidates: Vec<SearchCandidate>,
-    details: Option<FilmMetadata>,
-}
-
-impl MetadataProvider for MockMetadataProvider {
-    fn search(&self, _query: &str) -> Result<Vec<SearchCandidate>> {
-        Ok(self.candidates.clone())
-    }
-
-    fn get_details_by_id(&self, _id: &str) -> Result<Option<FilmMetadata>> {
-        Ok(self.details.clone())
-    }
-
-    fn get_details_by_title_and_year(
-        &self,
-        _title: &str,
-        _year: Option<u32>,
-    ) -> Result<Option<FilmMetadata>> {
-        Ok(self.details.clone())
-    }
-}
-
-struct MockTvSeriesMetadataProvider {
-    episodes: Vec<TvEpisodeMetadata>,
-}
-
-impl TvSeriesMetadataProvider for MockTvSeriesMetadataProvider {
-    fn fetch_episodes(&self, _series_name: &str) -> Result<Vec<TvEpisodeMetadata>> {
-        Ok(self.episodes.clone())
-    }
-}
 
 // -----------------------------------------------------------------------------
 // LSP Contract Verification Harnesses
@@ -224,24 +94,21 @@ fn verify_disk_space_guard_contract<G: DiskSpaceGuard>(
 #[test]
 fn test_lsp_history_repository_substitutability() {
     // A) Mock Implementation Subtyping Check
-    let in_memory_repo = InMemoryHistoryRepository::default();
+    let in_memory_repo = InMemoryHistoryRepository::new();
     verify_history_repository_contract(&in_memory_repo, None);
 
     // B) Real JSON Storage Adapter Subtyping Check
-    let temp_dir = std::env::temp_dir().join(format!("lsp_history_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&temp_dir);
-    let test_json_path = temp_dir.join("test_history.json");
+    let temp_dir = TestTempDir::new("lsp_history");
+    let test_json_path = temp_dir.path().join("test_history.json");
 
     let json_repo = JsonHistoryRepository::new();
     verify_history_repository_contract(&json_repo, Some(&test_json_path));
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn test_lsp_disk_space_guard_substitutability() {
     // A) Mock Implementation Subtyping Check (Static 50 GB)
-    let static_guard = StaticDiskSpaceGuard { free_gb: 50 };
+    let static_guard = FixedDiskSpaceGuard::new(50);
     verify_disk_space_guard_contract(&static_guard, Path::new("C:\\"), 10, 100);
 
     // B) Real System OS Adapter Subtyping Check
@@ -251,19 +118,13 @@ fn test_lsp_disk_space_guard_substitutability() {
 
 #[test]
 fn test_lsp_tray_controller_substitutability() {
-    let mock_tray = MockTrayController::default();
+    let mock_tray = MockTrayController::new();
     let drive_path = Path::new("D:\\");
     assert!(mock_tray.eject_tray(drive_path).is_ok());
     assert!(mock_tray.close_tray(drive_path).is_ok());
     assert!(mock_tray.spindown(drive_path).is_ok());
-    assert_eq!(
-        *mock_tray.ejected_drives.lock().unwrap(),
-        vec![drive_path.to_path_buf()]
-    );
-    assert_eq!(
-        *mock_tray.closed_drives.lock().unwrap(),
-        vec![drive_path.to_path_buf()]
-    );
+    assert_eq!(mock_tray.ejected_drives(), vec![drive_path.to_path_buf()]);
+    assert_eq!(mock_tray.closed_drives(), vec![drive_path.to_path_buf()]);
 
     // SystemTrayController gracefully handles invalid/test drive identifiers without crashing
     let system_tray = SystemTrayController::new();
@@ -275,7 +136,7 @@ fn test_lsp_tray_controller_substitutability() {
 
 #[test]
 fn test_lsp_transcoder_cooperative_cancellation_contract() {
-    let transcoder = MockCancellableTranscoder;
+    let transcoder = MockTranscoder::new();
     let cancel_flag = Arc::new(AtomicBool::new(true));
 
     let src = PathBuf::from("D:\\");
@@ -535,57 +396,6 @@ impl DiscFingerprintRepository for InMemoryFingerprintRepo {
 }
 
 #[derive(Default)]
-struct NoopNotifier;
-
-impl Notifier for NoopNotifier {
-    fn send(&self, _event: &NotificationEvent) -> Result<()> {
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct MockIsoArchiver {
-    calls: Mutex<Vec<(PathBuf, PathBuf, Option<String>)>>,
-}
-
-impl IsoArchiver for MockIsoArchiver {
-    fn dump_disc_to_iso(
-        &self,
-        source_dvd: &Path,
-        output_path: &Path,
-        volume_label: Option<&str>,
-        _observer: Option<&dyn ProgressObserver>,
-        _cancel_flag: Option<Arc<AtomicBool>>,
-    ) -> Result<u64> {
-        self.calls.lock().unwrap().push((
-            source_dvd.to_path_buf(),
-            output_path.to_path_buf(),
-            volume_label.map(str::to_string),
-        ));
-        Ok(4_700_000_000)
-    }
-}
-
-struct MockStreamProber {
-    chapters: Vec<Chapter>,
-}
-
-impl StreamProber for MockStreamProber {
-    fn probe_titles(&self, _dvd_path: &Path) -> Vec<DvdTitleInfo> {
-        vec![]
-    }
-
-    fn probe_stream_details(&self, _dvd_path: &Path, title_num: u32) -> TitleStreamDetails {
-        TitleStreamDetails {
-            title_num,
-            duration_secs: self.chapters.iter().map(|c| c.duration_secs()).sum(),
-            chapters: self.chapters.clone(),
-            ..Default::default()
-        }
-    }
-}
-
-#[derive(Default)]
 struct InMemoryBoxSetRepo {
     episodes: Mutex<HashMap<(String, u32), u32>>,
 }
@@ -669,10 +479,10 @@ fn test_lsp_probe_disc_use_case_pure_mock_optical_drive() {
 
 #[test]
 fn test_lsp_dump_iso_use_case_archiver_substitutability() {
-    let guard = Arc::new(StaticDiskSpaceGuard { free_gb: 100 });
-    let history = Arc::new(InMemoryHistoryRepository::default());
-    let archiver = Arc::new(MockIsoArchiver::default());
-    let notifier = Arc::new(NoopNotifier);
+    let guard = Arc::new(FixedDiskSpaceGuard::new(100));
+    let history = Arc::new(InMemoryHistoryRepository::new());
+    let archiver = Arc::new(MockIsoArchiver::new());
+    let notifier = Arc::new(RecordingNotifier::new());
 
     let use_case =
         DumpIsoUseCase::with_archiver(archiver.clone(), notifier, guard, history.clone());
@@ -686,7 +496,7 @@ fn test_lsp_dump_iso_use_case_archiver_substitutability() {
     let bytes = use_case.execute(&req, None, None).unwrap();
     assert_eq!(bytes, 4_700_000_000);
 
-    let calls = archiver.calls.lock().unwrap();
+    let calls = archiver.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, PathBuf::from("MOCK:\\"));
     assert_eq!(calls[0].1, PathBuf::from("C:\\Out\\TestDisc.iso"));
@@ -696,29 +506,27 @@ fn test_lsp_dump_iso_use_case_archiver_substitutability() {
 
 #[test]
 fn test_lsp_rip_tv_batch_use_case_port_inversion() {
-    let transcoder = Arc::new(MockCancellableTranscoder);
-    let notifier = Arc::new(NoopNotifier);
-    let guard = Arc::new(StaticDiskSpaceGuard { free_gb: 100 });
-    let history = Arc::new(InMemoryHistoryRepository::default());
-    let tv_provider = Arc::new(MockTvSeriesMetadataProvider {
-        episodes: vec![
-            TvEpisodeMetadata {
-                season: 2,
-                episode_num: 1,
-                title: "The North Remembers".to_string(),
-                summary: None,
-                runtime_minutes: Some(53),
-            },
-            TvEpisodeMetadata {
-                season: 2,
-                episode_num: 2,
-                title: "The Night Lands".to_string(),
-                summary: None,
-                runtime_minutes: Some(54),
-            },
-        ],
-    });
-    let stream_prober = Arc::new(MockStreamProber { chapters: vec![] });
+    let transcoder = Arc::new(MockTranscoder::new());
+    let notifier = Arc::new(RecordingNotifier::new());
+    let guard = Arc::new(FixedDiskSpaceGuard::new(100));
+    let history = Arc::new(InMemoryHistoryRepository::new());
+    let tv_provider = Arc::new(MockTvSeriesMetadataProvider::new(vec![
+        TvEpisodeMetadata {
+            season: 2,
+            episode_num: 1,
+            title: "The North Remembers".to_string(),
+            summary: None,
+            runtime_minutes: Some(53),
+        },
+        TvEpisodeMetadata {
+            season: 2,
+            episode_num: 2,
+            title: "The Night Lands".to_string(),
+            summary: None,
+            runtime_minutes: Some(54),
+        },
+    ]));
+    let stream_prober = Arc::new(MockStreamProber::new());
     let boxset_repo = Arc::new(InMemoryBoxSetRepo::default());
 
     let use_case = RipTvBatchUseCase::new(transcoder, notifier, guard, history.clone()).with_ports(
@@ -727,8 +535,7 @@ fn test_lsp_rip_tv_batch_use_case_port_inversion() {
         boxset_repo.clone(),
     );
 
-    let temp_dir = std::env::temp_dir().join(format!("lsp_tv_batch_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&temp_dir);
+    let temp_dir = TestTempDir::new("lsp_tv_batch");
 
     let episodes = vec![
         TvEpisodeInfo {
@@ -745,7 +552,7 @@ fn test_lsp_rip_tv_batch_use_case_port_inversion() {
         },
     ];
 
-    let req = RipTvBatchRequest::builder("MOCK:\\", "Game of Thrones", &temp_dir)
+    let req = RipTvBatchRequest::builder("MOCK:\\", "Game of Thrones", temp_dir.path())
         .season(2)
         .start_episode(1)
         .episodes(episodes)
@@ -761,8 +568,6 @@ fn test_lsp_rip_tv_batch_use_case_port_inversion() {
     // BoxSetRepository should have recorded 2 episodes so next episode is 3
     assert_eq!(boxset_repo.get_next_episode("Game of Thrones", 2), 3);
     assert_eq!(history.load_history(None).len(), 2);
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 struct CustomPingEndpoint;

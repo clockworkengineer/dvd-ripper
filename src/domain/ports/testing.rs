@@ -3,17 +3,26 @@
 //! Designed for deterministic unit and integration testing without filesystem I/O,
 //! network sockets, or external FFmpeg subprocesses.
 
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 
-use crate::domain::entities::disc::{DiscCopyProtectionReport, DvdTitleInfo};
-use crate::domain::entities::job::{JobItem, RipRecord};
-use crate::domain::ports::optical_drive::{
-    DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber, TrayOperator,
+use crate::domain::entities::disc::{
+    Chapter, DiscCopyProtectionReport, DvdTitleInfo, TitleStreamDetails,
 };
+use crate::domain::entities::error::DvdError;
+use crate::domain::entities::job::{JobItem, RipRecord};
+use crate::domain::entities::media::{FilmMetadata, SearchCandidate, TvEpisodeMetadata};
+use crate::domain::ports::iso_archiver::IsoArchiver;
+use crate::domain::ports::media_probe::StreamProber;
+use crate::domain::ports::metadata::{MetadataProvider, TvSeriesMetadataProvider};
+use crate::domain::ports::optical_drive::{
+    DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber, TrayController, TrayOperator,
+};
+use crate::domain::ports::transcoder::{TranscodeJob, Transcoder};
 use crate::domain::ports::{
     DiskSpaceGuard, HistoryRepository, NotificationEvent, Notifier, ProgressObserver,
 };
@@ -63,7 +72,7 @@ impl HistoryRepository for InMemoryHistoryRepository {
         self.records
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(record.clone());
+            .insert(0, record.clone());
         Ok(())
     }
 
@@ -167,13 +176,14 @@ impl Default for FixedDiskSpaceGuard {
 }
 
 impl DiskSpaceGuard for FixedDiskSpaceGuard {
-    fn check_free_space(&self, _path: &Path, min_free_gb: u64) -> Result<()> {
+    fn check_free_space(&self, path: &Path, min_free_gb: u64) -> Result<()> {
         if self.available_gb < min_free_gb {
-            return Err(anyhow!(
-                "Insufficient disk space: {} GB available, {} GB required",
-                self.available_gb,
-                min_free_gb
-            ));
+            return Err(DvdError::InsufficientDiskSpace {
+                available_gb: self.available_gb as f64,
+                required_gb: min_free_gb,
+                path: path.to_string_lossy().to_string(),
+            }
+            .into());
         }
         Ok(())
     }
@@ -345,6 +355,7 @@ pub struct VirtualOpticalDrive {
     pub fingerprint: String,
     pub protection: DiscCopyProtectionReport,
     pub eject_count: Arc<AtomicUsize>,
+    pub probe_count: Arc<AtomicUsize>,
 }
 
 impl Default for VirtualOpticalDrive {
@@ -363,6 +374,7 @@ impl VirtualOpticalDrive {
             fingerprint: "virt_disc_fp_001".to_string(),
             protection: DiscCopyProtectionReport::default(),
             eject_count: Arc::new(AtomicUsize::new(0)),
+            probe_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -394,6 +406,11 @@ impl VirtualOpticalDrive {
     pub fn eject_count(&self) -> usize {
         self.eject_count.load(Ordering::SeqCst)
     }
+
+    /// Returns the number of times `probe_titles()` was invoked.
+    pub fn probe_count(&self) -> usize {
+        self.probe_count.load(Ordering::SeqCst)
+    }
 }
 
 impl DriveIdentity for VirtualOpticalDrive {
@@ -412,6 +429,7 @@ impl DriveIdentity for VirtualOpticalDrive {
 
 impl TitleProber for VirtualOpticalDrive {
     fn probe_titles(&self) -> Vec<DvdTitleInfo> {
+        self.probe_count.fetch_add(1, Ordering::SeqCst);
         self.titles.clone()
     }
 }
@@ -430,6 +448,348 @@ impl TrayOperator for VirtualOpticalDrive {
 }
 
 impl OpticalDrive for VirtualOpticalDrive {}
+
+static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII temporary directory helper that automatically cleans up on drop.
+///
+/// Uses both the process ID and an atomic sequence counter to avoid collisions
+/// when tests execute concurrently.
+#[derive(Debug)]
+pub struct TestTempDir(pub PathBuf);
+
+impl TestTempDir {
+    /// Creates a fresh temporary directory under [`std::env::temp_dir()`].
+    pub fn new(prefix: &str) -> Self {
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "dvd_ripper_test_{}_{}_{}",
+            prefix,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&path);
+        let _ = fs::create_dir_all(&path);
+        Self(path)
+    }
+
+    /// Returns the filesystem path of the temporary directory.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TestTempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Thread-safe [`TrayController`] test double recording eject, close, and spindown calls.
+#[derive(Debug, Default)]
+pub struct MockTrayController {
+    ejected_drives: Mutex<Vec<PathBuf>>,
+    closed_drives: Mutex<Vec<PathBuf>>,
+    spindown_drives: Mutex<Vec<PathBuf>>,
+}
+
+impl MockTrayController {
+    /// Creates an empty [`MockTrayController`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all drive paths passed to [`TrayController::eject_tray`].
+    pub fn ejected_drives(&self) -> Vec<PathBuf> {
+        self.ejected_drives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns all drive paths passed to [`TrayController::close_tray`].
+    pub fn closed_drives(&self) -> Vec<PathBuf> {
+        self.closed_drives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns all drive paths passed to [`TrayController::spindown`].
+    pub fn spindown_drives(&self) -> Vec<PathBuf> {
+        self.spindown_drives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns `true` if `eject_tray` was invoked at least once.
+    pub fn was_ejected(&self) -> bool {
+        !self.ejected_drives().is_empty()
+    }
+
+    /// Returns `true` if `close_tray` was invoked at least once.
+    pub fn was_closed(&self) -> bool {
+        !self.closed_drives().is_empty()
+    }
+
+    /// Returns `true` if `spindown` was invoked at least once.
+    pub fn was_spundown(&self) -> bool {
+        !self.spindown_drives().is_empty()
+    }
+}
+
+impl TrayController for MockTrayController {
+    fn eject_tray(&self, drive_path: &Path) -> Result<()> {
+        self.ejected_drives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(drive_path.to_path_buf());
+        Ok(())
+    }
+
+    fn close_tray(&self, drive_path: &Path) -> Result<()> {
+        self.closed_drives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(drive_path.to_path_buf());
+        Ok(())
+    }
+
+    fn spindown(&self, drive_path: &Path) -> Result<()> {
+        self.spindown_drives
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(drive_path.to_path_buf());
+        Ok(())
+    }
+}
+
+/// Thread-safe, configurable [`Transcoder`] test double with cooperative cancellation support.
+#[derive(Debug, Default)]
+pub struct MockTranscoder {
+    calls: Mutex<Vec<String>>,
+    pub should_fail: bool,
+    pub emit_sample_progress: bool,
+}
+
+impl MockTranscoder {
+    /// Creates a succeeding [`MockTranscoder`] that honors `cancel_flag`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`MockTranscoder`] configured to emit synthetic progress/log updates.
+    pub fn with_sample_progress() -> Self {
+        Self {
+            emit_sample_progress: true,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a [`MockTranscoder`] configured to fail on every transcode call.
+    pub fn failing() -> Self {
+        Self {
+            should_fail: true,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the recorded `display_title` of each transcode invocation.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Transcoder for MockTranscoder {
+    fn transcode(
+        &self,
+        job: &TranscodeJob,
+        observer: Option<&dyn ProgressObserver>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<()> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(job.display_title.to_string());
+        if self.emit_sample_progress
+            && let Some(obs) = observer
+        {
+            obs.on_progress(50.0, "60", "2.0x");
+            obs.on_log("Mock transcode step");
+            obs.on_progress(100.0, "60", "2.0x");
+        }
+        if let Some(flag) = cancel_flag
+            && flag.load(Ordering::SeqCst)
+        {
+            return Err(anyhow!("Operation cancelled"));
+        }
+        if self.should_fail {
+            Err(anyhow!("Mock transcode simulated failure"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Configurable [`MetadataProvider`] test double.
+#[derive(Debug, Default, Clone)]
+pub struct MockMetadataProvider {
+    pub candidates: Vec<SearchCandidate>,
+    pub details: Option<FilmMetadata>,
+}
+
+impl MockMetadataProvider {
+    /// Creates an empty [`MockMetadataProvider`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the search candidates returned by `search()`.
+    pub fn with_candidates(mut self, candidates: Vec<SearchCandidate>) -> Self {
+        self.candidates = candidates;
+        self
+    }
+
+    /// Sets the film metadata returned by `get_details_by_id()` and `get_details_by_title_and_year()`.
+    pub fn with_details(mut self, details: FilmMetadata) -> Self {
+        self.details = Some(details);
+        self
+    }
+}
+
+impl MetadataProvider for MockMetadataProvider {
+    fn search(&self, _query: &str) -> Result<Vec<SearchCandidate>> {
+        Ok(self.candidates.clone())
+    }
+
+    fn get_details_by_id(&self, _id: &str) -> Result<Option<FilmMetadata>> {
+        Ok(self.details.clone())
+    }
+
+    fn get_details_by_title_and_year(
+        &self,
+        _title: &str,
+        _year: Option<u32>,
+    ) -> Result<Option<FilmMetadata>> {
+        Ok(self.details.clone())
+    }
+}
+
+/// Configurable [`TvSeriesMetadataProvider`] test double.
+#[derive(Debug, Default, Clone)]
+pub struct MockTvSeriesMetadataProvider {
+    pub episodes: Vec<TvEpisodeMetadata>,
+}
+
+impl MockTvSeriesMetadataProvider {
+    /// Creates a [`MockTvSeriesMetadataProvider`] populated with the given episode catalog.
+    pub fn new(episodes: Vec<TvEpisodeMetadata>) -> Self {
+        Self { episodes }
+    }
+}
+
+impl TvSeriesMetadataProvider for MockTvSeriesMetadataProvider {
+    fn fetch_episodes(&self, _series_name: &str) -> Result<Vec<TvEpisodeMetadata>> {
+        Ok(self.episodes.clone())
+    }
+}
+
+/// Thread-safe [`IsoArchiver`] test double recording archival calls.
+#[derive(Debug)]
+pub struct MockIsoArchiver {
+    calls: Mutex<Vec<(PathBuf, PathBuf, Option<String>)>>,
+    pub reported_bytes: u64,
+}
+
+impl Default for MockIsoArchiver {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            reported_bytes: 4_700_000_000,
+        }
+    }
+}
+
+impl MockIsoArchiver {
+    /// Creates a [`MockIsoArchiver`] reporting a standard 4.7 GB DVD-5 image size.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all `(source_dvd, output_path, volume_label)` tuples recorded so far.
+    pub fn calls(&self) -> Vec<(PathBuf, PathBuf, Option<String>)> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl IsoArchiver for MockIsoArchiver {
+    fn dump_disc_to_iso(
+        &self,
+        source_dvd: &Path,
+        output_path: &Path,
+        volume_label: Option<&str>,
+        observer: Option<&dyn ProgressObserver>,
+        _cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<u64> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((
+            source_dvd.to_path_buf(),
+            output_path.to_path_buf(),
+            volume_label.map(str::to_string),
+        ));
+        if let Some(obs) = observer {
+            obs.on_progress(100.0, "0", "10.0 MB/s");
+        }
+        Ok(self.reported_bytes)
+    }
+}
+
+/// Configurable [`StreamProber`] test double.
+#[derive(Debug, Default, Clone)]
+pub struct MockStreamProber {
+    pub titles: Vec<DvdTitleInfo>,
+    pub chapters: Vec<Chapter>,
+}
+
+impl MockStreamProber {
+    /// Creates an empty [`MockStreamProber`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the titles returned by `probe_titles()`.
+    pub fn with_titles(mut self, titles: Vec<DvdTitleInfo>) -> Self {
+        self.titles = titles;
+        self
+    }
+
+    /// Sets the chapter list returned by `probe_stream_details()`.
+    pub fn with_chapters(mut self, chapters: Vec<Chapter>) -> Self {
+        self.chapters = chapters;
+        self
+    }
+}
+
+impl StreamProber for MockStreamProber {
+    fn probe_titles(&self, _dvd_path: &Path) -> Vec<DvdTitleInfo> {
+        self.titles.clone()
+    }
+
+    fn probe_stream_details(&self, _dvd_path: &Path, title_num: u32) -> TitleStreamDetails {
+        TitleStreamDetails {
+            title_num,
+            duration_secs: self.chapters.iter().map(|c| c.duration_secs()).sum(),
+            chapters: self.chapters.clone(),
+            ..Default::default()
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -512,7 +872,11 @@ mod tests {
         let path = Path::new("C:\\");
         assert!(guard.check_free_space(path, 15).is_ok());
         let err = guard.check_free_space(path, 25).unwrap_err();
-        assert!(err.to_string().contains("Insufficient disk space"));
+        assert!(matches!(
+            err.downcast_ref::<DvdError>(),
+            Some(DvdError::InsufficientDiskSpace { .. })
+        ));
+        assert!(err.to_string().contains("Disk Space Safeguard"));
     }
 
     #[test]

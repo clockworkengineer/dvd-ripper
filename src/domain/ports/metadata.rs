@@ -44,37 +44,26 @@ pub trait DiscFingerprintRepository: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct MockTvSeriesMetadataProvider {
-        episodes: Vec<TvEpisodeMetadata>,
-    }
-
-    impl TvSeriesMetadataProvider for MockTvSeriesMetadataProvider {
-        fn fetch_episodes(&self, _series_name: &str) -> Result<Vec<TvEpisodeMetadata>> {
-            Ok(self.episodes.clone())
-        }
-    }
+    use crate::domain::ports::testing::MockTvSeriesMetadataProvider;
 
     #[test]
     fn test_find_episode_title_match() {
-        let provider = MockTvSeriesMetadataProvider {
-            episodes: vec![
-                TvEpisodeMetadata {
-                    season: 1,
-                    episode_num: 1,
-                    title: "Pilot".to_string(),
-                    summary: None,
-                    runtime_minutes: Some(22),
-                },
-                TvEpisodeMetadata {
-                    season: 1,
-                    episode_num: 2,
-                    title: "Diversity Day".to_string(),
-                    summary: None,
-                    runtime_minutes: Some(22),
-                },
-            ],
-        };
+        let provider = MockTvSeriesMetadataProvider::new(vec![
+            TvEpisodeMetadata {
+                season: 1,
+                episode_num: 1,
+                title: "Pilot".to_string(),
+                summary: None,
+                runtime_minutes: Some(22),
+            },
+            TvEpisodeMetadata {
+                season: 1,
+                episode_num: 2,
+                title: "Diversity Day".to_string(),
+                summary: None,
+                runtime_minutes: Some(22),
+            },
+        ]);
 
         assert_eq!(
             provider.find_episode_title("The Office", 1, 2).unwrap(),

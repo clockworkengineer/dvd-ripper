@@ -1,198 +1,28 @@
 #[cfg(test)]
 #[allow(clippy::module_inception)]
 mod tests {
-    use anyhow::{Result, anyhow};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use crate::application::probe_disc::ProbeDiscUseCase;
     use crate::application::rip_single_title::{RipSingleTitleRequest, RipSingleTitleUseCase};
     use crate::application::rip_tv_batch::{RipTvBatchRequest, RipTvBatchUseCase};
-    use crate::domain::entities::disc::{DiscCopyProtectionReport, DvdTitleInfo, TvEpisodeInfo};
-    use crate::domain::entities::job::RipRecord;
-    use crate::domain::entities::media::{FilmMetadata, SearchCandidate};
-    use crate::domain::ports::metadata::MetadataProvider;
-    use crate::domain::ports::notification::{NotificationEvent, Notifier};
-    use crate::domain::ports::optical_drive::{
-        DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber, TrayOperator,
+    use crate::domain::entities::disc::{DvdTitleInfo, TvEpisodeInfo};
+    use crate::domain::entities::media::FilmMetadata;
+    use crate::domain::ports::testing::{
+        FixedDiskSpaceGuard, InMemoryHistoryRepository, MockMetadataProvider, MockTranscoder,
+        RecordingNotifier, RecordingProgressObserver, TestTempDir, VirtualOpticalDrive,
     };
-    use crate::domain::ports::storage::{DiskSpaceGuard, HistoryRepository};
-    use crate::domain::ports::transcoder::{ProgressObserver, TranscodeJob, Transcoder};
-
-    // --- MOCKS ---
-
-    #[derive(Default)]
-    struct MockTranscoder {
-        pub calls: Arc<Mutex<Vec<String>>>,
-        pub should_fail: bool,
-    }
-
-    impl Transcoder for MockTranscoder {
-        fn transcode(
-            &self,
-            job: &TranscodeJob,
-            observer: Option<&dyn ProgressObserver>,
-            _cancel_flag: Option<Arc<AtomicBool>>,
-        ) -> Result<()> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(job.display_title.to_string());
-            if let Some(obs) = observer {
-                obs.on_progress(50.0, "60", "2.0x");
-                obs.on_log("Mock transcode step");
-                obs.on_progress(100.0, "60", "2.0x");
-            }
-            if self.should_fail {
-                Err(anyhow!("Mock transcode simulated failure"))
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct MockNotifier {
-        pub events: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Notifier for MockNotifier {
-        fn send(&self, event: &NotificationEvent) -> Result<()> {
-            let desc = match event {
-                NotificationEvent::RipStarted { title, .. } => format!("Started: {}", title),
-                NotificationEvent::RipProgress { title, percent } => {
-                    format!("Progress: {} {:.0}%", title, percent)
-                }
-                NotificationEvent::RipSuccess { title, .. } => format!("Success: {}", title),
-                NotificationEvent::RipFailed {
-                    title,
-                    error_message,
-                } => format!("Failed: {} ({})", title, error_message),
-                NotificationEvent::RipCancelled { title } => format!("Cancelled: {}", title),
-            };
-            self.events.lock().unwrap().push(desc);
-            Ok(())
-        }
-    }
-
-    struct MockDiskSpaceGuard {
-        pub allow: bool,
-    }
-
-    impl DiskSpaceGuard for MockDiskSpaceGuard {
-        fn check_free_space(&self, _path: &Path, _min_free_gb: u64) -> Result<()> {
-            if self.allow {
-                Ok(())
-            } else {
-                Err(anyhow!("Mock insufficient free space"))
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct MockHistoryRepository {
-        pub records: Arc<Mutex<Vec<RipRecord>>>,
-    }
-
-    impl HistoryRepository for MockHistoryRepository {
-        fn load_history(&self, _custom_path: Option<&Path>) -> Vec<RipRecord> {
-            self.records.lock().unwrap().clone()
-        }
-
-        fn append_record(&self, record: &RipRecord, _custom_path: Option<&Path>) -> Result<()> {
-            self.records.lock().unwrap().push(record.clone());
-            Ok(())
-        }
-
-        fn clear_history(&self, _custom_path: Option<&Path>) -> Result<()> {
-            self.records.lock().unwrap().clear();
-            Ok(())
-        }
-    }
-
-    struct MockOpticalDrive {
-        pub path: PathBuf,
-        pub label: Option<String>,
-        pub titles: Vec<DvdTitleInfo>,
-        pub probe_count: Arc<AtomicUsize>,
-    }
-
-    impl DriveIdentity for MockOpticalDrive {
-        fn get_path(&self) -> &Path {
-            &self.path
-        }
-        fn read_volume_label(&self) -> Option<String> {
-            self.label.clone()
-        }
-        fn compute_fingerprint(&self) -> String {
-            format!("fp_{}", self.label.as_deref().unwrap_or("unknown"))
-        }
-    }
-
-    impl TitleProber for MockOpticalDrive {
-        fn probe_titles(&self) -> Vec<DvdTitleInfo> {
-            self.probe_count.fetch_add(1, Ordering::SeqCst);
-            self.titles.clone()
-        }
-    }
-
-    impl ProtectionInspector for MockOpticalDrive {
-        fn inspect_protection(&self) -> DiscCopyProtectionReport {
-            DiscCopyProtectionReport::default()
-        }
-    }
-
-    impl TrayOperator for MockOpticalDrive {
-        fn eject(&self) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl OpticalDrive for MockOpticalDrive {}
-
-    struct MockMetadataProvider {
-        pub film: Option<FilmMetadata>,
-    }
-
-    impl MetadataProvider for MockMetadataProvider {
-        fn search(&self, _query: &str) -> Result<Vec<SearchCandidate>> {
-            Ok(vec![])
-        }
-        fn get_details_by_id(&self, _id: &str) -> Result<Option<FilmMetadata>> {
-            Ok(self.film.clone())
-        }
-        fn get_details_by_title_and_year(
-            &self,
-            _title: &str,
-            _year: Option<u32>,
-        ) -> Result<Option<FilmMetadata>> {
-            Ok(self.film.clone())
-        }
-    }
-
-    struct TestObserver {
-        pub progresses: Arc<Mutex<Vec<f64>>>,
-        pub logs: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl ProgressObserver for TestObserver {
-        fn on_progress(&self, percent: f64, _fps: &str, _speed: &str) {
-            self.progresses.lock().unwrap().push(percent);
-        }
-        fn on_log(&self, line: &str) {
-            self.logs.lock().unwrap().push(line.to_string());
-        }
-    }
 
     // --- TESTS ---
 
     #[test]
     fn test_rip_single_title_happy_path() {
-        let transcoder = Arc::new(MockTranscoder::default());
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let transcoder = Arc::new(MockTranscoder::with_sample_progress());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let use_case = RipSingleTitleUseCase::new(
             transcoder.clone(),
@@ -201,10 +31,7 @@ mod tests {
             history.clone(),
         );
 
-        let observer = TestObserver {
-            progresses: Arc::new(Mutex::new(Vec::new())),
-            logs: Arc::new(Mutex::new(Vec::new())),
-        };
+        let observer = RecordingProgressObserver::new();
 
         let req = RipSingleTitleRequest {
             source_dvd: PathBuf::from("D:\\"),
@@ -224,32 +51,28 @@ mod tests {
         assert!(res.is_ok());
 
         // Verifications
-        assert_eq!(
-            transcoder.calls.lock().unwrap().as_slice(),
-            &["Test Movie (2024)"]
-        );
-        assert_eq!(
-            observer.progresses.lock().unwrap().as_slice(),
-            &[50.0, 100.0]
-        );
-        assert_eq!(
-            observer.logs.lock().unwrap().as_slice(),
-            &["Mock transcode step"]
-        );
+        assert_eq!(transcoder.calls(), vec!["Test Movie (2024)".to_string()]);
+        let progresses: Vec<f64> = observer
+            .progress_updates()
+            .into_iter()
+            .map(|(p, _, _)| p)
+            .collect();
+        assert_eq!(progresses, vec![50.0, 100.0]);
+        assert_eq!(observer.logs(), vec!["Mock transcode step".to_string()]);
 
-        let events = notifier.events.lock().unwrap();
+        let events = notifier.events();
         assert!(
             events
                 .iter()
-                .any(|e| e.starts_with("Started: Test Movie (2024)"))
+                .any(|e| e.kind == "RipStarted" && e.title == "Test Movie (2024)")
         );
         assert!(
             events
                 .iter()
-                .any(|e| e.starts_with("Success: Test Movie (2024)"))
+                .any(|e| e.kind == "RipSuccess" && e.title == "Test Movie (2024)")
         );
 
-        let recs = history.records.lock().unwrap();
+        let recs = history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].title, "Test Movie (2024)");
         assert_eq!(recs[0].status, "Completed");
@@ -257,10 +80,10 @@ mod tests {
 
     #[test]
     fn test_rip_single_title_insufficient_disk_space() {
-        let transcoder = Arc::new(MockTranscoder::default());
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: false });
-        let history = Arc::new(MockHistoryRepository::default());
+        let transcoder = Arc::new(MockTranscoder::new());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::new(0));
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let use_case = RipSingleTitleUseCase::new(
             transcoder.clone(),
@@ -284,23 +107,20 @@ mod tests {
         assert!(
             res.unwrap_err()
                 .to_string()
-                .contains("insufficient free space")
+                .contains("Disk Space Safeguard")
         );
 
         // Transcoder must never have been called
-        assert!(transcoder.calls.lock().unwrap().is_empty());
-        assert!(history.records.lock().unwrap().is_empty());
+        assert!(transcoder.calls().is_empty());
+        assert!(history.records().is_empty());
     }
 
     #[test]
     fn test_rip_single_title_transcode_failure_handling() {
-        let transcoder = Arc::new(MockTranscoder {
-            calls: Arc::new(Mutex::new(Vec::new())),
-            should_fail: true,
-        });
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let transcoder = Arc::new(MockTranscoder::failing());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let use_case =
             RipSingleTitleUseCase::new(transcoder, notifier.clone(), disk_guard, history.clone());
@@ -318,23 +138,24 @@ mod tests {
         let res = use_case.execute(&req, None, None);
         assert!(res.is_err());
 
-        let events = notifier.events.lock().unwrap();
-        assert!(events.iter().any(|e| e.contains("Failed: Failing Movie")));
+        let events = notifier.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "RipFailed" && e.title == "Failing Movie")
+        );
 
-        let recs = history.records.lock().unwrap();
+        let recs = history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].status, "Failed");
     }
 
     #[test]
     fn test_rip_single_title_cancellation_handling() {
-        let transcoder = Arc::new(MockTranscoder {
-            calls: Arc::new(Mutex::new(Vec::new())),
-            should_fail: true, // will simulate error or cancellation
-        });
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let transcoder = Arc::new(MockTranscoder::new());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let use_case =
             RipSingleTitleUseCase::new(transcoder, notifier.clone(), disk_guard, history.clone());
@@ -354,24 +175,24 @@ mod tests {
         let res = use_case.execute(&req, None, Some(cancel_flag));
         assert!(res.is_err());
 
-        let events = notifier.events.lock().unwrap();
+        let events = notifier.events();
         assert!(
             events
                 .iter()
-                .any(|e| e.contains("Cancelled: Cancelled Movie"))
+                .any(|e| e.kind == "RipCancelled" && e.title == "Cancelled Movie")
         );
 
-        let recs = history.records.lock().unwrap();
+        let recs = history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].status, "Cancelled");
     }
 
     #[test]
     fn test_rip_tv_batch_sequential_episodes() {
-        let transcoder = Arc::new(MockTranscoder::default());
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let transcoder = Arc::new(MockTranscoder::new());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let batch_use_case =
             RipTvBatchUseCase::new(transcoder.clone(), notifier, disk_guard, history.clone());
@@ -414,12 +235,12 @@ mod tests {
         let res = batch_use_case.execute(&req, None, None);
         assert_eq!(res.unwrap(), 2);
 
-        let calls = transcoder.calls.lock().unwrap();
+        let calls = transcoder.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], "Firefly - S01E01");
         assert_eq!(calls[1], "Firefly - S01E02");
 
-        let recs = history.records.lock().unwrap();
+        let recs = history.records();
         assert_eq!(recs.len(), 2);
         assert!(
             recs[0].output_path.contains("TV")
@@ -435,10 +256,10 @@ mod tests {
 
     #[test]
     fn test_rip_tv_batch_end_episode_filtering() {
-        let transcoder = Arc::new(MockTranscoder::default());
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let transcoder = Arc::new(MockTranscoder::new());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let batch_use_case =
             RipTvBatchUseCase::new(transcoder.clone(), notifier.clone(), disk_guard, history);
@@ -476,7 +297,7 @@ mod tests {
         let res = batch_use_case.execute(&req, None, None);
         assert_eq!(res.unwrap(), 2);
 
-        let calls = transcoder.calls.lock().unwrap();
+        let calls = transcoder.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], "Firefly - S01E01");
         assert_eq!(calls[1], "Firefly - S01E02");
@@ -484,10 +305,10 @@ mod tests {
 
     #[test]
     fn test_rip_tv_batch_cooperative_cancellation() {
-        let transcoder = Arc::new(MockTranscoder::default());
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let transcoder = Arc::new(MockTranscoder::new());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let batch_use_case =
             RipTvBatchUseCase::new(transcoder, notifier.clone(), disk_guard, history);
@@ -521,8 +342,12 @@ mod tests {
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("cancelled by user"));
 
-        let events = notifier.events.lock().unwrap();
-        assert!(events.iter().any(|e| e.contains("Cancelled: Firefly")));
+        let events = notifier.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "RipCancelled" && e.title == "Firefly")
+        );
     }
 
     #[test]
@@ -542,28 +367,23 @@ mod tests {
             }, // Trailer
         ];
 
-        let probe_count = Arc::new(AtomicUsize::new(0));
-        let mock_drive = MockOpticalDrive {
-            path: PathBuf::from(format!(
-                "Z:\\Unique_Probe_Drive_{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )),
-            label: Some("JOHN_WICK_3".to_string()),
-            titles,
-            probe_count: probe_count.clone(),
-        };
+        let mock_drive = VirtualOpticalDrive::new(format!(
+            "Z:\\Unique_Probe_Drive_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+        .with_label("JOHN_WICK_3")
+        .with_fingerprint("fp_JOHN_WICK_3")
+        .with_titles(titles);
 
-        let mock_meta = MockMetadataProvider {
-            film: Some(FilmMetadata {
-                title: "John Wick: Chapter 3 - Parabellum".to_string(),
-                year: Some(2019),
-                runtime_secs: Some(7860.0), // Theatrical 24fps
-                ..Default::default()
-            }),
-        };
+        let mock_meta = MockMetadataProvider::new().with_details(FilmMetadata {
+            title: "John Wick: Chapter 3 - Parabellum".to_string(),
+            year: Some(2019),
+            runtime_secs: Some(7860.0), // Theatrical 24fps
+            ..Default::default()
+        });
 
         let use_case = ProbeDiscUseCase::new(Some(Arc::new(mock_meta)));
         let result = use_case.execute(&mock_drive).unwrap();
@@ -574,7 +394,7 @@ mod tests {
             result.metadata.unwrap().title,
             "John Wick: Chapter 3 - Parabellum"
         );
-        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_drive.probe_count(), 1);
     }
 
     #[test]
@@ -586,19 +406,16 @@ mod tests {
             duration_secs: 7200.0,
         }];
 
-        let probe_count = Arc::new(AtomicUsize::new(0));
-        let mock_drive = MockOpticalDrive {
-            path: PathBuf::from(format!(
-                "Z:\\Unique_Session_Cache_Drive_{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )),
-            label: Some("CACHED_DISC".to_string()),
-            titles,
-            probe_count: probe_count.clone(),
-        };
+        let mock_drive = VirtualOpticalDrive::new(format!(
+            "Z:\\Unique_Session_Cache_Drive_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+        .with_label("CACHED_DISC")
+        .with_fingerprint("fp_CACHED_DISC")
+        .with_titles(titles);
 
         let cache = SessionDiscCache::new();
         let use_case = ProbeDiscUseCase::with_cache(None, cache.clone());
@@ -606,27 +423,27 @@ mod tests {
         // First probe executes hardware interrogation
         let res1 = use_case.execute(&mock_drive).unwrap();
         assert_eq!(res1.disc_info.volume_label.as_deref(), Some("CACHED_DISC"));
-        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_drive.probe_count(), 1);
 
         // Second probe utilizes session cache, bypassing hardware read
         let res2 = use_case.execute(&mock_drive).unwrap();
         assert_eq!(res2.disc_info.fingerprint, res1.disc_info.fingerprint);
-        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_drive.probe_count(), 1);
 
         // Explicit cache clear causes subsequent probe to re-read hardware
         cache.clear();
         let res3 = use_case.execute(&mock_drive).unwrap();
         assert_eq!(res3.disc_info.fingerprint, res1.disc_info.fingerprint);
-        assert_eq!(probe_count.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_drive.probe_count(), 2);
     }
 
     #[test]
     fn test_dump_iso_use_case_insufficient_space() {
         use crate::application::dump_iso::{DumpIsoRequest, DumpIsoUseCase};
 
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: false });
-        let history = Arc::new(MockHistoryRepository::default());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::new(0));
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let use_case = DumpIsoUseCase::new(notifier, disk_guard, history);
 
@@ -646,16 +463,15 @@ mod tests {
     fn test_dump_iso_use_case_cancellation() {
         use crate::application::dump_iso::{DumpIsoRequest, DumpIsoUseCase};
 
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let use_case = DumpIsoUseCase::new(notifier.clone(), disk_guard, history.clone());
         let cancel_flag = Arc::new(AtomicBool::new(true));
 
-        let temp_dir = std::env::temp_dir().join(format!("iso_cancel_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
-        let out_file = temp_dir.join("test_cancelled.iso");
+        let temp_dir = TestTempDir::new("iso_cancel");
+        let out_file = temp_dir.path().join("test_cancelled.iso");
 
         let req = DumpIsoRequest {
             source_dvd: PathBuf::from("Z:\\DefinitelyNonExistent"),
@@ -668,18 +484,16 @@ mod tests {
         let res = use_case.execute(&req, None, Some(cancel_flag));
         assert!(res.is_err());
 
-        let events = notifier.events.lock().unwrap();
+        let events = notifier.events();
         assert!(
             events
                 .iter()
-                .any(|e| e.contains("Cancelled: Cancelled Disc"))
+                .any(|e| e.kind == "RipCancelled" && e.title == "Cancelled Disc")
         );
 
-        let recs = history.records.lock().unwrap();
+        let recs = history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].status, "Cancelled");
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -771,9 +585,9 @@ mod tests {
     fn test_dump_iso_use_case_failure_handling() {
         use crate::application::dump_iso::{DumpIsoRequest, DumpIsoUseCase};
 
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let use_case = DumpIsoUseCase::new(notifier.clone(), disk_guard, history.clone());
 
@@ -788,23 +602,24 @@ mod tests {
         let res = use_case.execute(&req, None, None);
         assert!(res.is_err());
 
-        let events = notifier.events.lock().unwrap();
-        assert!(events.iter().any(|e| e.contains("Failed: Failing ISO")));
+        let events = notifier.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "RipFailed" && e.title == "Failing ISO")
+        );
 
-        let recs = history.records.lock().unwrap();
+        let recs = history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].status, "Failed");
     }
 
     #[test]
     fn test_rip_tv_batch_use_case_transcode_failure() {
-        let transcoder = Arc::new(MockTranscoder {
-            calls: Arc::new(Mutex::new(Vec::new())),
-            should_fail: true,
-        });
-        let notifier = Arc::new(MockNotifier::default());
-        let disk_guard = Arc::new(MockDiskSpaceGuard { allow: true });
-        let history = Arc::new(MockHistoryRepository::default());
+        let transcoder = Arc::new(MockTranscoder::failing());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
+        let history = Arc::new(InMemoryHistoryRepository::new());
 
         let batch_use_case =
             RipTvBatchUseCase::new(transcoder, notifier.clone(), disk_guard, history);

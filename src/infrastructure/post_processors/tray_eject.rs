@@ -45,37 +45,12 @@ impl PostProcessor for TrayEjectPostProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct MockTrayController {
-        ejected: AtomicBool,
-        closed: AtomicBool,
-        spundown: AtomicBool,
-    }
-
-    impl TrayController for MockTrayController {
-        fn eject_tray(&self, _drive_path: &Path) -> Result<()> {
-            self.ejected.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-        fn close_tray(&self, _drive_path: &Path) -> Result<()> {
-            self.closed.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-        fn spindown(&self, _drive_path: &Path) -> Result<()> {
-            self.spundown.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-    }
+    use crate::domain::ports::testing::MockTrayController;
+    use std::path::PathBuf;
 
     #[test]
     fn test_tray_eject_post_processor_ejects() {
-        let mock = Arc::new(MockTrayController {
-            ejected: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            spundown: AtomicBool::new(false),
-        });
+        let mock = Arc::new(MockTrayController::new());
         let processor = TrayEjectPostProcessor::new(Some(mock.clone()));
         let mut ctx = PostProcessContext::new(
             Some(PathBuf::from("test.mp4")),
@@ -84,17 +59,13 @@ mod tests {
         );
         ctx.no_eject = false;
         assert!(processor.process(&ctx).is_ok());
-        assert!(mock.ejected.load(Ordering::SeqCst));
-        assert!(!mock.spundown.load(Ordering::SeqCst));
+        assert!(mock.was_ejected());
+        assert!(!mock.was_spundown());
     }
 
     #[test]
     fn test_tray_eject_post_processor_spindown() {
-        let mock = Arc::new(MockTrayController {
-            ejected: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            spundown: AtomicBool::new(false),
-        });
+        let mock = Arc::new(MockTrayController::new());
         let processor = TrayEjectPostProcessor::new(Some(mock.clone()));
         let mut ctx = PostProcessContext::new(
             Some(PathBuf::from("test.mp4")),
@@ -104,17 +75,13 @@ mod tests {
         ctx.no_eject = true;
         ctx.spindown = true;
         assert!(processor.process(&ctx).is_ok());
-        assert!(!mock.ejected.load(Ordering::SeqCst));
-        assert!(mock.spundown.load(Ordering::SeqCst));
+        assert!(!mock.was_ejected());
+        assert!(mock.was_spundown());
     }
 
     #[test]
     fn test_tray_eject_post_processor_autoclose_and_fallback() {
-        let mock = Arc::new(MockTrayController {
-            ejected: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            spundown: AtomicBool::new(false),
-        });
+        let mock = Arc::new(MockTrayController::new());
         let processor = TrayEjectPostProcessor::new(Some(mock.clone()));
         let mut ctx = PostProcessContext::new(
             Some(PathBuf::from("test.mp4")),
@@ -125,8 +92,8 @@ mod tests {
         ctx.eject_autoclose_secs = Some(0); // 0s sleep for fast tests
 
         assert!(processor.process(&ctx).is_ok());
-        assert!(mock.ejected.load(Ordering::SeqCst));
-        assert!(mock.closed.load(Ordering::SeqCst));
+        assert!(mock.was_ejected());
+        assert!(mock.was_closed());
 
         // When tray_controller is None (direct fallback)
         let mut ctx_fallback = ctx.clone();

@@ -162,14 +162,10 @@ mod tests {
         assert_eq!(format!("{:?}", transcoder_custom), format!("{:?}", cloned));
     }
 
-    struct TestObserver;
-    impl ProgressObserver for TestObserver {
-        fn on_progress(&self, _percent: f64, _fps: &str, _speed: &str) {}
-        fn on_log(&self, _line: &str) {}
-    }
-
     #[test]
     fn test_ffmpeg_transcoder_transcode_execution() {
+        use crate::domain::ports::testing::RecordingProgressObserver;
+
         let transcoder = FfmpegTranscoder::new("ffmpeg");
 
         let job = TranscodeJob {
@@ -185,7 +181,7 @@ mod tests {
         assert!(res_no_obs.is_err());
 
         // 2. With observer
-        let obs = TestObserver;
+        let obs = RecordingProgressObserver::new();
         let res_obs = transcoder.transcode(&job, Some(&obs), None);
         assert!(res_obs.is_err());
     }

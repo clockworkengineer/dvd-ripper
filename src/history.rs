@@ -80,28 +80,7 @@ pub fn purge_expired_rip_records(max_days: u64, path: Option<&Path>) -> Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    struct TestTempDir(PathBuf);
-
-    impl TestTempDir {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "dvd_ripper_history_test_{}_{}",
-                name,
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            let _ = fs::create_dir_all(&path);
-            Self(path)
-        }
-    }
-
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::domain::ports::testing::TestTempDir;
 
     #[test]
     fn test_history_persistence() {

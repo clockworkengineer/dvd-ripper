@@ -59,6 +59,7 @@ pub trait VideoAnalyzer: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::ports::testing::MockStreamProber;
 
     struct MockThumbnailExtractor;
 
@@ -74,17 +75,6 @@ mod tests {
         }
     }
 
-    struct MockStreamProber;
-
-    impl StreamProber for MockStreamProber {
-        fn probe_titles(&self, _dvd_path: &Path) -> Vec<DvdTitleInfo> {
-            vec![DvdTitleInfo {
-                title_num: 1,
-                duration_secs: 5400.0,
-            }]
-        }
-    }
-
     #[test]
     fn test_mock_thumbnail_and_prober_contract() {
         let extractor = MockThumbnailExtractor;
@@ -93,7 +83,10 @@ mod tests {
             .unwrap();
         assert_eq!(out, PathBuf::from("thumb.jpg"));
 
-        let prober = MockStreamProber;
+        let prober = MockStreamProber::new().with_titles(vec![DvdTitleInfo {
+            title_num: 1,
+            duration_secs: 5400.0,
+        }]);
         let titles = prober.probe_titles(Path::new("D:\\"));
         assert_eq!(titles.len(), 1);
         assert_eq!(titles[0].title_num, 1);

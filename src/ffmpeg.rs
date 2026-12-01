@@ -2327,28 +2327,7 @@ pub use crate::infrastructure::ffmpeg::disc_formats::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    struct TestTempDir(PathBuf);
-
-    impl TestTempDir {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "dvd_ripper_test_{}_{}",
-                name,
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            let _ = fs::create_dir_all(&path);
-            Self(path)
-        }
-    }
-
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::domain::ports::testing::TestTempDir;
 
     #[test]
     fn test_resolve_tv_output_path() {

@@ -22,28 +22,11 @@ pub trait IsoArchiver: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct MockIsoArchiver;
-
-    impl IsoArchiver for MockIsoArchiver {
-        fn dump_disc_to_iso(
-            &self,
-            _source_dvd: &Path,
-            _output_path: &Path,
-            _volume_label: Option<&str>,
-            observer: Option<&dyn ProgressObserver>,
-            _cancel_flag: Option<Arc<AtomicBool>>,
-        ) -> Result<u64> {
-            if let Some(obs) = observer {
-                obs.on_progress(100.0, "0", "10.0 MB/s");
-            }
-            Ok(4_700_000_000)
-        }
-    }
+    use crate::domain::ports::testing::MockIsoArchiver;
 
     #[test]
     fn test_mock_iso_archiver_contract() {
-        let archiver = MockIsoArchiver;
+        let archiver = MockIsoArchiver::new();
         let bytes = archiver
             .dump_disc_to_iso(
                 Path::new("D:\\"),
