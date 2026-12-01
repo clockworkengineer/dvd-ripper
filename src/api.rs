@@ -26,8 +26,7 @@ pub const MIME_APPLICATION_JSON: &str = "application/json";
 /// [`ApplianceStateStore::global`].
 pub struct ApplianceStateStore {
     pub status: Arc<Mutex<ApplianceStatusInfo>>,
-    pub drive_pool: Arc<Mutex<HashMap<String, DriveStatusInfo>>>,
-    pub drive_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub pool: crate::application::DrivePool,
     pub cancel_flag: Arc<AtomicBool>,
     pub cancel_tx: Arc<Mutex<Option<Sender<()>>>>,
     pub api_key: Arc<Mutex<Option<String>>>,
@@ -57,8 +56,7 @@ impl ApplianceStateStore {
                 is_series: false,
                 year: None,
             })),
-            drive_pool: Arc::new(Mutex::new(HashMap::new())),
-            drive_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            pool: crate::application::DrivePool::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_tx: Arc::new(Mutex::new(None)),
             api_key: Arc::new(Mutex::new(None)),
@@ -348,22 +346,16 @@ pub fn fail_appliance_status(title: &str, out_dir: &str, err_msg: &str) {
 pub use crate::domain::entities::disc::DriveStatusInfo;
 
 pub fn get_drive_pool_registry() -> Arc<Mutex<HashMap<String, DriveStatusInfo>>> {
-    ApplianceStateStore::global().drive_pool.clone()
+    ApplianceStateStore::global().pool.statuses_handle()
 }
 
-pub fn get_drive_cancel_flags_map() -> Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> {
-    ApplianceStateStore::global().drive_cancel_flags.clone()
+pub fn get_drive_cancel_flags_map() -> Arc<Mutex<HashMap<std::path::PathBuf, Arc<AtomicBool>>>> {
+    ApplianceStateStore::global().pool.active_drives_handle()
 }
 
 /// Initializes the multi-drive appliance pool with optical drive paths.
 pub fn init_drive_pool(drives: &[String]) {
-    let registry = get_drive_pool_registry();
-    if let Ok(mut pool) = registry.lock() {
-        for drive in drives {
-            pool.entry(drive.clone())
-                .or_insert_with(|| DriveStatusInfo::new(drive));
-        }
-    }
+    ApplianceStateStore::global().pool.init_drives(drives);
     if let Some(first) = drives.first() {
         let handle = get_appliance_status_handle();
         if let Ok(mut state) = handle.lock()
@@ -376,13 +368,9 @@ pub fn init_drive_pool(drives: &[String]) {
 
 /// Retrieves statuses for all monitored optical drives in the pool, sorted by drive path.
 pub fn get_drive_pool_statuses() -> Vec<DriveStatusInfo> {
-    let registry = get_drive_pool_registry();
-    if let Ok(pool) = registry.lock() {
-        let mut list: Vec<DriveStatusInfo> = pool.values().cloned().collect();
-        list.sort_by(|a, b| a.drive.cmp(&b.drive));
-        if !list.is_empty() {
-            return list;
-        }
+    let list = ApplianceStateStore::global().pool.get_statuses();
+    if !list.is_empty() {
+        return list;
     }
     let handle = get_appliance_status_handle();
     if let Ok(state) = handle.lock() {
@@ -405,46 +393,36 @@ pub fn get_drive_pool_statuses() -> Vec<DriveStatusInfo> {
 
 /// Retrieves status for a specific optical drive from the pool.
 pub fn get_drive_status(drive: &str) -> Option<DriveStatusInfo> {
-    let registry = get_drive_pool_registry();
-    if let Ok(pool) = registry.lock()
-        && let Some(status) = pool.get(drive)
-    {
-        return Some(status.clone());
-    }
-    None
+    ApplianceStateStore::global().pool.get_drive_status(drive)
 }
 
 /// Marks a disc as detected for a specific drive in the pool.
 pub fn set_drive_disc_detected(drive: &str, disc_label: &str) {
-    let registry = get_drive_pool_registry();
-    if let Ok(mut pool) = registry.lock() {
-        let entry = pool
-            .entry(drive.to_string())
-            .or_insert_with(|| DriveStatusInfo::new(drive));
-        if entry.disc != disc_label {
-            entry.disc = disc_label.to_string();
-            entry.current_title.clear();
-            entry.has_selected_movie = false;
-            entry.status = "Detected - Search Required".to_string();
-            entry.progress = 0.0;
-        }
-    }
+    ApplianceStateStore::global()
+        .pool
+        .update_drive_status(drive, |entry| {
+            if entry.disc != disc_label {
+                entry.disc = disc_label.to_string();
+                entry.current_title.clear();
+                entry.has_selected_movie = false;
+                entry.status = "Detected - Search Required".to_string();
+                entry.progress = 0.0;
+            }
+        });
     set_disc_detected(disc_label);
 }
 
 /// Sets selected metadata for a specific drive in the pool.
 pub fn set_drive_selected_metadata(drive: &str, title: &str, is_series: bool, year: Option<u32>) {
-    let registry = get_drive_pool_registry();
-    if let Ok(mut pool) = registry.lock() {
-        let entry = pool
-            .entry(drive.to_string())
-            .or_insert_with(|| DriveStatusInfo::new(drive));
-        entry.current_title = title.to_string();
-        entry.is_series = is_series;
-        entry.year = year;
-        entry.has_selected_movie = true;
-        entry.status = format!("Ready (Selected: {})", title);
-    }
+    ApplianceStateStore::global()
+        .pool
+        .update_drive_status(drive, |entry| {
+            entry.current_title = title.to_string();
+            entry.is_series = is_series;
+            entry.year = year;
+            entry.has_selected_movie = true;
+            entry.status = format!("Ready (Selected: {})", title);
+        });
     let handle = get_appliance_status_handle();
     if let Ok(mut state) = handle.lock() {
         state.drive = drive.to_string();
@@ -466,79 +444,73 @@ pub fn update_drive_status(
     fps: &str,
     speed: &str,
 ) {
-    let registry = get_drive_pool_registry();
-    if let Ok(mut pool) = registry.lock() {
-        let entry = pool
-            .entry(drive.to_string())
-            .or_insert_with(|| DriveStatusInfo::new(drive));
-        entry.status = status.to_string();
-        if !disc.is_empty() {
-            entry.disc = disc.to_string();
-        }
-        if !title.is_empty() {
-            entry.current_title = title.to_string();
-        }
-        entry.progress = progress;
-        entry.fps = fps.to_string();
-        entry.speed = speed.to_string();
-    }
+    ApplianceStateStore::global()
+        .pool
+        .update_drive_status(drive, |entry| {
+            entry.status = status.to_string();
+            if !disc.is_empty() {
+                entry.disc = disc.to_string();
+            }
+            if !title.is_empty() {
+                entry.current_title = title.to_string();
+            }
+            entry.progress = progress;
+            entry.fps = fps.to_string();
+            entry.speed = speed.to_string();
+        });
     update_appliance_status(status, disc, title, progress, fps, speed);
 }
 
 /// Resets status for a specific drive in the pool.
 pub fn reset_drive_status(drive: &str, status_name: &str) {
-    let registry = get_drive_pool_registry();
-    if let Ok(mut pool) = registry.lock()
-        && let Some(entry) = pool.get_mut(drive)
+    if ApplianceStateStore::global()
+        .pool
+        .get_drive_status(drive)
+        .is_some()
     {
-        entry.status = status_name.to_string();
-        entry.progress = 0.0;
-        entry.fps = "0".to_string();
-        entry.speed = "0x".to_string();
-        if status_name == "Idle" {
-            entry.disc.clear();
-            entry.current_title.clear();
-            entry.has_selected_movie = false;
-        }
+        ApplianceStateStore::global()
+            .pool
+            .update_drive_status(drive, |entry| {
+                entry.status = status_name.to_string();
+                entry.progress = 0.0;
+                entry.fps = "0".to_string();
+                entry.speed = "0x".to_string();
+                if status_name == "Idle" {
+                    entry.disc.clear();
+                    entry.current_title.clear();
+                    entry.has_selected_movie = false;
+                }
+            });
     }
     reset_appliance_status(status_name);
 }
 
 /// Gets or creates a dedicated cancel flag for a specific optical drive.
 pub fn get_drive_cancel_flag(drive: &str) -> Arc<AtomicBool> {
-    let flags_map = get_drive_cancel_flags_map();
-    if let Ok(mut map) = flags_map.lock() {
-        map.entry(drive.to_string())
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone()
-    } else {
-        Arc::new(AtomicBool::new(false))
-    }
+    ApplianceStateStore::global()
+        .pool
+        .get_or_create_cancel_flag(std::path::Path::new(drive))
 }
 
 /// Cancels ripping on a specific optical drive.
 pub fn cancel_drive_rip(drive: &str) -> bool {
-    let flags_map = get_drive_cancel_flags_map();
-    if let Ok(map) = flags_map.lock()
-        && let Some(flag) = map.get(drive)
+    if ApplianceStateStore::global()
+        .pool
+        .cancel(std::path::Path::new(drive))
     {
-        flag.store(true, Ordering::SeqCst);
         update_drive_status(drive, "Cancelled", "", "", 0.0, "0", "0x");
-        return true;
+        true
+    } else {
+        false
     }
-    false
 }
 
 /// Cancels ripping across all optical drives in the pool.
 pub fn cancel_all_drive_rips() -> usize {
-    let flags_map = get_drive_cancel_flags_map();
-    let mut count = 0;
-    if let Ok(map) = flags_map.lock() {
-        for (drive, flag) in map.iter() {
-            flag.store(true, Ordering::SeqCst);
-            update_drive_status(drive, "Cancelled", "", "", 0.0, "0", "0x");
-            count += 1;
-        }
+    let cancelled = ApplianceStateStore::global().pool.cancel_all_and_list();
+    let count = cancelled.len();
+    for drive in cancelled {
+        update_drive_status(&drive, "Cancelled", "", "", 0.0, "0", "0x");
     }
     let global_flag = get_cancel_flag_handle();
     global_flag.store(true, Ordering::SeqCst);
@@ -1518,7 +1490,7 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
     }
 
     if method_str == "GET"
-        && (path_str == "/" || path_str == "/index.html" || path_str == "/dashboard")
+        && (path_str == "/" || path_str == "/index.html" || path_str.starts_with("/dashboard"))
     {
         send_http_response(
             &mut stream,
@@ -1980,15 +1952,6 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             "season": query_season
         });
         send_json_response(&mut stream, "200 OK", &resp_obj.to_string())?;
-    } else if method_str == "GET"
-        && (path_str == "/" || path_str == "/dashboard" || path_str.starts_with("/dashboard"))
-    {
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "text/html",
-            render_web_dashboard_html(),
-        )?;
     } else if method_str == "GET" && (path_str == "/docs" || path_str.starts_with("/docs")) {
         send_http_response(
             &mut stream,
@@ -2105,121 +2068,15 @@ pub struct DefaultDriveDiagnosticProvider;
 
 impl DriveDiagnosticProvider for DefaultDriveDiagnosticProvider {
     fn detect_drives(&self) -> Vec<String> {
-        crate::dvd::detect_dvd_drives()
+        DefaultApiDrivesEndpoint.query_drives()
     }
 
     fn benchmark(&self, drive: &str) -> anyhow::Result<crate::dvd::DriveBenchmarkReport> {
+        use crate::domain::ports::benchmark::DriveBenchmarkService;
         let dvd_path = crate::dvd::normalize_dvd_path(drive);
-        crate::dvd::run_drive_benchmark("ffmpeg", &dvd_path, 10)
+        crate::infrastructure::optical::FfmpegDriveBenchmarkService::new("ffmpeg")
+            .benchmark(&dvd_path, 10)
     }
-}
-
-/// Renders embedded HTML5/CSS3 Web Dashboard interface for headless appliances.
-fn render_web_dashboard_html() -> &'static str {
-    r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>DVD Ripper Appliance Web Dashboard</title>
-    <style>
-        :root { --bg: #0f172a; --card: #1e293b; --accent: #38bdf8; --text: #f8fafc; --muted: #94a3b8; --border: #334155; }
-        body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
-        .container { max-width: 1000px; margin: 0 auto; }
-        .header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 15px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-        h1 { margin: 0; font-size: 1.6rem; color: var(--accent); }
-        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 20px; }
-        .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
-        .card h2 { font-size: 1.1rem; margin-top: 0; color: var(--accent); }
-        .stat { font-size: 1.4rem; font-weight: bold; margin: 5px 0; }
-        .badge { background: #0284c7; padding: 4px 8px; border-radius: 6px; font-size: 0.8rem; font-weight: 600; }
-        .progress-bar { width: 100%; background: var(--border); border-radius: 6px; height: 16px; overflow: hidden; margin: 10px 0; }
-        .progress-fill { height: 100%; background: linear-gradient(90deg, #0284c7, #38bdf8); width: 0%; transition: width 0.3s; }
-        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-        th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
-        th { color: var(--muted); }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <h1>📀 DVD Ripper Appliance</h1>
-            <span class="badge" id="appliance-status">STATUS: IDLE</span>
-        </div>
-        <div class="grid">
-            <div class="card">
-                <h2>Current Disc / Activity</h2>
-                <div class="stat" id="current-disc">No Disc Detected</div>
-                <div id="current-stage" style="color: var(--muted); font-size: 0.9rem;">Waiting for insertion</div>
-                <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
-                <div style="display: flex; justify-content: space-between; font-size: 0.85rem; color: var(--muted); margin-bottom: 10px;">
-                    <span id="stat-fps">FPS: --</span>
-                    <span id="stat-speed">Speed: --</span>
-                </div>
-                <div style="display: flex; gap: 8px;">
-                    <button onclick="triggerRip()" style="background:#0284c7; color:#fff; border:none; padding:6px 12px; border-radius:6px; cursor:pointer; font-weight:600;">▶ Start Rip</button>
-                    <button onclick="fetch('/docs')" style="background:#334155; color:#fff; border:none; padding:6px 12px; border-radius:6px; cursor:pointer;">📖 API Docs</button>
-                </div>
-            </div>
-            </div>
-            <div class="card">
-                <h2>Appliance Hardware</h2>
-                <div id="hardware-drives">Detecting optical drives...</div>
-            </div>
-        </div>
-        <div class="card">
-            <h2>Recent Ripping History</h2>
-            <table>
-                <thead><tr><th>Time</th><th>Title</th><th>Type</th><th>Status</th></tr></thead>
-                <tbody id="history-rows"><tr><td colspan="4">Loading history...</td></tr></tbody>
-            </table>
-        </div>
-    </div>
-    <script>
-        async function updateDashboard() {
-            try {
-                const statusRes = await fetch('/api/status');
-                if (statusRes.ok) {
-                    const data = await statusRes.json();
-                    document.getElementById('appliance-status').innerText = 'STATUS: ' + (data.status || 'IDLE').toUpperCase();
-                    document.getElementById('current-disc').innerText = data.disc_detected || 'No Disc';
-                    document.getElementById('current-stage').innerText = data.status || 'Idle';
-                    const pct = data.progress_percent || 0;
-                    document.getElementById('progress-fill').style.width = pct + '%';
-                    document.getElementById('stat-fps').innerText = 'FPS: ' + (data.fps || '--');
-                    document.getElementById('stat-speed').innerText = 'Speed: ' + (data.speed || '--');
-                }
-                const drivesRes = await fetch('/api/drives');
-                if (drivesRes.ok) {
-                    const drivesData = await drivesRes.json();
-                    let html = '<strong>Optical Drives:</strong><br>';
-                    (drivesData.drives || []).forEach(d => {
-                        html += '• 💿 ' + d + '<br>';
-                    });
-                    document.getElementById('hardware-drives').innerHTML = html || 'No optical drives found';
-                }
-                const histRes = await fetch('/api/history');
-                if (histRes.ok) {
-                    const histData = await histRes.json();
-                    let html = '';
-                    (histData || []).slice(0, 5).forEach(r => {
-                        html += `<tr><td>${r.timestamp || ''}</td><td>${r.title || ''}</td><td>${r.media_type || ''}</td><td>${r.status || ''}</td></tr>`;
-                    });
-                    document.getElementById('history-rows').innerHTML = html || '<tr><td colspan="4">No history records</td></tr>';
-                }
-            } catch(e) {}
-        }
-        async function triggerRip() {
-            try {
-                const res = await fetch('/api/trigger', { method: 'POST' });
-                if (res.ok) alert('Rip triggered successfully!');
-            } catch(e) { alert('Failed to trigger rip: ' + e); }
-        }
-        updateDashboard();
-        setInterval(updateDashboard, 3000);
-    </script>
-</body>
-</html>"#
 }
 
 /// Renders an embedded interactive Swagger API documentation UI interface.

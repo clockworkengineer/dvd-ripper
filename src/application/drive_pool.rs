@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 /// Thread-safe coordinator for active optical drives, status tracking, and cancellation flags.
 #[derive(Debug, Default)]
 pub struct DrivePool {
-    active_drives: Mutex<HashMap<PathBuf, Arc<AtomicBool>>>,
-    statuses: Mutex<HashMap<String, DriveStatusInfo>>,
+    active_drives: Arc<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>>,
+    statuses: Arc<Mutex<HashMap<String, DriveStatusInfo>>>,
 }
 
 impl DrivePool {
@@ -29,9 +29,38 @@ impl DrivePool {
     /// Never panics.
     pub fn new() -> Self {
         Self {
-            active_drives: Mutex::new(HashMap::new()),
-            statuses: Mutex::new(HashMap::new()),
+            active_drives: Arc::new(Mutex::new(HashMap::new())),
+            statuses: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Returns a shared handle to the underlying drive status map.
+    pub fn statuses_handle(&self) -> Arc<Mutex<HashMap<String, DriveStatusInfo>>> {
+        self.statuses.clone()
+    }
+
+    /// Returns a shared handle to the active drive cancel flags map.
+    pub fn active_drives_handle(&self) -> Arc<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>> {
+        self.active_drives.clone()
+    }
+
+    /// Gets or creates a cancellation flag handle for a drive path without resetting an existing flag.
+    pub fn get_or_create_cancel_flag(&self, drive_path: &Path) -> Arc<AtomicBool> {
+        let mut map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(drive_path.to_path_buf())
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone()
+    }
+
+    /// Signals cancellation across all active drives and returns the list of cancelled drive strings.
+    pub fn cancel_all_and_list(&self) -> Vec<String> {
+        let map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cancelled = Vec::with_capacity(map.len());
+        for (path, flag) in map.iter() {
+            flag.store(true, Ordering::SeqCst);
+            cancelled.push(path.to_string_lossy().to_string());
+        }
+        cancelled
     }
 
     /// Initializes pool with a list of optical drive paths.
