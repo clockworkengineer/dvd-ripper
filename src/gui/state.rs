@@ -690,6 +690,10 @@ impl DvdRipperApp {
     }
 
     pub fn build_encoding_options(&self) -> crate::cli::EncodingOptions {
+        let non_empty = |s: &str| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
         crate::cli::EncodingOptions {
             all_audio: self.all_audio,
             normalize_audio: self.normalize_audio,
@@ -697,23 +701,11 @@ impl DvdRipperApp {
             mkv: self.mkv,
             codec: self.codec.clone(),
             profile: self.profile.clone(),
-            audio_lang: if self.audio_lang.trim().is_empty() {
-                None
-            } else {
-                Some(self.audio_lang.trim().to_string())
-            },
+            audio_lang: non_empty(&self.audio_lang),
             subtitles: self.subtitles,
-            sub_lang: if self.sub_lang.trim().is_empty() {
-                None
-            } else {
-                Some(self.sub_lang.trim().to_string())
-            },
+            sub_lang: non_empty(&self.sub_lang),
             sub_format: Some(self.sub_format.clone()),
-            webhook_url: if self.webhook_url.trim().is_empty() {
-                None
-            } else {
-                Some(self.webhook_url.trim().to_string())
-            },
+            webhook_url: non_empty(&self.webhook_url),
             no_overwrite: self.no_overwrite,
             auto_boxset: self.auto_boxset,
             deinterlace: self.deinterlace,
@@ -728,27 +720,8 @@ impl DvdRipperApp {
             tesseract: self.tesseract.clone(),
             audio_track: self.audio_track_str.trim().parse::<u32>().ok(),
             hwaccel_fallback: self.hwaccel_fallback,
-            audio_title: None,
-            webhook_secret: None,
-            audit_log: None,
-            spindown: false,
-            sub_default: false,
-            tags: None,
             checksum: self.checksum,
-            fallback_out_dir: None,
-            sub_burnin: false,
-            norm_target: if self.normalize_audio {
-                Some(self.norm_target as i32)
-            } else {
-                None
-            },
-            eject_autoclose: None,
-            label_regex_replace: None,
-            audio_downmix: None,
-            auto_cleanup_days: None,
-            drive_pool: None,
-            auto_rip: false,
-            tonemap: None,
+            norm_target: self.normalize_audio.then_some(self.norm_target as i32),
             ignore_errors: true,
             iso: self.iso_mode,
             start_chapter: self.start_chapter,
@@ -760,10 +733,8 @@ impl DvdRipperApp {
             crf: self.custom_crf,
             spool: self.spool_mode,
             sector_retries: 2,
-            target_size_mb: None,
-            rip_extras: false,
             acoustic_profile: Some("balanced".to_string()),
-            dual_output: false,
+            ..Default::default()
         }
     }
 
@@ -987,10 +958,6 @@ impl DvdRipperApp {
         args.apply_encoding_options(self.build_encoding_options());
         args.transcode = true;
         args.preset = "veryfast".to_string();
-        args.auto_crop = self.auto_crop;
-        args.detelecine = self.detelecine;
-        args.angle = self.angle;
-        args.crf = self.custom_crf;
         self.status_message = "Generating 10s live video preview sample...".to_string();
         self.controller
             .start_preview_clip(&self.input_drive, self.title_number.max(1), args);
@@ -1207,9 +1174,12 @@ impl DvdRipperApp {
         let more_jobs_for_drive = self.has_queued_jobs_for_drive(&self.input_drive);
         let suppress_eject = self.no_eject || (self.is_processing_queue && more_jobs_for_drive);
 
-        let should_transcode = self.transcode
-            || self.engine == "makemkv+ffmpeg"
-            || (self.profile != "archival" && self.codec != "copy");
+        let should_transcode = crate::cli::resolve_effective_transcode(
+            self.transcode,
+            &self.engine,
+            &self.profile,
+            &self.codec,
+        );
 
         let spec = RipTaskSpecification {
             drive: self.input_drive.clone(),

@@ -504,15 +504,12 @@ impl GuiApplicationController {
             };
             base_args.apply_encoding_options(spec.encoding_options.clone());
 
-            let is_makemkv_compress = spec.engine.eq_ignore_ascii_case("makemkv+ffmpeg")
-                || spec.engine.eq_ignore_ascii_case("makemkv-ffmpeg")
-                || spec.engine.eq_ignore_ascii_case("makemkv_ffmpeg")
-                || spec.engine.eq_ignore_ascii_case("makemkv-compress");
-            let effective_transcode = spec.transcode
-                || is_makemkv_compress
-                || (spec.encoding_options.profile != "archival"
-                    && spec.encoding_options.codec != "copy");
-            base_args.transcode = effective_transcode;
+            base_args.transcode = crate::cli::resolve_effective_transcode(
+                spec.transcode,
+                &spec.engine,
+                &spec.encoding_options.profile,
+                &spec.encoding_options.codec,
+            );
 
             if spec.engine.eq_ignore_ascii_case("makemkv") {
                 base_args.mkv = true;

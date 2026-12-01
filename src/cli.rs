@@ -573,70 +573,36 @@ pub struct EncodingOptions {
     pub dual_output: bool,
 }
 
-impl Args {
-    pub fn apply_encoding_options(&mut self, opts: EncodingOptions) {
-        self.all_audio = opts.all_audio;
-        self.normalize_audio = opts.normalize_audio;
-        self.dual_audio = opts.dual_audio;
-        self.mkv = opts.mkv;
-        self.iso = opts.iso;
-        self.codec = opts.codec;
-        self.profile = opts.profile;
-        self.audio_lang = opts.audio_lang;
-        self.subtitles = opts.subtitles;
-        self.sub_lang = opts.sub_lang;
-        self.sub_format = opts.sub_format;
-        self.webhook_url = opts.webhook_url;
-        self.webhook_secret = opts.webhook_secret;
-        self.no_overwrite = opts.no_overwrite;
-        self.auto_boxset = opts.auto_boxset;
-        self.deinterlace = opts.deinterlace;
-        self.deinterlace_algo = opts.deinterlace_algo;
-        self.denoise = opts.denoise;
-        self.min_free_gb = opts.min_free_gb;
-        self.no_eject = opts.no_eject;
-        self.sub_forced_only = opts.sub_forced_only;
-        self.sub_external_srt = opts.sub_external_srt;
-        self.ocr = opts.ocr;
-        self.ocr_lang = opts.ocr_lang;
-        self.tesseract = opts.tesseract;
-        self.audio_track = opts.audio_track;
-        self.hwaccel_fallback = opts.hwaccel_fallback;
-        self.audio_title = opts.audio_title;
-        self.audit_log = opts.audit_log;
-        self.spindown = opts.spindown;
-        self.sub_default = opts.sub_default;
-        self.tags = opts.tags;
-        self.checksum = opts.checksum;
-        self.fallback_out_dir = opts.fallback_out_dir;
-        self.sub_burnin = opts.sub_burnin;
-        self.norm_target = opts.norm_target;
-        self.eject_autoclose = opts.eject_autoclose;
-        self.label_regex_replace = opts.label_regex_replace;
-        self.audio_downmix = opts.audio_downmix;
-        self.auto_cleanup_days = opts.auto_cleanup_days;
-        self.drive_pool = opts.drive_pool;
-        self.auto_rip = opts.auto_rip;
-        self.tonemap = opts.tonemap;
-        self.ignore_errors = opts.ignore_errors;
-        self.start_chapter = opts.start_chapter;
-        self.end_chapter = opts.end_chapter;
-        self.split_chapters = opts.split_chapters;
-        self.angle = opts.angle;
-        self.auto_crop = opts.auto_crop;
-        self.detelecine = opts.detelecine;
-        self.crf = opts.crf;
-        self.spool = opts.spool;
-        if opts.sector_retries > 0 {
-            self.sector_retries = opts.sector_retries;
+/// Single-source-of-truth macro generating bidirectional `Args` <-> `EncodingOptions` field sync.
+macro_rules! impl_encoding_options_sync {
+    (
+        copy: [ $($copy_field:ident),* $(,)? ],
+        clone: [ $($clone_field:ident),* $(,)? ]
+    ) => {
+        impl Args {
+            pub fn apply_encoding_options(&mut self, opts: EncodingOptions) {
+                $( self.$copy_field = opts.$copy_field; )*
+                $( self.$clone_field = opts.$clone_field; )*
+                if opts.sector_retries > 0 {
+                    self.sector_retries = opts.sector_retries;
+                }
+                if let Some(prof) = opts.acoustic_profile {
+                    self.acoustic_profile = prof;
+                }
+            }
         }
-        self.target_size_mb = opts.target_size_mb;
-        self.rip_extras = opts.rip_extras;
-        if let Some(prof) = opts.acoustic_profile {
-            self.acoustic_profile = prof;
+
+        impl EncodingOptionProvider for Args {
+            fn build_encoding_options(&self) -> EncodingOptions {
+                EncodingOptions {
+                    $( $copy_field: self.$copy_field, )*
+                    $( $clone_field: self.$clone_field.clone(), )*
+                    sector_retries: self.sector_retries,
+                    acoustic_profile: Some(self.acoustic_profile.clone()),
+                }
+            }
         }
-        self.dual_output = opts.dual_output;
-    }
+    };
 }
 
 /// Interface Segregation (ISP/SOLID): Segregated trait for encoding options resolution.
@@ -645,68 +611,20 @@ pub trait EncodingOptionProvider {
     fn build_encoding_options(&self) -> EncodingOptions;
 }
 
-impl EncodingOptionProvider for Args {
-    fn build_encoding_options(&self) -> EncodingOptions {
-        EncodingOptions {
-            all_audio: self.all_audio,
-            normalize_audio: self.normalize_audio,
-            dual_audio: self.dual_audio,
-            mkv: self.mkv,
-            iso: self.iso,
-            codec: self.codec.clone(),
-            profile: self.profile.clone(),
-            audio_lang: self.audio_lang.clone(),
-            subtitles: self.subtitles,
-            sub_lang: self.sub_lang.clone(),
-            sub_format: self.sub_format.clone(),
-            webhook_url: self.webhook_url.clone(),
-            webhook_secret: self.webhook_secret.clone(),
-            no_overwrite: self.no_overwrite,
-            auto_boxset: self.auto_boxset,
-            deinterlace: self.deinterlace,
-            deinterlace_algo: self.deinterlace_algo.clone(),
-            denoise: self.denoise,
-            min_free_gb: self.min_free_gb,
-            no_eject: self.no_eject,
-            sub_forced_only: self.sub_forced_only,
-            sub_external_srt: self.sub_external_srt,
-            ocr: self.ocr,
-            ocr_lang: self.ocr_lang.clone(),
-            tesseract: self.tesseract.clone(),
-            audio_track: self.audio_track,
-            hwaccel_fallback: self.hwaccel_fallback,
-            audio_title: self.audio_title.clone(),
-            audit_log: self.audit_log.clone(),
-            spindown: self.spindown,
-            sub_default: self.sub_default,
-            tags: self.tags.clone(),
-            checksum: self.checksum,
-            fallback_out_dir: self.fallback_out_dir.clone(),
-            sub_burnin: self.sub_burnin,
-            norm_target: self.norm_target,
-            eject_autoclose: self.eject_autoclose,
-            label_regex_replace: self.label_regex_replace.clone(),
-            audio_downmix: self.audio_downmix.clone(),
-            auto_cleanup_days: self.auto_cleanup_days,
-            drive_pool: self.drive_pool.clone(),
-            auto_rip: self.auto_rip,
-            tonemap: self.tonemap.clone(),
-            ignore_errors: self.ignore_errors,
-            start_chapter: self.start_chapter,
-            end_chapter: self.end_chapter,
-            split_chapters: self.split_chapters,
-            angle: self.angle,
-            auto_crop: self.auto_crop,
-            detelecine: self.detelecine,
-            crf: self.crf,
-            spool: self.spool,
-            sector_retries: self.sector_retries,
-            target_size_mb: self.target_size_mb,
-            rip_extras: self.rip_extras,
-            acoustic_profile: Some(self.acoustic_profile.clone()),
-            dual_output: self.dual_output,
-        }
-    }
+impl_encoding_options_sync! {
+    copy: [
+        all_audio, normalize_audio, dual_audio, mkv, iso, subtitles, no_overwrite, auto_boxset,
+        deinterlace, denoise, min_free_gb, no_eject, sub_forced_only, sub_external_srt, ocr,
+        audio_track, hwaccel_fallback, spindown, sub_default, checksum, sub_burnin, norm_target,
+        eject_autoclose, auto_cleanup_days, auto_rip, ignore_errors, start_chapter, end_chapter,
+        split_chapters, angle, auto_crop, detelecine, crf, spool, target_size_mb, rip_extras,
+        dual_output
+    ],
+    clone: [
+        codec, profile, audio_lang, sub_lang, sub_format, webhook_url, webhook_secret,
+        deinterlace_algo, ocr_lang, tesseract, audio_title, audit_log, tags, fallback_out_dir,
+        label_regex_replace, audio_downmix, drive_pool, tonemap
+    ]
 }
 
 impl Args {
@@ -906,89 +824,60 @@ impl From<&Args> for TvModeConfig {
     }
 }
 
-impl From<&Args> for crate::domain::ports::transcoder::TranscodeOptions {
-    fn from(args: &Args) -> Self {
-        Self {
-            transcode: crate::ffmpeg::is_transcode_enabled(args),
-            mkv: args.mkv,
-            codec: args.codec.clone(),
-            profile: args.profile.clone(),
-            preset: args.preset.clone(),
-            hwaccel: args.hwaccel.clone(),
-            hwaccel_fallback: args.hwaccel_fallback,
-            deinterlace: args.deinterlace,
-            deinterlace_algo: args.deinterlace_algo.clone(),
-            denoise: args.denoise,
-            all_audio: args.all_audio,
-            normalize_audio: args.normalize_audio,
-            norm_target: args.norm_target,
-            dual_audio: args.dual_audio,
-            audio_track: args.audio_track,
-            audio_lang: args.audio_lang.clone(),
-            auto_audio_pref: args.auto_audio_pref.clone(),
-            audio_title: args.audio_title.clone(),
-            audio_downmix: args.audio_downmix.clone(),
-            subtitles: args.subtitles,
-            sub_lang: args.sub_lang.clone(),
-            sub_format: args.sub_format.clone(),
-            sub_forced_only: args.sub_forced_only,
-            sub_default: args.sub_default,
-            sub_burnin: args.sub_burnin,
-            tonemap: args.tonemap.clone(),
-            ignore_errors: args.ignore_errors,
-            start_chapter: args.start_chapter,
-            end_chapter: args.end_chapter,
-            split_chapters: args.split_chapters,
-            angle: args.angle,
-            auto_crop: args.auto_crop,
-            detelecine: args.detelecine,
-            crf: args.crf,
-            target_size_mb: args.target_size_mb,
+/// Single-source-of-truth macro generating bidirectional `Args` <-> `TranscodeOptions` conversions.
+macro_rules! impl_transcode_options_sync {
+    (
+        copy: [ $($copy_field:ident),* $(,)? ],
+        clone: [ $($clone_field:ident),* $(,)? ]
+    ) => {
+        impl From<&Args> for crate::domain::ports::transcoder::TranscodeOptions {
+            fn from(args: &Args) -> Self {
+                Self {
+                    transcode: crate::ffmpeg::is_transcode_enabled(args),
+                    $( $copy_field: args.$copy_field, )*
+                    $( $clone_field: args.$clone_field.clone(), )*
+                }
+            }
         }
-    }
+
+        impl From<&crate::domain::ports::transcoder::TranscodeOptions> for Args {
+            fn from(opt: &crate::domain::ports::transcoder::TranscodeOptions) -> Self {
+                Self {
+                    transcode: opt.transcode,
+                    $( $copy_field: opt.$copy_field, )*
+                    $( $clone_field: opt.$clone_field.clone(), )*
+                    ..Default::default()
+                }
+            }
+        }
+    };
 }
 
-impl From<&crate::domain::ports::transcoder::TranscodeOptions> for Args {
-    fn from(opt: &crate::domain::ports::transcoder::TranscodeOptions) -> Self {
-        Self {
-            transcode: opt.transcode,
-            mkv: opt.mkv,
-            codec: opt.codec.clone(),
-            profile: opt.profile.clone(),
-            preset: opt.preset.clone(),
-            hwaccel: opt.hwaccel.clone(),
-            hwaccel_fallback: opt.hwaccel_fallback,
-            deinterlace: opt.deinterlace,
-            deinterlace_algo: opt.deinterlace_algo.clone(),
-            denoise: opt.denoise,
-            all_audio: opt.all_audio,
-            normalize_audio: opt.normalize_audio,
-            norm_target: opt.norm_target,
-            dual_audio: opt.dual_audio,
-            audio_track: opt.audio_track,
-            audio_lang: opt.audio_lang.clone(),
-            auto_audio_pref: opt.auto_audio_pref.clone(),
-            audio_title: opt.audio_title.clone(),
-            audio_downmix: opt.audio_downmix.clone(),
-            subtitles: opt.subtitles,
-            sub_lang: opt.sub_lang.clone(),
-            sub_format: opt.sub_format.clone(),
-            sub_forced_only: opt.sub_forced_only,
-            sub_default: opt.sub_default,
-            sub_burnin: opt.sub_burnin,
-            tonemap: opt.tonemap.clone(),
-            ignore_errors: opt.ignore_errors,
-            start_chapter: opt.start_chapter,
-            end_chapter: opt.end_chapter,
-            split_chapters: opt.split_chapters,
-            angle: opt.angle,
-            auto_crop: opt.auto_crop,
-            detelecine: opt.detelecine,
-            crf: opt.crf,
-            target_size_mb: opt.target_size_mb,
-            ..Default::default()
-        }
-    }
+impl_transcode_options_sync! {
+    copy: [
+        mkv, hwaccel_fallback, deinterlace, denoise, all_audio, normalize_audio, norm_target,
+        dual_audio, audio_track, subtitles, sub_forced_only, sub_default, sub_burnin,
+        ignore_errors, start_chapter, end_chapter, split_chapters, angle, auto_crop, detelecine,
+        crf, target_size_mb
+    ],
+    clone: [
+        codec, profile, preset, hwaccel, deinterlace_algo, audio_lang, auto_audio_pref,
+        audio_title, audio_downmix, sub_lang, sub_format, tonemap
+    ]
+}
+
+/// Evaluates whether video transcoding should be enabled for the given engine/profile/codec flags.
+pub fn resolve_effective_transcode(
+    transcode_flag: bool,
+    engine: &str,
+    profile: &str,
+    codec: &str,
+) -> bool {
+    let is_makemkv_compress =
+        crate::infrastructure::engines::canonical_engine_id(engine) == "makemkv+ffmpeg";
+    transcode_flag
+        || is_makemkv_compress
+        || (!profile.eq_ignore_ascii_case("archival") && !codec.eq_ignore_ascii_case("copy"))
 }
 
 impl From<&Args> for crate::domain::entities::disc::DiscOptions {
