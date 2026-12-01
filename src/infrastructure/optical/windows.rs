@@ -43,14 +43,7 @@ impl TitleProber for PhysicalOpticalDrive {
         {
             return ifo_titles;
         }
-        let titles = crate::ffmpeg::probe_dvd_titles(&self.ffmpeg_path, &self.drive_path, None);
-        titles
-            .into_iter()
-            .map(|t| DvdTitleInfo {
-                title_num: t.title_num,
-                duration_secs: t.duration_secs,
-            })
-            .collect()
+        crate::ffmpeg::probe_dvd_titles(&self.ffmpeg_path, &self.drive_path, None)
     }
 }
 
@@ -70,52 +63,29 @@ impl OpticalDrive for PhysicalOpticalDrive {}
 
 impl DiscInspector for PhysicalOpticalDrive {
     fn read_volume_label(&self, drive_path: &Path) -> Option<String> {
-        let p = drive_path.to_string_lossy();
-        super::disc_analysis::get_volume_label(&p)
+        SystemDiscInspector.read_volume_label(drive_path)
     }
 
     fn compute_fingerprint(&self, drive_path: &Path) -> String {
-        let p = drive_path.to_string_lossy();
-        super::disc_analysis::compute_disc_fingerprint(&p)
+        SystemDiscInspector.compute_fingerprint(drive_path)
     }
 
     fn inspect_protection(&self, drive_path: &Path) -> DiscCopyProtectionReport {
-        super::disc_analysis::inspect_disc_copy_protection(drive_path)
+        SystemDiscInspector.inspect_protection(drive_path)
     }
 }
 
 impl TrayController for PhysicalOpticalDrive {
     fn eject_tray(&self, drive_path: &Path) -> Result<()> {
-        if super::platform::current::eject_tray(drive_path) {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "Failed to eject optical drive tray at {}",
-                drive_path.display()
-            ))
-        }
+        SystemTrayController.eject_tray(drive_path)
     }
 
     fn close_tray(&self, drive_path: &Path) -> Result<()> {
-        if super::platform::current::close_tray(drive_path) {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "Failed to close optical drive tray at {}",
-                drive_path.display()
-            ))
-        }
+        SystemTrayController.close_tray(drive_path)
     }
 
     fn spindown(&self, drive_path: &Path) -> Result<()> {
-        if super::platform::current::spindown(drive_path) {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "Failed to issue spindown to optical drive at {}",
-                drive_path.display()
-            ))
-        }
+        SystemTrayController.spindown(drive_path)
     }
 }
 

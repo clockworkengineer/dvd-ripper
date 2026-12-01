@@ -1,33 +1,46 @@
 //! Optical disc analysis: volume label extraction, deterministic fingerprinting, and copy protection inspection.
 
-use crate::domain::entities::disc::DiscCopyProtectionReport;
+use crate::domain::entities::disc::{DiscCopyProtectionReport, OpticalDiscFormat};
 use std::path::{Path, PathBuf};
 
-/// Normalizes a DVD drive or folder path into a clean `PathBuf`.
+/// Normalizes a DVD/Blu-ray drive or folder path into a clean `PathBuf`
+/// (resolving `"auto"`, empty strings, single drive letters, and trailing backslashes).
 pub fn normalize_dvd_path(input: &str) -> PathBuf {
     let clean = input.trim().trim_matches('"').trim_matches('\'');
+    let resolved = if clean.is_empty() || clean.eq_ignore_ascii_case("auto") {
+        auto_detect_dvd_drive()
+    } else {
+        clean.to_string()
+    };
+
     #[cfg(target_os = "windows")]
     {
-        if clean.len() == 1
-            && clean
+        if resolved.len() == 1
+            && resolved
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphabetic())
         {
-            return PathBuf::from(format!("{}:\\", clean.to_ascii_uppercase()));
+            return PathBuf::from(format!("{}:\\", resolved.to_ascii_uppercase()));
         }
-        if clean.len() == 2 && clean.ends_with(':') {
-            return PathBuf::from(format!("{}\\", clean.to_ascii_uppercase()));
+        if resolved.len() == 2 && resolved.ends_with(':') {
+            return PathBuf::from(format!("{}\\", resolved.to_ascii_uppercase()));
         }
     }
-    PathBuf::from(clean)
+    if resolved.ends_with(':') {
+        PathBuf::from(format!("{}\\", resolved))
+    } else {
+        PathBuf::from(resolved)
+    }
 }
 
-/// Cleans and sanitizes a raw optical volume label string.
+/// Cleans and sanitizes a raw optical volume label string (e.g. `" _ALIENS_DISC_1_\0 "` -> `"ALIENS DISC 1"`).
 pub fn clean_volume_label(label: &str) -> String {
     label
         .trim()
         .trim_matches(char::from(0))
+        .trim()
+        .trim_matches('_')
         .replace('_', " ")
         .trim()
         .to_string()
@@ -402,6 +415,54 @@ pub fn inspect_disc_copy_protection(dvd_path: &Path) -> DiscCopyProtectionReport
         total_bytes,
         diagnostic_notes,
     }
+}
+
+/// Returns true if a Blu-ray disc path contains an `/AACS` copy-protection directory.
+pub fn detect_bluray_aacs(drive_path: &Path) -> bool {
+    let normalized = normalize_dvd_path(&drive_path.to_string_lossy());
+    normalized.join("AACS").is_dir()
+        || normalized.join("aacs").is_dir()
+        || drive_path.join("AACS").is_dir()
+        || drive_path.join("aacs").is_dir()
+}
+
+/// Automatically detects whether a mounted optical disc path is a DVD-Video, Blu-ray (`BDMV`), or Audio CD (`CDDA`).
+pub fn detect_optical_disc_format(drive_path: &Path) -> OpticalDiscFormat {
+    let normalized = normalize_dvd_path(&drive_path.to_string_lossy());
+    if normalized.join("BDMV").join("index.bdmv").exists()
+        || normalized.join("BDMV").join("INDEX.BDMV").exists()
+        || normalized.join("bdmv").join("index.bdmv").exists()
+        || normalized.join("BDMV").is_dir()
+        || normalized.join("bdmv").is_dir()
+        || drive_path.join("BDMV").exists()
+        || drive_path.join("bdmv").exists()
+    {
+        return OpticalDiscFormat::BluRay;
+    }
+
+    if normalized.join("VIDEO_TS").is_dir()
+        || normalized.join("video_ts").is_dir()
+        || normalized.join("VIDEO_TS.IFO").exists()
+        || drive_path.join("VIDEO_TS").is_dir()
+        || drive_path.join("video_ts").is_dir()
+        || drive_path.join("VIDEO_TS.IFO").exists()
+    {
+        return OpticalDiscFormat::DvdVideo;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(drive_path) {
+        for entry in entries.flatten() {
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cda"))
+            {
+                return OpticalDiscFormat::AudioCd;
+            }
+        }
+    }
+
+    OpticalDiscFormat::Unknown
 }
 
 #[cfg(test)]

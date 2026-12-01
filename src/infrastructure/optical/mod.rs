@@ -9,7 +9,8 @@ pub mod windows;
 pub use benchmark::FfmpegDriveBenchmarkService;
 pub use disc_analysis::{
     auto_detect_dvd_drive, clean_volume_label, compute_disc_fingerprint, default_dvd_drive_path,
-    detect_dvd_drives, get_volume_label, inspect_disc_copy_protection, normalize_dvd_path,
+    detect_bluray_aacs, detect_dvd_drives, detect_optical_disc_format, get_volume_label,
+    inspect_disc_copy_protection, normalize_dvd_path,
 };
 pub use ifo_parser::{
     probe_dvd_cell_topologies_ifo, probe_dvd_titles_ifo, probe_title_details_ifo,
