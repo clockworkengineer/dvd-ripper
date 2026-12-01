@@ -549,121 +549,35 @@ impl GuiApplicationController {
                 return;
             }
 
-            let task_transcoder: Arc<dyn crate::domain::ports::transcoder::Transcoder> = if spec
-                .engine
-                .eq_ignore_ascii_case("auto")
-            {
-                if disc_format.is_bluray() {
-                    // Blu-ray Auto pipeline: only use Blu-ray-capable transcoders (skip DVD-only FFmpeg & Native IFO)
-                    let mut engines: Vec<(
-                        &'static str,
-                        Arc<dyn crate::domain::ports::transcoder::Transcoder>,
-                    )> = Vec::new();
-                    if registry.is_available("makemkv", &engine_cfg) {
-                        let primary_mkv = if trans_options.transcode {
-                            "makemkv+ffmpeg"
-                        } else {
-                            "makemkv"
-                        };
-                        if let Ok(mkv) = registry.create_transcoder(
-                            primary_mkv,
-                            &engine_cfg,
-                            trans_options.clone(),
-                        ) {
-                            engines.push((primary_mkv, mkv));
-                        }
-                    }
-                    if !is_encrypted
-                        && registry.is_available("handbrake", &engine_cfg)
-                        && let Ok(hb) = registry.create_transcoder(
-                            "handbrake",
-                            &engine_cfg,
-                            trans_options.clone(),
-                        )
-                    {
-                        engines.push(("handbrake", hb));
-                    }
-                    if engines.is_empty() && !spec.is_iso {
-                        let _ = tx.send(ProgressEvent::Error(
-                            "No Blu-ray compatible transcoder is available. Please install MakeMKV (makemkvcon) and configure its path in Settings."
-                                .to_string(),
-                        ));
-                        return;
-                    }
-                    let _ = tx.send(ProgressEvent::Log(format!(
-                        "[Blu-ray Auto Pipeline] Selected relevant engines: {}",
-                        engines
-                            .iter()
-                            .map(|(n, _)| *n)
-                            .collect::<Vec<_>>()
-                            .join(" -> ")
-                    )));
-                    Arc::new(crate::infrastructure::engines::AutoFallbackTranscoder::new(
-                        engines,
+            let task_transcoder: Arc<dyn crate::domain::ports::transcoder::Transcoder> =
+                if spec.is_iso {
+                    Arc::new(crate::infrastructure::ffmpeg::FfmpegTranscoder::with_args(
+                        &spec.ffmpeg_path,
+                        base_args.clone(),
                     ))
                 } else {
-                    // DVD-Video Auto pipeline: Smart fallback across DVD-compatible engines
-                    let ffmpeg_transcoder =
-                        Arc::new(crate::infrastructure::ffmpeg::FfmpegTranscoder::with_args(
-                            &spec.ffmpeg_path,
-                            base_args.clone(),
-                        ));
-                    let native_transcoder = registry
-                        .create_transcoder("native", &engine_cfg, trans_options.clone())
-                        .unwrap_or_else(|_| {
-                            Arc::new(crate::infrastructure::engines::NativeIfoTranscoder::new(
-                                &spec.ffmpeg_path,
-                                trans_options.clone(),
-                            ))
-                        });
-
-                    let mut engines: Vec<(
-                        &'static str,
-                        Arc<dyn crate::domain::ports::transcoder::Transcoder>,
-                    )> = vec![
-                        ("ffmpeg", ffmpeg_transcoder),
-                        ("native_ifo", native_transcoder),
-                    ];
-                    if registry.is_available("handbrake", &engine_cfg)
-                        && let Ok(hb) = registry.create_transcoder(
-                            "handbrake",
-                            &engine_cfg,
-                            trans_options.clone(),
-                        )
-                    {
-                        engines.push(("handbrake", hb));
-                    }
-                    if registry.is_available("makemkv", &engine_cfg) {
-                        let mkv_engine = if trans_options.transcode {
-                            "makemkv+ffmpeg"
-                        } else {
-                            "makemkv"
-                        };
-                        if let Ok(mkv) =
-                            registry.create_transcoder(mkv_engine, &engine_cfg, trans_options)
-                        {
-                            engines.push((mkv_engine, mkv));
+                    match registry.build_transcoder_for_disc(
+                        &spec.engine,
+                        disc_format,
+                        is_encrypted,
+                        &engine_cfg,
+                        trans_options,
+                    ) {
+                        Ok((transcoder, selected_names)) => {
+                            if spec.engine.eq_ignore_ascii_case("auto") && disc_format.is_bluray() {
+                                let _ = tx.send(ProgressEvent::Log(format!(
+                                    "[Blu-ray Auto Pipeline] Selected relevant engines: {}",
+                                    selected_names.join(" -> ")
+                                )));
+                            }
+                            transcoder
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ProgressEvent::Error(e.to_string()));
+                            return;
                         }
                     }
-                    Arc::new(crate::infrastructure::engines::AutoFallbackTranscoder::new(
-                        engines,
-                    ))
-                }
-            } else if spec.engine.eq_ignore_ascii_case("ffmpeg") {
-                Arc::new(crate::infrastructure::ffmpeg::FfmpegTranscoder::with_args(
-                    &spec.ffmpeg_path,
-                    base_args.clone(),
-                ))
-            } else {
-                registry
-                    .create_transcoder(&spec.engine, &engine_cfg, trans_options)
-                    .unwrap_or_else(|_| {
-                        Arc::new(crate::infrastructure::ffmpeg::FfmpegTranscoder::with_args(
-                            &spec.ffmpeg_path,
-                            base_args.clone(),
-                        ))
-                    })
-            };
+                };
             let single_title_uc = crate::application::rip_single_title::RipSingleTitleUseCase::new(
                 task_transcoder.clone(),
                 container.notifier.clone(),

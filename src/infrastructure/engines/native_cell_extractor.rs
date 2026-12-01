@@ -637,21 +637,11 @@ impl Transcoder for NativeIfoTranscoder {
             cmd.arg("-map").arg("0:s?");
         }
 
-        if !self.options.transcode || self.options.codec.eq_ignore_ascii_case("copy") {
-            cmd.arg("-c").arg("copy");
-        } else {
-            let vcodec = crate::ffmpeg::resolve_video_codec_name(&self.options.codec);
-            cmd.arg("-c:v")
-                .arg(vcodec)
-                .arg("-preset")
-                .arg(&self.options.preset)
-                .arg("-crf")
-                .arg(self.options.crf.unwrap_or(20).to_string())
-                .arg("-c:a")
-                .arg("aac")
-                .arg("-b:a")
-                .arg("192k");
-        }
+        crate::infrastructure::ffmpeg::builder::apply_standard_transcode_encoding(
+            &mut cmd,
+            &self.options,
+            true,
+        );
 
         cmd.arg(job.output_path);
         let status = cmd.status();

@@ -20,6 +20,19 @@ pub struct MakeMkvTranscoder {
     makemkv_path: String,
 }
 
+const MAKEMKV_BINARY_SPEC: super::ExternalBinarySpec<'static> = super::ExternalBinarySpec {
+    default_aliases: &["makemkvcon", "makemkv"],
+    windows_subpaths: &[r"MakeMKV\makemkvcon64.exe", r"MakeMKV\makemkvcon.exe"],
+    macos_paths: &[
+        "/Applications/MakeMKV.app/Contents/MacOS/makemkvcon",
+        "/usr/local/bin/makemkvcon",
+        "/opt/homebrew/bin/makemkvcon",
+    ],
+    unix_paths: &["/usr/bin/makemkvcon", "/usr/local/bin/makemkvcon"],
+    probe_args: &["-r", "info"],
+    accepted_exit_codes: &[1],
+};
+
 impl MakeMkvTranscoder {
     /// Creates a new `MakeMkvTranscoder`, automatically resolving default paths if necessary.
     pub fn new(makemkv_path: impl Into<String>) -> Self {
@@ -30,90 +43,19 @@ impl MakeMkvTranscoder {
         }
     }
 
-    /// Resolves the MakeMKV CLI executable path.
-    ///
-    /// If the configured path is explicitly set to an existing file, it is returned.
-    /// If the default executable name ("makemkvcon" / "makemkv" or empty) is used,
-    /// it checks whether it is available in system PATH; if not, it automatically searches
-    /// well-known standard installation paths (e.g. `C:\Program Files (x86)\MakeMKV\makemkvcon64.exe`).
+    /// Resolves the MakeMKV CLI executable path via PATH and standard OS install directories.
     pub fn resolve_path(configured_path: &str) -> String {
-        let trimmed = configured_path.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("makemkvcon")
-            || trimmed.eq_ignore_ascii_case("makemkv")
-        {
-            if Self::check_binary(trimmed) {
-                return trimmed.to_string();
-            }
-            if let Some(found) = Self::find_installed_makemkv() {
-                return found;
-            }
-            return trimmed.to_string();
-        }
-
-        let p = Path::new(trimmed);
-        if p.is_file() || Self::check_binary(trimmed) {
-            return trimmed.to_string();
-        }
-
-        trimmed.to_string()
+        MAKEMKV_BINARY_SPEC.resolve_path(configured_path)
     }
 
     /// Searches well-known operating system default installation directories for MakeMKV.
     pub fn find_installed_makemkv() -> Option<String> {
-        let mut candidates = Vec::new();
-
-        #[cfg(target_os = "windows")]
-        {
-            if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-                candidates.push(format!(r"{}\MakeMKV\makemkvcon64.exe", pf86));
-                candidates.push(format!(r"{}\MakeMKV\makemkvcon.exe", pf86));
-            }
-            if let Ok(pf) = std::env::var("ProgramFiles") {
-                candidates.push(format!(r"{}\MakeMKV\makemkvcon64.exe", pf));
-                candidates.push(format!(r"{}\MakeMKV\makemkvcon.exe", pf));
-            }
-            candidates.push(r"C:\Program Files (x86)\MakeMKV\makemkvcon64.exe".to_string());
-            candidates.push(r"C:\Program Files (x86)\MakeMKV\makemkvcon.exe".to_string());
-            candidates.push(r"C:\Program Files\MakeMKV\makemkvcon64.exe".to_string());
-            candidates.push(r"C:\Program Files\MakeMKV\makemkvcon.exe".to_string());
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            candidates.push("/Applications/MakeMKV.app/Contents/MacOS/makemkvcon".to_string());
-            candidates.push("/usr/local/bin/makemkvcon".to_string());
-            candidates.push("/opt/homebrew/bin/makemkvcon".to_string());
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            candidates.push("/usr/bin/makemkvcon".to_string());
-            candidates.push("/usr/local/bin/makemkvcon".to_string());
-        }
-
-        candidates
-            .into_iter()
-            .find(|candidate| Path::new(candidate).is_file())
-    }
-
-    /// Internal probe verifying whether a binary path can be executed and responds.
-    fn check_binary(path: &str) -> bool {
-        let mut cmd = Command::new(path);
-        crate::utils::configure_silent_command(&mut cmd);
-        cmd.arg("-r")
-            .arg("info")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success() || s.code() == Some(1))
-            .unwrap_or(false)
+        MAKEMKV_BINARY_SPEC.find_installed()
     }
 
     /// Checks whether `makemkvcon` is available in PATH or at the specified executable path.
     pub fn is_available(path: &str) -> bool {
-        let resolved = Self::resolve_path(path);
-        Self::check_binary(&resolved)
+        MAKEMKV_BINARY_SPEC.is_available(path)
     }
 
     /// Parses MakeMKV robot progress line:

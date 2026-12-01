@@ -450,11 +450,7 @@ pub fn format_movie_folder_custom(title: &str, year: Option<u32>, films_dir: &st
 
 /// Resolves target FFmpeg library video encoder name from user codec string ("h264", "hevc", "av1").
 pub fn resolve_video_codec_name(codec: &str) -> &'static str {
-    match codec.to_lowercase().as_str() {
-        "hevc" | "h265" => "libx265",
-        "av1" => "libsvtav1",
-        _ => "libx264",
-    }
+    DefaultVideoCodecResolver.resolve(codec)
 }
 
 /// Open/Closed Principle (OCP/SOLID): Re-export video codec strategy resolvers from domain.

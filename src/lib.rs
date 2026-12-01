@@ -331,64 +331,27 @@ impl AppContainer {
             &args.handbrake,
         );
         let registry = crate::infrastructure::engines::TranscoderRegistry::default();
+        let disc_path = crate::dvd::normalize_dvd_path(&args.input);
+        let disc_format = crate::dvd::detect_optical_disc_format(&disc_path);
+        let is_encrypted = disc_format.is_bluray() && crate::dvd::detect_bluray_aacs(&disc_path);
 
-        let transcoder: Arc<dyn Transcoder> = if args.engine.eq_ignore_ascii_case("auto") {
-            // "auto" smart fallback: FFmpeg -> Native IFO -> HandBrake -> MakeMKV
-            let ffmpeg_transcoder = registry
-                .create_transcoder("ffmpeg", &engine_cfg, trans_options.clone())
-                .unwrap_or_else(|_| {
-                    Arc::new(
-                        crate::infrastructure::ffmpeg::FfmpegTranscoder::with_options(
-                            &args.ffmpeg,
-                            trans_options.clone(),
-                        ),
-                    )
-                });
-            let native_transcoder = registry
-                .create_transcoder("native", &engine_cfg, trans_options.clone())
-                .unwrap_or_else(|_| {
-                    Arc::new(crate::infrastructure::engines::NativeIfoTranscoder::new(
+        let transcoder: Arc<dyn Transcoder> = registry
+            .build_transcoder_for_disc(
+                &args.engine,
+                disc_format,
+                is_encrypted,
+                &engine_cfg,
+                trans_options.clone(),
+            )
+            .map(|(t, _)| t)
+            .unwrap_or_else(|_| {
+                Arc::new(
+                    crate::infrastructure::ffmpeg::FfmpegTranscoder::with_options(
                         &args.ffmpeg,
-                        trans_options.clone(),
-                    ))
-                });
-
-            let mut engines: Vec<(&'static str, Arc<dyn Transcoder>)> = vec![
-                ("ffmpeg", ffmpeg_transcoder),
-                ("native_ifo", native_transcoder),
-            ];
-            if registry.is_available("handbrake", &engine_cfg)
-                && let Ok(hb) =
-                    registry.create_transcoder("handbrake", &engine_cfg, trans_options.clone())
-            {
-                engines.push(("handbrake", hb));
-            }
-            if registry.is_available("makemkv", &engine_cfg) {
-                let mkv_engine = if trans_options.transcode {
-                    "makemkv+ffmpeg"
-                } else {
-                    "makemkv"
-                };
-                if let Ok(mkv) = registry.create_transcoder(mkv_engine, &engine_cfg, trans_options)
-                {
-                    engines.push((mkv_engine, mkv));
-                }
-            }
-            Arc::new(crate::infrastructure::engines::AutoFallbackTranscoder::new(
-                engines,
-            ))
-        } else {
-            registry
-                .create_transcoder(&args.engine, &engine_cfg, trans_options.clone())
-                .unwrap_or_else(|_| {
-                    Arc::new(
-                        crate::infrastructure::ffmpeg::FfmpegTranscoder::with_options(
-                            &args.ffmpeg,
-                            trans_options,
-                        ),
-                    )
-                })
-        };
+                        trans_options,
+                    ),
+                )
+            });
 
         Self {
             transcoder,

@@ -1,10 +1,144 @@
 use crate::cli::Args;
+use crate::domain::ports::transcoder::ProgressObserver;
 use crate::ffmpeg::ProgressEvent;
-use anyhow::Result;
+use crate::infrastructure::ffmpeg::progress_parser::parse_ffmpeg_progress_bytes;
+use anyhow::{Context, Result, anyhow};
+use std::io::Read;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+
+/// Spawns an FFmpeg `Command`, streams stderr lines through zero-allocation progress parsing,
+/// handles cooperative cancellation with [`ChildGuard`], and cleans up partial outputs on error/cancel.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_ffmpeg_command_with_progress(
+    mut cmd: Command,
+    ffmpeg_label: &str,
+    output_path: &Path,
+    expected_duration_secs: Option<f64>,
+    progress_range: (f64, f64),
+    speed_prefix: Option<&str>,
+    observer: Option<&dyn ProgressObserver>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<()> {
+    if output_path.exists() {
+        let _ = std::fs::remove_file(output_path);
+    }
+
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::null());
+
+    let raw_child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn FFmpeg process ('{}'). Is FFmpeg installed?",
+            ffmpeg_label
+        )
+    })?;
+    let mut child = ChildGuard::new(raw_child);
+
+    let mut stderr = child
+        .as_mut()
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("Failed to capture FFmpeg stderr"))?;
+
+    let mut total_duration = expected_duration_secs.unwrap_or(0.0);
+    let mut buf = [0u8; 1024];
+    let mut line_bytes = Vec::new();
+    let (range_start, range_span) = (
+        progress_range.0,
+        (progress_range.1 - progress_range.0).max(0.0),
+    );
+
+    loop {
+        if let Some(ref flag) = cancel_flag
+            && flag.load(Ordering::SeqCst)
+        {
+            let _ = child.as_mut().kill();
+            let _ = child.as_mut().wait();
+            if output_path.exists() {
+                let _ = std::fs::remove_file(output_path);
+            }
+            return Err(anyhow!("FFmpeg transcode cancelled by user."));
+        }
+
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        if !line_bytes.is_empty() {
+                            let line_str = String::from_utf8_lossy(&line_bytes);
+
+                            if total_duration <= 0.0
+                                && let Some(pos) = line_str.find("Duration: ")
+                            {
+                                let end = (pos + 21).min(line_str.len());
+                                if let Some(dur) =
+                                    crate::utils::parse_duration(&line_str[pos + 10..end])
+                                {
+                                    total_duration = dur;
+                                }
+                            }
+
+                            if let Some(slice) = parse_ffmpeg_progress_bytes(&line_bytes) {
+                                if total_duration > 0.0
+                                    && let Some(time) = slice.time_secs
+                                {
+                                    let pct = (time / total_duration).clamp(0.0, 1.0);
+                                    let mapped_pct = range_start + (pct * range_span);
+                                    let fps_str = slice
+                                        .fps
+                                        .map(|f| format!("{:.1}", f))
+                                        .unwrap_or_else(|| "N/A".to_string());
+                                    let raw_speed = slice.speed.unwrap_or("1.0x");
+                                    let speed_str = match speed_prefix {
+                                        Some(prefix) => format!("{} {}", prefix, raw_speed),
+                                        None => raw_speed.to_string(),
+                                    };
+                                    if let Some(obs) = observer {
+                                        obs.on_progress(mapped_pct, &fps_str, &speed_str);
+                                    }
+                                }
+                            } else if (line_str.starts_with('[')
+                                || line_str.contains("error")
+                                || line_str.contains("Error"))
+                                && let Some(obs) = observer
+                            {
+                                obs.on_log(&line_str);
+                            }
+                            line_bytes.clear();
+                        }
+                    } else {
+                        line_bytes.push(b);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    let status = child
+        .as_mut()
+        .wait()
+        .context("Failed to wait on FFmpeg process")?;
+    child.disarm();
+
+    if !status.success() {
+        if output_path.exists() {
+            let _ = std::fs::remove_file(output_path);
+        }
+        return Err(anyhow!(
+            "FFmpeg transcoding exited with non-zero code: {:?}",
+            status.code()
+        ));
+    }
+
+    Ok(())
+}
 
 /// Executes an FFmpeg transcode process with live stderr progress parsing and graceful cancellation support.
 #[allow(clippy::too_many_arguments)]

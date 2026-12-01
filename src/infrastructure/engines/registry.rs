@@ -527,6 +527,98 @@ impl TranscoderRegistry {
             .map(|f| f.engine_id())
             .collect()
     }
+
+    /// Builds the effective [`Transcoder`] for `engine_name` (including disc-format-aware `"auto"`
+    /// fallback orchestration), returning both the transcoder and the ordered names of selected engines.
+    ///
+    /// For Blu-ray (`BDMV`) discs in `"auto"` mode, DVD-only `ffmpeg` and `native` engines are skipped
+    /// in favor of `makemkv` / `makemkv+ffmpeg` (and `handbrake` when unencrypted).
+    pub fn build_transcoder_for_disc(
+        &self,
+        engine_name: &str,
+        disc_format: OpticalDiscFormat,
+        is_encrypted: bool,
+        config: &EngineConfig,
+        options: TranscodeOptions,
+    ) -> Result<(Arc<dyn Transcoder>, Vec<&'static str>)> {
+        if !engine_name.eq_ignore_ascii_case("auto") {
+            let transcoder = self
+                .create_transcoder(engine_name, config, options.clone())
+                .unwrap_or_else(|_| {
+                    let bin = if config.ffmpeg_bin.trim().is_empty() {
+                        "ffmpeg"
+                    } else {
+                        &config.ffmpeg_bin
+                    };
+                    Arc::new(FfmpegTranscoder::with_options(bin, options))
+                });
+            let id = canonical_engine_id(engine_name);
+            return Ok((transcoder, vec![id]));
+        }
+
+        if disc_format.is_bluray() {
+            let mut engines: Vec<(&'static str, Arc<dyn Transcoder>)> = Vec::new();
+            if self.is_available("makemkv", config) {
+                let primary_mkv = if options.transcode {
+                    "makemkv+ffmpeg"
+                } else {
+                    "makemkv"
+                };
+                if let Ok(mkv) = self.create_transcoder(primary_mkv, config, options.clone()) {
+                    engines.push((primary_mkv, mkv));
+                }
+            }
+            if !is_encrypted
+                && self.is_available("handbrake", config)
+                && let Ok(hb) = self.create_transcoder("handbrake", config, options.clone())
+            {
+                engines.push(("handbrake", hb));
+            }
+            if engines.is_empty() {
+                return Err(anyhow!(
+                    "No Blu-ray compatible transcoder is available. Please install MakeMKV (makemkvcon) and configure its path in Settings."
+                ));
+            }
+            let names: Vec<&'static str> = engines.iter().map(|(n, _)| *n).collect();
+            return Ok((Arc::new(super::AutoFallbackTranscoder::new(engines)), names));
+        }
+
+        let ffmpeg_bin = if config.ffmpeg_bin.trim().is_empty() {
+            "ffmpeg"
+        } else {
+            &config.ffmpeg_bin
+        };
+        let ffmpeg_transcoder = self
+            .create_transcoder("ffmpeg", config, options.clone())
+            .unwrap_or_else(|_| {
+                Arc::new(FfmpegTranscoder::with_options(ffmpeg_bin, options.clone()))
+            });
+        let native_transcoder = self
+            .create_transcoder("native", config, options.clone())
+            .unwrap_or_else(|_| Arc::new(NativeIfoTranscoder::new(ffmpeg_bin, options.clone())));
+
+        let mut engines: Vec<(&'static str, Arc<dyn Transcoder>)> = vec![
+            ("ffmpeg", ffmpeg_transcoder),
+            ("native_ifo", native_transcoder),
+        ];
+        if self.is_available("handbrake", config)
+            && let Ok(hb) = self.create_transcoder("handbrake", config, options.clone())
+        {
+            engines.push(("handbrake", hb));
+        }
+        if self.is_available("makemkv", config) {
+            let mkv_engine = if options.transcode {
+                "makemkv+ffmpeg"
+            } else {
+                "makemkv"
+            };
+            if let Ok(mkv) = self.create_transcoder(mkv_engine, config, options) {
+                engines.push((mkv_engine, mkv));
+            }
+        }
+        let names: Vec<&'static str> = engines.iter().map(|(n, _)| *n).collect();
+        Ok((Arc::new(super::AutoFallbackTranscoder::new(engines)), names))
+    }
 }
 
 #[cfg(test)]

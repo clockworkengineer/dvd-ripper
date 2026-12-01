@@ -108,62 +108,30 @@ impl Transcoder for FfmpegTranscoder {
 
         if let Some(obs) = observer {
             obs.on_progress(0.0, "N/A", "N/A");
-            let (tx, rx) = std::sync::mpsc::channel();
+        }
 
-            let args_clone = args.clone();
-            let source_dvd = job.source_dvd.to_path_buf();
-            let output_path = job.output_path.to_path_buf();
-            let display_title = job.display_title.to_string();
-            let expected_duration_secs = job.expected_duration_secs;
-            let cancel_clone = cancel_flag;
+        let source_dvd = job.source_dvd.to_path_buf();
+        let output_path = job.output_path.to_path_buf();
+        let display_title = job.display_title.to_string();
+        let expected_duration_secs = job.expected_duration_secs;
 
-            let worker = std::thread::spawn(move || {
+        crate::infrastructure::pipeline::run_with_progress_bridge(
+            observer,
+            "FFmpeg transcoding",
+            move |tx| {
                 crate::ffmpeg::run_ffmpeg_with_channel(
-                    &args_clone,
+                    &args,
                     &source_dvd,
                     &output_path,
                     &display_title,
                     expected_duration_secs,
-                    Some(tx),
+                    tx,
                     None,
-                    cancel_clone,
+                    cancel_flag,
                     is_batch,
                 )
-            });
-
-            while let Ok(event) = rx.recv() {
-                match event {
-                    crate::ffmpeg::ProgressEvent::Progress {
-                        percent,
-                        fps,
-                        speed,
-                    } => {
-                        obs.on_progress(percent, &fps, &speed);
-                    }
-                    crate::ffmpeg::ProgressEvent::Log(line) => {
-                        obs.on_log(&line);
-                    }
-                    _ => {}
-                }
-            }
-
-            match worker.join() {
-                Ok(res) => res,
-                Err(_) => Err(anyhow::anyhow!("FFmpeg transcoding thread panicked")),
-            }
-        } else {
-            crate::ffmpeg::run_ffmpeg_with_channel(
-                &args,
-                job.source_dvd,
-                job.output_path,
-                job.display_title,
-                job.expected_duration_secs,
-                None,
-                None,
-                cancel_flag,
-                is_batch,
-            )
-        }
+            },
+        )
     }
 }
 

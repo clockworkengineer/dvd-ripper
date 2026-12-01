@@ -11,20 +11,19 @@
 //! 3. RAII Cleanup: Automatically deletes the multi-gigabyte intermediate temporary file
 //!    upon completion, failure, or user cancellation.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 
 use crate::domain::ports::transcoder::{
     ProgressObserver, TranscodeJob, TranscodeOptions, Transcoder,
 };
 use crate::infrastructure::engines::MakeMkvTranscoder;
-use crate::infrastructure::ffmpeg::ChildGuard;
-use crate::infrastructure::ffmpeg::progress_parser::parse_ffmpeg_progress_bytes;
+use crate::infrastructure::ffmpeg::builder::apply_standard_transcode_encoding;
+use crate::infrastructure::ffmpeg::process_runner::stream_ffmpeg_command_with_progress;
 use crate::infrastructure::storage::TempResource;
 
 /// Two-stage pipeline transcoder: MakeMKV optical decryption -> FFmpeg compression pass.
@@ -116,36 +115,8 @@ impl MakeMkvFfmpegTranscoder {
             cmd.arg("-vf").arg(vf_filters.join(","));
         }
 
-        // Video encoding options
-        if self.options.codec.eq_ignore_ascii_case("copy")
-            || (!self.options.transcode && self.options.profile.eq_ignore_ascii_case("archival"))
-        {
-            cmd.arg("-c:v").arg("copy");
-        } else {
-            if self.options.hwaccel != "none" && !self.options.hwaccel.is_empty() {
-                crate::ffmpeg::apply_hwaccel_encoder(
-                    &mut cmd,
-                    &self.options.hwaccel,
-                    &self.options.preset,
-                );
-            } else {
-                let vcodec = crate::ffmpeg::resolve_video_codec_name(&self.options.codec);
-                cmd.arg("-c:v").arg(vcodec);
-                cmd.arg("-preset").arg(&self.options.preset);
-            }
-            cmd.arg("-crf")
-                .arg(self.options.crf.unwrap_or(20).to_string());
-        }
-
-        // Audio encoding options
-        if self.options.codec.eq_ignore_ascii_case("copy") {
-            cmd.arg("-c:a").arg("copy");
-        } else if self.options.normalize_audio {
-            cmd.arg("-af").arg("loudnorm=I=-16:TP=-1.5:LRA=11");
-            cmd.arg("-c:a").arg("aac").arg("-b:a").arg("192k");
-        } else {
-            cmd.arg("-c:a").arg("aac").arg("-b:a").arg("192k");
-        }
+        // Video & audio encoding options (shared canonical FFmpeg builder helper)
+        apply_standard_transcode_encoding(&mut cmd, &self.options, false);
 
         // Chapters mapping
         cmd.arg("-map_chapters").arg("0");
@@ -163,118 +134,17 @@ impl MakeMkvFfmpegTranscoder {
         observer: Option<&dyn ProgressObserver>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
-        if output_path.exists() {
-            let _ = std::fs::remove_file(output_path);
-        }
-
-        let mut cmd = self.build_ffmpeg_command(input_file, output_path);
-        cmd.stderr(std::process::Stdio::piped());
-        cmd.stdout(std::process::Stdio::null());
-
-        let raw_child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to spawn FFmpeg process ('{}'). Is FFmpeg installed?",
-                self.ffmpeg_path
-            )
-        })?;
-        let mut child = ChildGuard::new(raw_child);
-
-        let mut stderr = child
-            .as_mut()
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture FFmpeg stderr"))?;
-
-        let mut total_duration = expected_duration_secs.unwrap_or(0.0);
-        let mut buf = [0u8; 1024];
-        let mut line_bytes = Vec::new();
-
-        loop {
-            if let Some(ref flag) = cancel_flag
-                && flag.load(Ordering::SeqCst)
-            {
-                let _ = child.as_mut().kill();
-                let _ = child.as_mut().wait();
-                if output_path.exists() {
-                    let _ = std::fs::remove_file(output_path);
-                }
-                return Err(anyhow!("FFmpeg transcode cancelled by user."));
-            }
-
-            match stderr.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    for &b in &buf[..n] {
-                        if b == b'\r' || b == b'\n' {
-                            if !line_bytes.is_empty() {
-                                let line_str = String::from_utf8_lossy(&line_bytes);
-
-                                if total_duration <= 0.0
-                                    && let Some(pos) = line_str.find("Duration: ")
-                                {
-                                    let end = (pos + 21).min(line_str.len());
-                                    if let Some(dur) =
-                                        crate::utils::parse_duration(&line_str[pos + 10..end])
-                                    {
-                                        total_duration = dur;
-                                    }
-                                }
-
-                                if let Some(slice) = parse_ffmpeg_progress_bytes(&line_bytes) {
-                                    if total_duration > 0.0
-                                        && let Some(time) = slice.time_secs
-                                    {
-                                        let pct = (time / total_duration * 100.0).clamp(0.0, 100.0);
-                                        // Stage 2 is 50% to 100% of overall progress
-                                        let overall_pct = 50.0 + (pct * 0.5);
-                                        let fps_str = slice
-                                            .fps
-                                            .map(|f| format!("{:.1}", f))
-                                            .unwrap_or_else(|| "N/A".to_string());
-                                        let speed_str = format!(
-                                            "[Stage 2/2: FFmpeg Compress] {}",
-                                            slice.speed.unwrap_or("1.0x")
-                                        );
-                                        if let Some(obs) = observer {
-                                            obs.on_progress(overall_pct, &fps_str, &speed_str);
-                                        }
-                                    }
-                                } else if (line_str.starts_with('[')
-                                    || line_str.contains("error")
-                                    || line_str.contains("Error"))
-                                    && let Some(obs) = observer
-                                {
-                                    obs.on_log(&line_str);
-                                }
-                                line_bytes.clear();
-                            }
-                        } else {
-                            line_bytes.push(b);
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-
-        let status = child
-            .as_mut()
-            .wait()
-            .context("Failed to wait on FFmpeg process")?;
-        child.disarm();
-
-        if !status.success() {
-            if output_path.exists() {
-                let _ = std::fs::remove_file(output_path);
-            }
-            return Err(anyhow!(
-                "FFmpeg transcoding exited with non-zero code: {:?}",
-                status.code()
-            ));
-        }
-
-        Ok(())
+        let cmd = self.build_ffmpeg_command(input_file, output_path);
+        stream_ffmpeg_command_with_progress(
+            cmd,
+            &self.ffmpeg_path,
+            output_path,
+            expected_duration_secs,
+            (50.0, 100.0),
+            Some("[Stage 2/2: FFmpeg Compress]"),
+            observer,
+            cancel_flag,
+        )
     }
 }
 

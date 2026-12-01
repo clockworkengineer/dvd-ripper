@@ -8,12 +8,15 @@
 //! - [`MakeMkvFfmpegTranscoder`]: Two-stage pipeline adapter combining MakeMKV decryption with FFmpeg compression
 //! - [`AutoFallbackTranscoder`]: Composite fallback orchestrator across multiple engines
 
+pub mod binary_resolver;
 pub mod fallback;
 pub mod handbrake;
 pub mod makemkv;
 pub mod makemkv_ffmpeg;
 pub mod native_cell_extractor;
 pub mod registry;
+
+pub use binary_resolver::ExternalBinarySpec;
 
 pub use fallback::AutoFallbackTranscoder;
 pub use handbrake::HandBrakeTranscoder;

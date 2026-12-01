@@ -1,0 +1,139 @@
+//! Shared external binary discovery and availability probing for optical ripping engines.
+//!
+//! Eliminates duplicated PATH probing and OS standard installation directory lookups
+//! across `HandBrakeTranscoder`, `MakeMkvTranscoder`, and other external CLI adapters.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Declarative specification for locating and probing an external CLI executable.
+#[derive(Debug, Clone, Copy)]
+pub struct ExternalBinarySpec<'a> {
+    /// Default names/aliases that trigger PATH + standard install folder discovery (case-insensitive).
+    pub default_aliases: &'a [&'a str],
+    /// Relative subpaths under Windows `ProgramFiles` and `ProgramFiles(x86)`.
+    pub windows_subpaths: &'a [&'a str],
+    /// Absolute candidate paths on macOS.
+    pub macos_paths: &'a [&'a str],
+    /// Absolute candidate paths on Linux / other Unix systems.
+    pub unix_paths: &'a [&'a str],
+    /// Arguments passed when probing executable liveness (e.g. `["--version"]` or `["-r", "info"]`).
+    pub probe_args: &'a [&'a str],
+    /// Additional non-zero exit codes treated as a healthy binary response (e.g. MakeMKV returns `1` on bare `info`).
+    pub accepted_exit_codes: &'a [i32],
+}
+
+impl<'a> ExternalBinarySpec<'a> {
+    /// Probes whether the binary at `path` can be executed and exits with an accepted status code.
+    pub fn check_binary(&self, path: &str) -> bool {
+        let mut cmd = Command::new(path);
+        crate::utils::configure_silent_command(&mut cmd);
+        cmd.args(self.probe_args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| {
+                s.success()
+                    || s.code()
+                        .is_some_and(|code| self.accepted_exit_codes.contains(&code))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Searches OS-standard installation directories for an existing executable file.
+    pub fn find_installed(&self) -> Option<String> {
+        let mut candidates = Vec::new();
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut roots = Vec::new();
+            if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+                roots.push(pf86);
+            }
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                roots.push(pf);
+            }
+            roots.push(r"C:\Program Files (x86)".to_string());
+            roots.push(r"C:\Program Files".to_string());
+
+            for root in roots {
+                for sub in self.windows_subpaths {
+                    candidates.push(format!(r"{}\{}", root, sub));
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            for p in self.macos_paths {
+                candidates.push((*p).to_string());
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            for p in self.unix_paths {
+                candidates.push((*p).to_string());
+            }
+        }
+
+        candidates
+            .into_iter()
+            .find(|candidate| Path::new(candidate).is_file())
+    }
+
+    /// Resolves a user-configured binary path, auto-discovering standard install locations for default aliases.
+    pub fn resolve_path(&self, configured_path: &str) -> String {
+        let trimmed = configured_path.trim();
+        let is_default_alias = trimmed.is_empty()
+            || self
+                .default_aliases
+                .iter()
+                .any(|alias| trimmed.eq_ignore_ascii_case(alias));
+
+        if is_default_alias {
+            if !trimmed.is_empty() && self.check_binary(trimmed) {
+                return trimmed.to_string();
+            }
+            if let Some(found) = self.find_installed() {
+                return found;
+            }
+            return trimmed.to_string();
+        }
+
+        let p = Path::new(trimmed);
+        if p.is_file() || self.check_binary(trimmed) {
+            return trimmed.to_string();
+        }
+
+        trimmed.to_string()
+    }
+
+    /// Returns true if the resolved executable is installed and responds to the probe command.
+    pub fn is_available(&self, configured_path: &str) -> bool {
+        let resolved = self.resolve_path(configured_path);
+        self.check_binary(&resolved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_external_binary_spec_nonexistent_returns_unavailable() {
+        let spec = ExternalBinarySpec {
+            default_aliases: &["definitely_nonexistent_cli_xyz"],
+            windows_subpaths: &[r"NonExistentApp\tool.exe"],
+            macos_paths: &["/Applications/NonExistentTool"],
+            unix_paths: &["/usr/bin/definitely_nonexistent_cli_xyz"],
+            probe_args: &["--version"],
+            accepted_exit_codes: &[],
+        };
+        assert!(!spec.is_available("definitely_nonexistent_cli_xyz"));
+        assert_eq!(
+            spec.resolve_path("  custom_bin_xyz  "),
+            "custom_bin_xyz".to_string()
+        );
+    }
+}

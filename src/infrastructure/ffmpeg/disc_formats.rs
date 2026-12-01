@@ -7,7 +7,6 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow};
 
 use crate::cli::Args;
-use crate::ffmpeg::resolve_video_codec_name;
 
 /// Builds an FFmpeg `concat` demuxer manifest string for stitching multi-disc movie parts.
 pub fn build_multi_disc_concat_list(part_files: &[PathBuf]) -> String {
@@ -114,21 +113,12 @@ pub fn build_bluray_ffmpeg_command(
         cmd.arg("-map_chapters").arg("0");
     }
 
-    let profile = args.profile.to_lowercase();
-    let codec = args.codec.to_lowercase();
-    if profile == "archival" || codec == "copy" || !args.transcode {
-        cmd.arg("-c").arg("copy");
-    } else {
-        cmd.arg("-c:v").arg(resolve_video_codec_name(&codec));
-        cmd.arg("-preset").arg(&args.preset);
-        let crf = args
-            .crf
-            .map(|c| c.min(51).to_string())
-            .unwrap_or_else(|| "20".to_string());
-        cmd.arg("-crf").arg(crf);
-        cmd.arg("-c:a").arg("aac");
-        cmd.arg("-b:a").arg("192k");
-    }
+    let trans_opts: crate::domain::ports::TranscodeOptions = args.into();
+    crate::infrastructure::ffmpeg::builder::apply_standard_transcode_encoding(
+        &mut cmd,
+        &trans_opts,
+        true,
+    );
     cmd.arg("-y");
     cmd.arg(output_path);
     cmd
