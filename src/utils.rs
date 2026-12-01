@@ -562,39 +562,14 @@ pub struct FfmpegProgressMetrics {
     pub time_secs: Option<f64>,
 }
 
-/// Parses an FFmpeg progress output line (e.g., "frame= 100 fps=25.5 q=28.0 size= 1024kB time=00:01:30.00 bitrate=100.0kbits/s speed= 2.5x").
-#[allow(dead_code)]
-pub fn parse_ffmpeg_progress_line(line: &str) -> Option<FfmpegProgressMetrics> {
-    if !line.contains("time=") && !line.contains("fps=") {
-        return None;
-    }
-    let fps = extract_kv_field(line, "fps=").and_then(|v| v.parse::<f64>().ok());
-    let speed = extract_kv_field(line, "speed=").map(|v| v.to_string());
-    let bitrate = extract_kv_field(line, "bitrate=").map(|v| v.to_string());
-    let time_secs = extract_kv_field(line, "time=").and_then(parse_duration);
+/// Parses an FFmpeg progress output line using the canonical zero-allocation parser.
+pub use crate::infrastructure::ffmpeg::progress_parser::parse_ffmpeg_progress_line;
 
-    Some(FfmpegProgressMetrics {
-        fps,
-        speed,
-        bitrate,
-        time_secs,
-    })
-}
-
-/// DRY helper: Formats a film/show folder name, appending `(Year)` if provided, with sanitized path characters.
-pub fn format_title_folder_name(name: &str, year: Option<u32>) -> String {
-    let clean_name = sanitize_filename(name);
-    if let Some(y) = year {
-        format!("{} ({})", clean_name, y)
-    } else {
-        clean_name
-    }
-}
-
-/// Formats a TV season and episode number into a standardized episode code string (e.g., "S01E05").
-pub fn format_episode_code(season: u32, episode: u32) -> String {
-    format!("S{:02}E{:02}", season, episode)
-}
+/// Canonical media folder and episode naming helpers (re-exported from `domain::naming`).
+pub use crate::domain::naming::{
+    format_episode_code, format_episode_name, format_episode_name_with_title,
+    format_title_folder_name,
+};
 
 /// Open/Closed Principle (OCP/SOLID): Trait contract for NFO XML metadata template strategies.
 #[allow(dead_code)]
@@ -603,10 +578,7 @@ pub trait NfoTemplateStrategy {
     fn format_title_tag(&self, title: &str) -> String {
         format!(
             "  <title>{}</title>",
-            title
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
+            crate::infrastructure::storage::nfo_writer::quick_xml_escape(title)
         )
     }
 }
@@ -625,29 +597,6 @@ impl NfoTemplateStrategy for TvShowNfoStrategy {
     fn root_element(&self) -> &str {
         "tvshow"
     }
-}
-
-/// Formats a TV episode name with optional episode title (e.g. `Show Name - S01E02 - Diversity Day`).
-pub fn format_episode_name_with_title(
-    show_name: &str,
-    season: u32,
-    ep_num: u32,
-    episode_title: Option<&str>,
-) -> String {
-    let clean_show = sanitize_filename(show_name);
-    let code = format_episode_code(season, ep_num);
-    if let Some(title) = episode_title {
-        let clean_title = sanitize_filename(title.trim());
-        if !clean_title.is_empty() {
-            return format!("{} - {} - {}", clean_show, code, clean_title);
-        }
-    }
-    format!("{} - {}", clean_show, code)
-}
-
-/// DRY helper: Formats a standard TV episode name (e.g. `Show Name - S01E02`), with sanitized path characters.
-pub fn format_episode_name(show_name: &str, season: u32, ep_num: u32) -> String {
-    format_episode_name_with_title(show_name, season, ep_num, None)
 }
 
 /// Open/Closed Principle (OCP/SOLID): Trait contract for sidecar artwork filename strategies.

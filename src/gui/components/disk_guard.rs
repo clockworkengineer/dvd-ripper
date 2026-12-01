@@ -13,34 +13,9 @@ pub fn render_disk_space_gauge(ui: &mut egui::Ui, out_dir: &str, required_gb: u6
         p.parent().unwrap_or(Path::new("."))
     };
 
-    let free_gb = crate::utils::check_disk_space_guard(target, 0)
+    let free_gb = crate::infrastructure::storage::disk_guard::get_free_disk_space_bytes(target)
         .ok()
-        .map(|_| {
-            #[cfg(windows)]
-            {
-                let mut free_bytes = 0u64;
-                let mut total_bytes = 0u64;
-                let target_wide: Vec<u16> = target
-                    .to_string_lossy()
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                unsafe {
-                    let _ = windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                        windows::core::PCWSTR(target_wide.as_ptr()),
-                        Some(&mut free_bytes),
-                        Some(&mut total_bytes),
-                        None,
-                    );
-                }
-                free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-            }
-            #[cfg(not(windows))]
-            {
-                // Fallback for unix
-                50.0
-            }
-        });
+        .map(|free_bytes| free_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
 
     if let Some(gb) = free_gb {
         let (color, icon) = if gb < (required_gb as f64).max(5.0) {

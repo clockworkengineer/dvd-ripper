@@ -77,43 +77,146 @@ pub fn is_named_tv_custom(path: &Path, custom_name: &str) -> bool {
         || is_named_folder(path, custom_name)
 }
 
-/// Resolves the root destination directory for Film/Movie rips with custom films and tv subfolder names.
-/// Defaults to `<out_dir>/<films_dir>`. If `out_dir` already ends in the films folder, it is kept as-is.
-/// If `out_dir` ends in the tv folder, its parent sibling `/<films_dir>` is used.
-pub fn resolve_films_root_with_tv(out_dir: &str, films_dir: &str, tv_dir: &str) -> PathBuf {
-    let folder_name = if films_dir.trim().is_empty() {
+/// Formats a sanitized film/show folder name, appending `(Year)` if provided.
+pub fn format_title_folder_name(name: &str, year: Option<u32>) -> String {
+    let clean_name = sanitize_filename(name);
+    if let Some(y) = year {
+        format!("{} ({})", clean_name, y)
+    } else {
+        clean_name
+    }
+}
+
+/// Formats a TV season and episode number into a standardized episode code string (e.g. `"S01E05"`).
+pub fn format_episode_code(season: u32, episode: u32) -> String {
+    format!("S{:02}E{:02}", season, episode)
+}
+
+/// Formats a TV episode name with optional episode title (e.g. `"Show Name - S01E02 - Diversity Day"`).
+pub fn format_episode_name_with_title(
+    show_name: &str,
+    season: u32,
+    ep_num: u32,
+    episode_title: Option<&str>,
+) -> String {
+    let clean_show = sanitize_filename(show_name);
+    let code = format_episode_code(season, ep_num);
+    if let Some(title) = episode_title {
+        let clean_title = sanitize_filename(title.trim());
+        if !clean_title.is_empty() {
+            return format!("{} - {} - {}", clean_show, code, clean_title);
+        }
+    }
+    format!("{} - {}", clean_show, code)
+}
+
+/// Formats a standard TV episode name (e.g. `"Show Name - S01E02"`), with sanitized path characters.
+pub fn format_episode_name(show_name: &str, season: u32, ep_num: u32) -> String {
+    format_episode_name_with_title(show_name, season, ep_num, None)
+}
+
+/// Formats a clean user-facing media display title (e.g. `"Aliens (1986)"` or `"The Office - S01E05"`).
+pub fn format_media_display_title(
+    title: &str,
+    year: Option<u32>,
+    tv_info: Option<(u32, u32)>,
+) -> String {
+    if let Some((season, episode)) = tv_info {
+        format!("{} - {}", title, format_episode_code(season, episode))
+    } else if let Some(yr) = year {
+        format!("{} ({})", title, yr)
+    } else {
+        title.to_string()
+    }
+}
+
+/// Formats a standardized TV show season directory relative path (e.g. `"TV/The Office (2005)/Season 01"`).
+pub fn format_tv_season_folder(show_name: &str, year: Option<u32>, season: u32) -> PathBuf {
+    format_tv_season_folder_custom(show_name, year, season, "TV")
+}
+
+/// Formats a standardized TV show season directory relative path with a custom TV subfolder.
+pub fn format_tv_season_folder_custom(
+    show_name: &str,
+    year: Option<u32>,
+    season: u32,
+    tv_dir: &str,
+) -> PathBuf {
+    let folder = if tv_dir.trim().is_empty() {
+        "TV"
+    } else {
+        tv_dir.trim()
+    };
+    let folder_name = format_title_folder_name(show_name, year);
+    PathBuf::from(folder)
+        .join(folder_name)
+        .join(format!("Season {:02}", season))
+}
+
+/// Formats a standardized movie directory relative path (e.g. `"Films/Aliens (1986)"`).
+pub fn format_movie_folder(title: &str, year: Option<u32>) -> PathBuf {
+    format_movie_folder_custom(title, year, "Films")
+}
+
+/// Formats a standardized movie directory relative path with a custom films subfolder.
+pub fn format_movie_folder_custom(title: &str, year: Option<u32>, films_dir: &str) -> PathBuf {
+    let folder = if films_dir.trim().is_empty() {
         "Films"
     } else {
         films_dir.trim()
+    };
+    let folder_name = format_title_folder_name(title, year);
+    PathBuf::from(folder).join(folder_name)
+}
+
+/// Shared root-folder resolver for sibling media directories (Films vs TV).
+fn resolve_sibling_media_root(
+    out_dir: &str,
+    primary_dir: &str,
+    default_primary: &str,
+    is_primary: impl Fn(&Path, &str) -> bool,
+    is_sibling: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let folder_name = if primary_dir.trim().is_empty() {
+        default_primary
+    } else {
+        primary_dir.trim()
     };
     let trimmed = out_dir.trim().trim_end_matches(['/', '\\']);
     if trimmed.is_empty() || trimmed == "." {
         return PathBuf::from(folder_name);
     }
     let p = Path::new(trimmed);
-    if is_named_films_custom(p, folder_name) {
+    if is_primary(p, folder_name) {
         p.to_path_buf()
-    } else if is_named_tv_custom(p, tv_dir) {
+    } else if is_sibling(p) {
         let parent = p
             .parent()
             .filter(|par| !par.as_os_str().is_empty())
             .map(PathBuf::from)
             .or_else(|| {
-                if let Some(idx) = trimmed.rfind(['/', '\\']) {
-                    let parent_str = &trimmed[..idx];
-                    if !parent_str.is_empty() {
-                        return Some(PathBuf::from(parent_str));
-                    }
-                }
-                None
+                trimmed
+                    .rfind(['/', '\\'])
+                    .map(|idx| &trimmed[..idx])
+                    .filter(|parent_str| !parent_str.is_empty())
+                    .map(PathBuf::from)
             });
         match parent {
             Some(parent) => parent.join(folder_name),
-            _ => PathBuf::from(folder_name),
+            None => PathBuf::from(folder_name),
         }
     } else {
         p.join(folder_name)
     }
+}
+
+/// Resolves the root destination directory for Film/Movie rips with custom films and tv subfolder names.
+/// Defaults to `<out_dir>/<films_dir>`. If `out_dir` already ends in the films folder, it is kept as-is.
+/// If `out_dir` ends in the tv folder, its parent sibling `/<films_dir>` is used.
+pub fn resolve_films_root_with_tv(out_dir: &str, films_dir: &str, tv_dir: &str) -> PathBuf {
+    resolve_sibling_media_root(out_dir, films_dir, "Films", is_named_films_custom, |p| {
+        is_named_tv_custom(p, tv_dir)
+    })
 }
 
 /// Resolves the root destination directory for Film/Movie rips with a custom films subfolder name.
@@ -130,39 +233,9 @@ pub fn resolve_films_root(out_dir: &str) -> PathBuf {
 /// Defaults to `<out_dir>/<tv_dir>`. If `out_dir` already ends in the tv folder, it is kept as-is.
 /// If `out_dir` ends in the films folder, its parent sibling `/<tv_dir>` is used.
 pub fn resolve_tv_root_with_films(out_dir: &str, tv_dir: &str, films_dir: &str) -> PathBuf {
-    let folder_name = if tv_dir.trim().is_empty() {
-        "TV"
-    } else {
-        tv_dir.trim()
-    };
-    let trimmed = out_dir.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || trimmed == "." {
-        return PathBuf::from(folder_name);
-    }
-    let p = Path::new(trimmed);
-    if is_named_tv_custom(p, folder_name) {
-        p.to_path_buf()
-    } else if is_named_films_custom(p, films_dir) {
-        let parent = p
-            .parent()
-            .filter(|par| !par.as_os_str().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                if let Some(idx) = trimmed.rfind(['/', '\\']) {
-                    let parent_str = &trimmed[..idx];
-                    if !parent_str.is_empty() {
-                        return Some(PathBuf::from(parent_str));
-                    }
-                }
-                None
-            });
-        match parent {
-            Some(parent) => parent.join(folder_name),
-            _ => PathBuf::from(folder_name),
-        }
-    } else {
-        p.join(folder_name)
-    }
+    resolve_sibling_media_root(out_dir, tv_dir, "TV", is_named_tv_custom, |p| {
+        is_named_films_custom(p, films_dir)
+    })
 }
 
 /// Resolves the root destination directory for TV series rips with a custom tv subfolder name.

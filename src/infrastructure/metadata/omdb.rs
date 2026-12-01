@@ -18,35 +18,11 @@ impl OmdbMetadataProvider {
 
 impl MetadataProvider for OmdbMetadataProvider {
     fn search(&self, query: &str) -> Result<Vec<SearchCandidate>> {
-        let candidates = crate::imdb::fetch_search_candidates(query);
-        Ok(candidates
-            .into_iter()
-            .map(|c| SearchCandidate {
-                imdb_id: c.imdb_id,
-                title: c.title,
-                year: c.year,
-                type_field: c.type_field,
-                poster_url: c.poster_url,
-            })
-            .collect())
+        Ok(crate::imdb::fetch_search_candidates(query))
     }
 
     fn get_details_by_id(&self, id: &str) -> Result<Option<FilmMetadata>> {
-        let res = crate::imdb::lookup_omdb_by_id(id).map(|m| FilmMetadata {
-            title: m.title,
-            year: m.year,
-            runtime_secs: m.runtime_secs,
-            poster_url: m.poster_url,
-            plot: m.plot,
-            genre: m.genre,
-            director: m.director,
-            actors: m.actors,
-            rating: m.rating,
-            is_series: m.is_series,
-            total_seasons: m.total_seasons,
-            poster_bytes: m.poster_bytes,
-        });
-        Ok(res)
+        Ok(crate::imdb::lookup_omdb_by_id(id))
     }
 
     fn get_details_by_title_and_year(
@@ -59,23 +35,7 @@ impl MetadataProvider for OmdbMetadataProvider {
         } else {
             title.to_string()
         };
-        match crate::imdb::lookup_film_details(&q) {
-            Ok(m) => Ok(Some(FilmMetadata {
-                title: m.title,
-                year: m.year,
-                runtime_secs: m.runtime_secs,
-                poster_url: m.poster_url,
-                plot: m.plot,
-                genre: m.genre,
-                director: m.director,
-                actors: m.actors,
-                rating: m.rating,
-                is_series: m.is_series,
-                total_seasons: m.total_seasons,
-                poster_bytes: m.poster_bytes,
-            })),
-            Err(_) => Ok(None),
-        }
+        Ok(crate::imdb::lookup_film_details(&q).ok())
     }
 }
 

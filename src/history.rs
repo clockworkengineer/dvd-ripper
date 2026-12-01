@@ -10,21 +10,8 @@ pub use crate::domain::entities::job::RipRecord;
 pub use crate::domain::ports::storage::HistoryRepository;
 pub use crate::infrastructure::storage::JsonHistoryRepository;
 
-/// Formats a clean user-facing media display title (e.g. "Aliens (1986)" or "The Office - S01E05").
-#[allow(dead_code)]
-pub fn format_media_display_title(
-    title: &str,
-    year: Option<u32>,
-    tv_info: Option<(u32, u32)>,
-) -> String {
-    if let Some((season, episode)) = tv_info {
-        format!("{} - S{:02}E{:02}", title, season, episode)
-    } else if let Some(yr) = year {
-        format!("{} ({})", title, yr)
-    } else {
-        title.to_string()
-    }
-}
+/// Formats a clean user-facing media display title (re-exported from `domain::naming`).
+pub use crate::domain::naming::format_media_display_title;
 
 pub fn resolve_history_path(path: Option<&Path>) -> PathBuf {
     JsonHistoryRepository::resolve_history_path(path)

@@ -10,19 +10,9 @@ use std::process::Command;
 use crate::cli::Args;
 use crate::utils::{extract_kv_field, format_title_folder_name, parse_duration};
 
-/// Formats a TV season and episode number into a standardized episode code string (e.g., "S01E05").
-#[allow(dead_code)]
-pub fn format_episode_code(season: u32, episode: u32) -> String {
-    crate::utils::format_episode_code(season, episode)
-}
-
-/// Formats a TV show name, season, and episode number into a standardized media filename (e.g., "The Office - S01E05").
-#[allow(dead_code)]
-pub fn format_episode_filename(show_name: &str, season: u32, episode: u32) -> String {
-    crate::utils::format_episode_name(show_name, season, episode)
-}
-
 pub use crate::domain::naming::{
+    format_episode_code, format_episode_name as format_episode_filename, format_movie_folder,
+    format_movie_folder_custom, format_tv_season_folder, format_tv_season_folder_custom,
     is_named_films, is_named_films_custom, is_named_folder, is_named_tv, is_named_tv_custom,
     resolve_films_root, resolve_films_root_custom, resolve_films_root_with_tv, resolve_tv_root,
     resolve_tv_root_custom, resolve_tv_root_with_films,
@@ -401,51 +391,6 @@ pub fn resolve_encoder_defaults(profile: &str) -> EncoderDefaults {
             audio_bitrate: "128k",
         },
     }
-}
-
-/// Formats a standardized TV show season directory relative path (e.g., "TV/The Office (2005)/Season 01").
-#[allow(dead_code)]
-pub fn format_tv_season_folder(show_name: &str, year: Option<u32>, season: u32) -> PathBuf {
-    format_tv_season_folder_custom(show_name, year, season, "TV")
-}
-
-/// Formats a standardized TV show season directory relative path with a custom TV subfolder.
-#[allow(dead_code)]
-pub fn format_tv_season_folder_custom(
-    show_name: &str,
-    year: Option<u32>,
-    season: u32,
-    tv_dir: &str,
-) -> PathBuf {
-    let folder = if tv_dir.trim().is_empty() {
-        "TV"
-    } else {
-        tv_dir.trim()
-    };
-    let clean_show = crate::utils::sanitize_filename(show_name);
-    let folder_name = format_title_folder_name(&clean_show, year);
-    PathBuf::from(folder)
-        .join(folder_name)
-        .join(format!("Season {:02}", season))
-}
-
-/// Formats a standardized movie directory relative path (e.g., "Films/Aliens (1986)").
-#[allow(dead_code)]
-pub fn format_movie_folder(title: &str, year: Option<u32>) -> PathBuf {
-    format_movie_folder_custom(title, year, "Films")
-}
-
-/// Formats a standardized movie directory relative path with a custom films subfolder.
-#[allow(dead_code)]
-pub fn format_movie_folder_custom(title: &str, year: Option<u32>, films_dir: &str) -> PathBuf {
-    let folder = if films_dir.trim().is_empty() {
-        "Films"
-    } else {
-        films_dir.trim()
-    };
-    let clean_title = crate::utils::sanitize_filename(title);
-    let folder_name = format_title_folder_name(&clean_title, year);
-    PathBuf::from(folder).join(folder_name)
 }
 
 /// Resolves target FFmpeg library video encoder name from user codec string ("h264", "hevc", "av1").
