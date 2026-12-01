@@ -97,6 +97,32 @@ pub fn validate_preflight_checks(
     }
 }
 
+/// Validates that the selected ripping/transcoding engine is compatible with the detected optical disc format.
+pub fn validate_engine_for_disc(
+    engine: &str,
+    is_iso: bool,
+    disc_format: crate::dvd::OpticalDiscFormat,
+    is_encrypted: bool,
+) -> Result<(), String> {
+    if is_iso {
+        return Ok(());
+    }
+    if let Some(reason) = crate::infrastructure::engines::engine_incompatibility_reason(
+        engine,
+        disc_format,
+        is_encrypted,
+    ) {
+        Err(format!(
+            "Selected transcoder '{}' is incompatible with {}: {}",
+            engine,
+            disc_format.display_name(),
+            reason
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +164,50 @@ mod tests {
         let err_dir = validate_preflight_checks("D:\\", true, false, "", "").unwrap_err();
         assert_eq!(err_dir.len(), 1);
         assert!(err_dir[0].contains("Destination folder"));
+    }
+
+    #[test]
+    fn test_validate_engine_for_disc_matrix() {
+        use crate::dvd::OpticalDiscFormat;
+
+        // DVD-Video permits all transcoders
+        assert!(
+            validate_engine_for_disc("ffmpeg", false, OpticalDiscFormat::DvdVideo, false).is_ok()
+        );
+        assert!(
+            validate_engine_for_disc("native", false, OpticalDiscFormat::DvdVideo, false).is_ok()
+        );
+        assert!(
+            validate_engine_for_disc("handbrake", false, OpticalDiscFormat::DvdVideo, false)
+                .is_ok()
+        );
+        assert!(
+            validate_engine_for_disc("makemkv", false, OpticalDiscFormat::DvdVideo, false).is_ok()
+        );
+
+        // Blu-ray blocks DVD-only ffmpeg & native
+        assert!(
+            validate_engine_for_disc("ffmpeg", false, OpticalDiscFormat::BluRay, false).is_err()
+        );
+        assert!(
+            validate_engine_for_disc("native", false, OpticalDiscFormat::BluRay, false).is_err()
+        );
+        assert!(
+            validate_engine_for_disc("handbrake", false, OpticalDiscFormat::BluRay, false).is_ok()
+        );
+        assert!(
+            validate_engine_for_disc("handbrake", false, OpticalDiscFormat::BluRay, true).is_err()
+        );
+        assert!(
+            validate_engine_for_disc("makemkv", false, OpticalDiscFormat::BluRay, true).is_ok()
+        );
+        assert!(
+            validate_engine_for_disc("makemkv+ffmpeg", false, OpticalDiscFormat::BluRay, true)
+                .is_ok()
+        );
+        assert!(validate_engine_for_disc("auto", false, OpticalDiscFormat::BluRay, true).is_ok());
+
+        // ISO dump bypasses transcoder format check
+        assert!(validate_engine_for_disc("ffmpeg", true, OpticalDiscFormat::BluRay, true).is_ok());
     }
 }

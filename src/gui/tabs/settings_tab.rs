@@ -1,12 +1,16 @@
 //! Global settings, preferences, and hardware configuration tab.
 //! Follows Jakob Nielsen's Heuristic #7 (Flexibility & Efficiency of Use) and #10 (Help & Documentation).
 
+use crate::dvd::OpticalDiscFormat;
 use eframe::egui;
 
 /// Renders the global settings tab view.
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_tab(
     ui: &mut egui::Ui,
+    disc_format: OpticalDiscFormat,
+    disc_is_encrypted: bool,
+    engine_switch_notice: Option<&str>,
     out_dir: &mut String,
     films_dir: &mut String,
     tv_dir: &mut String,
@@ -40,33 +44,24 @@ pub fn render_settings_tab(
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.group(|ui| {
-                ui.label(egui::RichText::new("🚀 Ripping & Transcoding Engine").strong());
                 ui.horizontal(|ui| {
-                    ui.label("Active Engine:");
-                    egui::ComboBox::from_id_salt("settings_engine_combo")
-                        .selected_text(match engine.as_str() {
-                            "handbrake" => "HandBrakeCLI (Optical Transcoder)",
-                            "makemkv" => "MakeMKV (AACS/BD+/Lossless MKV)",
-                            "makemkv+ffmpeg" | "makemkv-ffmpeg" => {
-                                "MakeMKV + FFmpeg (Decrypt & Compress)"
-                            }
-                            "native" => "Native IFO Cell Extractor (Pure Rust)",
-                            "ffmpeg" => "FFmpeg (Standard)",
-                            _ => "Auto (Smart Fallback: FFmpeg -> Native -> HandBrake -> MakeMKV)",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(engine, "auto".to_string(), "Auto (Smart Fallback)");
-                            ui.selectable_value(engine, "ffmpeg".to_string(), "FFmpeg (Standard)");
-                            ui.selectable_value(engine, "native".to_string(), "Native IFO Cell Extractor (Pure Rust)");
-                            ui.selectable_value(engine, "handbrake".to_string(), "HandBrakeCLI");
-                            ui.selectable_value(engine, "makemkv".to_string(), "MakeMKV (Lossless 1:1 MKV)");
-                            ui.selectable_value(
-                                engine,
-                                "makemkv+ffmpeg".to_string(),
-                                "MakeMKV + FFmpeg (Decrypt & Compress)",
-                            );
-                        });
+                    ui.label(egui::RichText::new("🚀 Ripping & Transcoding Engine").strong());
+                    super::super::components::status_banner::render_disc_format_pill(
+                        ui,
+                        disc_format,
+                        disc_is_encrypted,
+                    );
                 });
+
+                let _ = super::super::components::engine_selector::render_engine_selector(
+                    ui,
+                    engine,
+                    disc_format,
+                    disc_is_encrypted,
+                    engine_switch_notice,
+                );
+
+                ui.add_space(4.0);
 
                 if engine == "handbrake" || engine == "auto" {
                     ui.horizontal(|ui| {
@@ -263,6 +258,9 @@ mod tests {
 
                 render_settings_tab(
                     ui,
+                    OpticalDiscFormat::BluRay,
+                    true,
+                    None,
                     &mut out_dir,
                     &mut films_dir,
                     &mut tv_dir,

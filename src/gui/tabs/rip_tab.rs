@@ -2,6 +2,7 @@
 //! Supports Simple Mode vs Advanced Mode progressive disclosure.
 //! Follows Jakob Nielsen's Heuristics #1, #2, #5, #7, #8.
 
+use crate::dvd::OpticalDiscFormat;
 use eframe::egui;
 use std::collections::HashMap;
 
@@ -11,6 +12,12 @@ pub fn render_rip_tab(
     ui: &mut egui::Ui,
     simple_mode: &mut bool,
     input_drive: &mut String,
+    disc_format: OpticalDiscFormat,
+    detected_volume_label: Option<&str>,
+    detected_drive_path: &str,
+    disc_is_encrypted: bool,
+    engine: &mut String,
+    engine_switch_notice: Option<&str>,
     film_name: &mut String,
     film_year: &mut String,
     out_dir: &mut String,
@@ -77,22 +84,50 @@ pub fn render_rip_tab(
 
     // 1. Drive & Media Identification Card
     ui.group(|ui| {
-        ui.label(egui::RichText::new("1. Optical Drive & Disc Source").strong());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("1. Optical Drive & Disc Source").strong());
+            super::super::components::status_banner::render_disc_format_pill(
+                ui,
+                disc_format,
+                disc_is_encrypted,
+            );
+        });
         ui.horizontal(|ui| {
             super::super::components::render_drive_selector(ui, "rip_tab_drive_combo", input_drive);
 
+            let detect_label = match disc_format {
+                OpticalDiscFormat::BluRay => "🔍 Re-Scan Blu-ray",
+                OpticalDiscFormat::DvdVideo => "🔍 Re-Scan DVD",
+                OpticalDiscFormat::AudioCd => "🔍 Re-Scan CD",
+                OpticalDiscFormat::Unknown => "🔍 Detect Disc",
+            };
+
             if ui
-                .add_enabled(!is_busy, egui::Button::new("🔍 Detect DVD"))
-                .on_hover_text("Inspect optical drive for inserted disc and query volume label")
+                .add_enabled(!is_busy, egui::Button::new(detect_label))
+                .on_hover_text("Inspect optical drive for DVD or Blu-ray disc, detect copy protection, and query metadata")
                 .clicked()
             {
                 on_detect_drive();
             }
 
             ui.separator();
-            ui.checkbox(iso_mode, "📀 1:1 Archival ISO Dump")
+            let iso_label = if disc_format.is_bluray() {
+                "💠 1:1 Archival Blu-ray ISO Dump"
+            } else {
+                "📀 1:1 Archival ISO Dump"
+            };
+            ui.checkbox(iso_mode, iso_label)
                 .on_hover_text("Creates an exact bit-for-bit ISO copy without transcoding, preserving full menus and bonus content");
         });
+
+        ui.add_space(4.0);
+        super::super::components::status_banner::render_disc_format_banner(
+            ui,
+            disc_format,
+            detected_volume_label,
+            detected_drive_path,
+            disc_is_encrypted,
+        );
     });
 
     ui.add_space(6.0);
@@ -215,15 +250,32 @@ pub fn render_rip_tab(
             );
         });
 
-        super::super::components::disk_guard::render_disk_space_gauge(ui, out_dir, 10);
+        let estimated_required_gb = if disc_format.is_bluray() { 45 } else { 10 };
+        super::super::components::disk_guard::render_disk_space_gauge(
+            ui,
+            out_dir,
+            estimated_required_gb,
+        );
     });
 
     ui.add_space(6.0);
 
-    // 4. Quality & Transcoding Options Card
+    // 4. Transcoder, Quality & Video Profile Card
     if !*iso_mode {
         ui.group(|ui| {
-            ui.label(egui::RichText::new("4. Quality & Video Profile").strong());
+            ui.label(egui::RichText::new("4. Transcoder & Video Quality Profile").strong());
+
+            let _ = super::super::components::engine_selector::render_engine_selector(
+                ui,
+                engine,
+                disc_format,
+                disc_is_encrypted,
+                engine_switch_notice,
+            );
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
 
             ui.horizontal(|ui| {
                 ui.label("Quality Profile:");
@@ -350,18 +402,23 @@ pub fn render_rip_tab(
                             .hint_text("eng")
                             .desired_width(35.0),
                     );
+                    let bitmap_sub_label = if disc_format.is_bluray() {
+                        "PGS Bitmap (Blu-ray)"
+                    } else {
+                        "Bitmap (dvdsub)"
+                    };
                     ui.label("Format:");
                     egui::ComboBox::from_id_salt("rip_sub_fmt")
                         .selected_text(if *sub_format == "subrip" {
                             "Text (.srt)"
                         } else {
-                            "Bitmap (dvdsub)"
+                            bitmap_sub_label
                         })
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 sub_format,
                                 "dvdsub".to_string(),
-                                "Bitmap (dvdsub)",
+                                bitmap_sub_label,
                             );
                             ui.selectable_value(sub_format, "subrip".to_string(), "Text (.srt)");
                         });
@@ -382,12 +439,21 @@ pub fn render_rip_tab(
                     if let Some((_, Some(texture))) = title_thumbnails.get(&active) {
                         ui.add(egui::Image::new(texture).max_height(28.0).rounding(2.0))
                             .on_hover_text(format!("Title #{} video preview snapshot", active));
-                    } else if ui
-                        .small_button("📸 Preview")
-                        .on_hover_text("Capture video preview thumbnail from this title")
-                        .clicked()
-                    {
-                        on_preview_thumb(*title_number);
+                    } else {
+                        let thumb_resp = ui.add_enabled(
+                            !disc_format.is_bluray(),
+                            egui::Button::new("📸 Preview").small(),
+                        );
+                        if disc_format.is_bluray() {
+                            thumb_resp.on_disabled_hover_text(
+                                "DVD-Video only: thumbnail preview uses FFmpeg's dvdvideo demuxer.",
+                            );
+                        } else if thumb_resp
+                            .on_hover_text("Capture video preview thumbnail from this title")
+                            .clicked()
+                        {
+                            on_preview_thumb(*title_number);
+                        }
                     }
                 });
             }
@@ -399,38 +465,62 @@ pub fn render_rip_tab(
 
     // 5. Execution Controls
     ui.horizontal(|ui| {
-        let preflight = super::super::components::disk_guard::validate_preflight_checks(
-            input_drive,
+        let mut preflight_errors: Vec<String> =
+            match super::super::components::disk_guard::validate_preflight_checks(
+                input_drive,
+                *iso_mode,
+                false,
+                film_name,
+                out_dir,
+            ) {
+                Ok(()) => Vec::new(),
+                Err(errs) => errs,
+            };
+        if let Err(engine_err) = super::super::components::disk_guard::validate_engine_for_disc(
+            engine,
             *iso_mode,
-            false,
-            film_name,
-            out_dir,
-        );
+            disc_format,
+            disc_is_encrypted,
+        ) {
+            preflight_errors.push(engine_err);
+        }
 
         if !is_busy {
-            let can_start = preflight.is_ok();
+            let can_start = preflight_errors.is_empty();
             let btn_text = if *iso_mode {
-                "📀 Dump 1:1 ISO Image"
+                match disc_format {
+                    OpticalDiscFormat::BluRay => "💠 Dump 1:1 Blu-ray ISO",
+                    OpticalDiscFormat::DvdVideo => "📀 Dump 1:1 DVD ISO",
+                    _ => "📀 Dump 1:1 ISO Image",
+                }
             } else {
-                "▶ Start Rip"
+                match disc_format {
+                    OpticalDiscFormat::BluRay => "▶ Rip Blu-ray",
+                    OpticalDiscFormat::DvdVideo => "▶ Rip DVD",
+                    OpticalDiscFormat::AudioCd => "▶ Rip Audio CD",
+                    OpticalDiscFormat::Unknown => "▶ Start Rip",
+                }
+            };
+            let active_color = match disc_format {
+                OpticalDiscFormat::BluRay => super::super::theme::BLURAY_TEXT,
+                OpticalDiscFormat::DvdVideo => super::super::theme::DVD_TEXT,
+                _ => super::super::theme::ACCENT_COLOR,
             };
             let start_btn = ui.add_enabled(
                 can_start,
                 egui::Button::new(egui::RichText::new(btn_text).strong().color(if can_start {
-                    super::super::theme::ACCENT_COLOR
+                    active_color
                 } else {
                     super::super::theme::MUTED_TEXT
                 }))
-                .min_size(egui::vec2(160.0, 32.0)),
+                .min_size(egui::vec2(170.0, 32.0)),
             );
 
             if !can_start {
-                if let Err(reasons) = preflight {
-                    start_btn.on_hover_text(format!(
-                        "⚠️ Prerequisites incomplete:\n• {}",
-                        reasons.join("\n• ")
-                    ));
-                }
+                start_btn.on_disabled_hover_text(format!(
+                    "⚠️ Prerequisites incomplete:\n• {}",
+                    preflight_errors.join("\n• ")
+                ));
             } else if start_btn.clicked() {
                 on_start_rip();
             }
@@ -463,6 +553,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut simple_mode = true;
                 let mut input_drive = "D:\\".to_string();
+                let mut engine = "auto".to_string();
                 let mut film_name = "The Matrix".to_string();
                 let mut film_year = "1999".to_string();
                 let mut out_dir = "C:\\Videos".to_string();
@@ -492,11 +583,17 @@ mod tests {
                 let mut ocr_lang = "eng".to_string();
                 let title_thumbnails = HashMap::new();
 
-                // 1. Simple mode, idle
+                // 1. Simple mode, DVD-Video idle
                 render_rip_tab(
                     ui,
                     &mut simple_mode,
                     &mut input_drive,
+                    OpticalDiscFormat::DvdVideo,
+                    Some("THE_MATRIX"),
+                    "D:\\",
+                    false,
+                    &mut engine,
+                    None,
                     &mut film_name,
                     &mut film_year,
                     &mut out_dir,
@@ -542,7 +639,7 @@ mod tests {
                     || {},
                 );
 
-                // 2. Advanced mode + non-ISO transcode mode (renders all advanced video/audio/sub/OCR options)
+                // 2. Advanced mode + Blu-ray AACS disc (only relevant transcoders enabled)
                 simple_mode = false;
                 iso_mode = false;
                 transcode = true;
@@ -553,6 +650,12 @@ mod tests {
                     ui,
                     &mut simple_mode,
                     &mut input_drive,
+                    OpticalDiscFormat::BluRay,
+                    Some("THE_MATRIX_BD"),
+                    "D:\\",
+                    true,
+                    &mut engine,
+                    Some("Blu-ray Disc (BDMV) detected — switched from 'ffmpeg' to 'auto'."),
                     &mut film_name,
                     &mut film_year,
                     &mut out_dir,
@@ -605,6 +708,12 @@ mod tests {
                     ui,
                     &mut simple_mode,
                     &mut input_drive,
+                    OpticalDiscFormat::Unknown,
+                    None,
+                    "",
+                    false,
+                    &mut engine,
+                    None,
                     &mut film_name,
                     &mut film_year,
                     &mut out_dir,

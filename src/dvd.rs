@@ -686,25 +686,16 @@ pub fn format_copy_protection_summary(has_css: bool, is_encrypted: bool) -> Stri
     }
 }
 
-/// Classification of the physical or mounted optical media format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum OpticalDiscFormat {
-    DvdVideo,
-    BluRay,
-    AudioCd,
-    Unknown,
-}
+/// Classification of the physical or mounted optical media format (re-exported from domain).
+pub use crate::domain::entities::disc::OpticalDiscFormat;
 
-impl OpticalDiscFormat {
-    /// Human-readable badge for UI and logs.
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            Self::DvdVideo => "DVD-Video (VIDEO_TS)",
-            Self::BluRay => "Blu-ray Disc (BDMV)",
-            Self::AudioCd => "Audio CD (CDDA)",
-            Self::Unknown => "Unknown / Data Disc",
-        }
-    }
+/// Returns true if a Blu-ray disc path contains an `/AACS` copy-protection directory.
+pub fn detect_bluray_aacs(drive_path: &std::path::Path) -> bool {
+    let normalized = normalize_dvd_path(&drive_path.to_string_lossy());
+    normalized.join("AACS").is_dir()
+        || normalized.join("aacs").is_dir()
+        || drive_path.join("AACS").is_dir()
+        || drive_path.join("aacs").is_dir()
 }
 
 /// Automatically detects whether a mounted optical disc path is a DVD-Video, Blu-ray (`BDMV`), or Audio CD (`CDDA`).

@@ -1,28 +1,44 @@
 //! Optical drive read performance and speed benchmarking tab.
 //! Follows Jakob Nielsen's Heuristic #1 (Visibility of System Status) and #8 (Minimalist Design).
 
+use crate::dvd::OpticalDiscFormat;
 use eframe::egui;
 
 /// Renders the drive benchmark tab view.
 pub fn render_benchmark_tab(
     ui: &mut egui::Ui,
     input_drive: &mut String,
+    disc_format: OpticalDiscFormat,
+    disc_is_encrypted: bool,
     benchmark_report: Option<&crate::dvd::DriveBenchmarkReport>,
     is_busy: bool,
     on_run_benchmark: impl FnOnce(),
 ) {
     ui.group(|ui| {
-        ui.heading("⚡ Optical Drive Read Benchmark");
+        ui.horizontal(|ui| {
+            ui.heading("⚡ Optical Drive Read Benchmark");
+            super::super::components::status_banner::render_disc_format_pill(
+                ui,
+                disc_format,
+                disc_is_encrypted,
+            );
+        });
         ui.label("Measures raw optical sector throughput to test drive read stability and mechanical health.");
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
             super::super::components::render_drive_selector(ui, "benchmark_drive_select", input_drive);
 
-            if ui
-                .add_enabled(!is_busy, egui::Button::new(
-                    egui::RichText::new("▶ Run 10s Benchmark").strong()
-                ))
+            let can_benchmark = !is_busy && !disc_format.is_bluray();
+            let bench_resp = ui.add_enabled(
+                can_benchmark,
+                egui::Button::new(egui::RichText::new("▶ Run 10s Benchmark").strong()),
+            );
+            if disc_format.is_bluray() {
+                bench_resp.on_disabled_hover_text(
+                    "DVD-Video only: drive throughput benchmark uses FFmpeg's dvdvideo demuxer.",
+                );
+            } else if bench_resp
                 .on_hover_text("Execute a 10-second sequential read benchmark against the loaded DVD")
                 .clicked()
             {
@@ -87,10 +103,18 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut drive = "D:\\".to_string();
 
-                // 1. Without benchmark report
-                render_benchmark_tab(ui, &mut drive, None, false, || {});
+                // 1. Without benchmark report (DVD-Video)
+                render_benchmark_tab(
+                    ui,
+                    &mut drive,
+                    OpticalDiscFormat::DvdVideo,
+                    false,
+                    None,
+                    false,
+                    || {},
+                );
 
-                // 2. With benchmark report
+                // 2. With benchmark report (Blu-ray disables DVD benchmark button)
                 let report = crate::dvd::DriveBenchmarkReport {
                     drive_path: "D:\\".to_string(),
                     test_duration_secs: 10,
@@ -100,7 +124,15 @@ mod tests {
                     fps: "240.0".to_string(),
                     rating_summary: "Fast 8x Optical Read".to_string(),
                 };
-                render_benchmark_tab(ui, &mut drive, Some(&report), true, || {});
+                render_benchmark_tab(
+                    ui,
+                    &mut drive,
+                    OpticalDiscFormat::BluRay,
+                    true,
+                    Some(&report),
+                    false,
+                    || {},
+                );
             });
         });
     }

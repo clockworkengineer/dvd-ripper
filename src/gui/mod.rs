@@ -74,7 +74,14 @@ impl DvdRipperApp {
                         &self.film_name,
                         &self.out_dir,
                     );
-                    if preflight.is_ok() {
+                    let engine_ok = components::disk_guard::validate_engine_for_disc(
+                        &self.engine,
+                        self.iso_mode,
+                        self.detected_disc_format,
+                        self.disc_is_encrypted,
+                    )
+                    .is_ok();
+                    if preflight.is_ok() && engine_ok {
                         self.start_ripping();
                     }
                 }
@@ -90,7 +97,7 @@ impl DvdRipperApp {
             components::status_banner::SystemDriveState::Scanning
         } else if self.status_message.to_lowercase().contains("error") {
             components::status_banner::SystemDriveState::Error
-        } else if self.input_drive.is_empty() {
+        } else if self.input_drive.is_empty() || !self.detected_disc_format.is_present() {
             components::status_banner::SystemDriveState::NoDisc
         } else {
             components::status_banner::SystemDriveState::Ready
@@ -99,8 +106,19 @@ impl DvdRipperApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             // Header Bar
             ui.horizontal(|ui| {
-                ui.heading("📀 DVD Ripper Desktop Utility");
+                let app_heading = match self.detected_disc_format {
+                    crate::dvd::OpticalDiscFormat::BluRay => "💠 DVD & Blu-ray Ripper",
+                    crate::dvd::OpticalDiscFormat::DvdVideo => "📀 DVD & Blu-ray Ripper",
+                    crate::dvd::OpticalDiscFormat::AudioCd => "🎵 DVD & Blu-ray Ripper",
+                    crate::dvd::OpticalDiscFormat::Unknown => "💿 DVD & Blu-ray Ripper",
+                };
+                ui.heading(app_heading);
                 components::status_banner::render_drive_status_pill(ui, drive_state);
+                components::status_banner::render_disc_format_pill(
+                    ui,
+                    self.detected_disc_format,
+                    self.disc_is_encrypted,
+                );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_enabled_ui(!self.is_ripping, |ui| {
@@ -135,10 +153,17 @@ impl DvdRipperApp {
                     let mut browse_requested = false;
                     let mut thumb_requested = None;
 
+                    let prev_engine = self.engine.clone();
                     tabs::rip_tab::render_rip_tab(
                         ui,
                         &mut self.simple_mode,
                         &mut self.input_drive,
+                        self.detected_disc_format,
+                        self.detected_volume_label.as_deref(),
+                        &self.detected_drive_path,
+                        self.disc_is_encrypted,
+                        &mut self.engine,
+                        self.engine_switch_notice.as_deref(),
                         &mut self.film_name,
                         &mut self.film_year,
                         &mut self.out_dir,
@@ -183,6 +208,11 @@ impl DvdRipperApp {
                         || start_requested = true,
                         || cancel_requested = true,
                     );
+
+                    if self.engine != prev_engine {
+                        self.engine_switch_notice = None;
+                        self.save_engine_preferences();
+                    }
 
                     if detect_requested {
                         self.trigger_detection();
@@ -278,8 +308,16 @@ impl DvdRipperApp {
                                     {
                                         self.custom_crf = if crf_val == 0 { None } else { Some(crf_val) };
                                     }
-                                    if ui
-                                        .button("🎯 Auto-CRF (SSIM)")
+                                    let is_bluray = self.detected_disc_format.is_bluray();
+                                    let auto_crf_resp = ui.add_enabled(
+                                        !is_bluray,
+                                        egui::Button::new("🎯 Auto-CRF (SSIM)"),
+                                    );
+                                    if is_bluray {
+                                        auto_crf_resp.on_disabled_hover_text(
+                                            "DVD-Video only: Auto-CRF probing uses FFmpeg's dvdvideo demuxer.",
+                                        );
+                                    } else if auto_crf_resp
                                         .on_hover_text("Probe video complexity to calculate optimal CRF for 98% SSIM perceptual quality")
                                         .clicked()
                                     {
@@ -287,8 +325,15 @@ impl DvdRipperApp {
                                     }
 
                                     ui.separator();
-                                    if ui
-                                        .button("🎬 Preview 10s Sample")
+                                    let preview_resp = ui.add_enabled(
+                                        !is_bluray,
+                                        egui::Button::new("🎬 Preview 10s Sample"),
+                                    );
+                                    if is_bluray {
+                                        preview_resp.on_disabled_hover_text(
+                                            "DVD-Video only: live 10s preview uses FFmpeg's dvdvideo demuxer.",
+                                        );
+                                    } else if preview_resp
                                         .on_hover_text("Encode a 10-second sample clip with active filters to verify quality before ripping")
                                         .clicked()
                                     {
@@ -384,8 +429,13 @@ impl DvdRipperApp {
                     let mut thumb_req = None;
                     let mut range_changed = false;
 
+                    let prev_engine = self.engine.clone();
                     tabs::tv_tab::render_tv_tab(
                         ui,
+                        self.detected_disc_format,
+                        self.disc_is_encrypted,
+                        &mut self.engine,
+                        self.engine_switch_notice.as_deref(),
                         &mut self.film_name,
                         &mut self.season_number,
                         &mut self.start_episode,
@@ -404,6 +454,10 @@ impl DvdRipperApp {
                         || cancel_batch = true,
                     );
 
+                    if self.engine != prev_engine {
+                        self.engine_switch_notice = None;
+                        self.save_engine_preferences();
+                    }
                     if range_changed {
                         self.update_detected_episode_names();
                     }
@@ -428,6 +482,8 @@ impl DvdRipperApp {
                         tabs::benchmark_tab::render_benchmark_tab(
                             ui,
                             &mut self.input_drive,
+                            self.detected_disc_format,
+                            self.disc_is_encrypted,
                             self.benchmark_report.as_ref(),
                             is_busy,
                             || bench_requested = true,
@@ -468,6 +524,9 @@ impl DvdRipperApp {
                     ui.add_enabled_ui(!is_busy, |ui| {
                         tabs::settings_tab::render_settings_tab(
                             ui,
+                            self.detected_disc_format,
+                            self.disc_is_encrypted,
+                            self.engine_switch_notice.as_deref(),
                             &mut self.out_dir,
                             &mut self.films_dir,
                             &mut self.tv_dir,
@@ -500,6 +559,9 @@ impl DvdRipperApp {
                         || self.handbrake_path != prev_handbrake
                         || self.makemkv_path != prev_makemkv
                     {
+                        if self.engine != prev_engine {
+                            self.engine_switch_notice = None;
+                        }
                         self.save_engine_preferences();
                     }
 
@@ -610,7 +672,7 @@ pub fn build_viewport_from_config(cfg: &crate::config::AppConfig) -> egui::Viewp
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([default_width, default_height])
         .with_min_inner_size([800.0, 800.0])
-        .with_title("DVD Ripper (Movies & TV Series)");
+        .with_title("DVD & Blu-ray Ripper (Movies & TV Series)");
 
     if let (Some(x), Some(y)) = (cfg.window_pos_x, cfg.window_pos_y)
         && x.is_finite()
@@ -886,5 +948,112 @@ mod tests {
         let vp_fallback = build_viewport_from_config(&invalid_cfg);
         assert_eq!(vp_fallback.position, None);
         assert_eq!(vp_fallback.inner_size, Some(egui::vec2(880.0, 920.0)));
+    }
+
+    #[test]
+    fn test_bluray_detection_switches_incompatible_dvd_transcoder() {
+        let mut app = DvdRipperApp::default();
+        app.engine = "ffmpeg".to_string();
+
+        // Inserting a Blu-ray with AACS must auto-switch away from DVD-only ffmpeg
+        let _ = app.event_tx.send(ProgressEvent::DiscFormatDetected {
+            format: crate::dvd::OpticalDiscFormat::BluRay,
+            volume_label: Some("DUNE_PART_TWO".to_string()),
+            drive_path: "D:\\".to_string(),
+            is_encrypted: true,
+        });
+        app.process_events();
+
+        assert_eq!(
+            app.detected_disc_format,
+            crate::dvd::OpticalDiscFormat::BluRay
+        );
+        assert!(app.disc_is_encrypted);
+        assert_eq!(app.detected_volume_label.as_deref(), Some("DUNE_PART_TWO"));
+        assert_eq!(app.engine, "auto");
+        assert!(app.engine_switch_notice.is_some());
+
+        // Switching to native on unencrypted Blu-ray also auto-switches to auto
+        app.engine = "native".to_string();
+        app.apply_detected_disc_format(
+            crate::dvd::OpticalDiscFormat::BluRay,
+            Some("HOME_BD".to_string()),
+            "D:\\".to_string(),
+            false,
+        );
+        assert_eq!(app.engine, "auto");
+
+        // Selecting MakeMKV on Blu-ray is preserved
+        app.engine = "makemkv+ffmpeg".to_string();
+        app.engine_switch_notice = None;
+        app.apply_detected_disc_format(
+            crate::dvd::OpticalDiscFormat::BluRay,
+            Some("DUNE_PART_TWO".to_string()),
+            "D:\\".to_string(),
+            true,
+        );
+        assert_eq!(app.engine, "makemkv+ffmpeg");
+        assert!(app.engine_switch_notice.is_none());
+
+        // Inserting a DVD-Video preserves DVD engines such as native and ffmpeg
+        app.engine = "native".to_string();
+        app.apply_detected_disc_format(
+            crate::dvd::OpticalDiscFormat::DvdVideo,
+            Some("THE_MATRIX".to_string()),
+            "D:\\".to_string(),
+            false,
+        );
+        assert_eq!(
+            app.detected_disc_format,
+            crate::dvd::OpticalDiscFormat::DvdVideo
+        );
+        assert_eq!(app.engine, "native");
+    }
+
+    #[test]
+    fn test_render_ui_distinguishes_dvd_and_bluray_across_tabs() {
+        let ctx = egui::Context::default();
+        for (format, encrypted, label) in [
+            (
+                crate::dvd::OpticalDiscFormat::DvdVideo,
+                false,
+                Some("ALIENS_DVD"),
+            ),
+            (
+                crate::dvd::OpticalDiscFormat::BluRay,
+                false,
+                Some("HOME_BDMV"),
+            ),
+            (
+                crate::dvd::OpticalDiscFormat::BluRay,
+                true,
+                Some("BLADE_RUNNER_BD"),
+            ),
+            (
+                crate::dvd::OpticalDiscFormat::AudioCd,
+                false,
+                Some("AUDIO_CD"),
+            ),
+        ] {
+            for tab in [
+                ActiveTab::Rip,
+                ActiveTab::TvSeries,
+                ActiveTab::Benchmark,
+                ActiveTab::Settings,
+            ] {
+                let mut app = DvdRipperApp::default();
+                app.active_tab = tab;
+                app.simple_mode = false;
+                app.apply_detected_disc_format(
+                    format,
+                    label.map(str::to_string),
+                    "D:\\".to_string(),
+                    encrypted,
+                );
+                let _ = ctx.run(Default::default(), |ctx| {
+                    app.render_ui(ctx);
+                });
+            }
+        }
     }
 }

@@ -20,4 +20,8 @@ pub use handbrake::HandBrakeTranscoder;
 pub use makemkv::MakeMkvTranscoder;
 pub use makemkv_ffmpeg::MakeMkvFfmpegTranscoder;
 pub use native_cell_extractor::NativeIfoTranscoder;
-pub use registry::{EngineConfig, TranscoderFactory, TranscoderRegistry};
+pub use registry::{
+    EngineConfig, EngineDescriptor, TranscoderFactory, TranscoderRegistry, all_engine_descriptors,
+    canonical_engine_id, engine_incompatibility_reason, find_engine_descriptor,
+    is_engine_relevant_for_disc, recommended_engine_for_disc,
+};

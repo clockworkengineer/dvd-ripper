@@ -64,6 +64,13 @@ pub struct DvdRipperApp {
 
     // Primary Disc & Storage Fields
     pub input_drive: String,
+    pub detected_disc_format: crate::dvd::OpticalDiscFormat,
+    pub detected_volume_label: Option<String>,
+    pub detected_drive_path: String,
+    pub disc_is_encrypted: bool,
+    pub engine_switch_notice: Option<String>,
+    pub last_format_poll: Option<Instant>,
+    pub last_polled_input_drive: String,
     pub film_name: String,
     pub film_year: String,
     pub out_dir: String,
@@ -234,6 +241,13 @@ impl Default for DvdRipperApp {
             show_help_modal: false,
 
             input_drive: "auto".to_string(),
+            detected_disc_format: crate::dvd::OpticalDiscFormat::Unknown,
+            detected_volume_label: None,
+            detected_drive_path: String::new(),
+            disc_is_encrypted: false,
+            engine_switch_notice: None,
+            last_format_poll: None,
+            last_polled_input_drive: String::new(),
             film_name: String::new(),
             film_year: String::new(),
             out_dir: default_out,
@@ -1279,8 +1293,61 @@ impl DvdRipperApp {
         let _ = crate::history::save_history(&self.history, None);
     }
 
+    /// Updates the detected optical disc format and automatically reconciles the active transcoder
+    /// if the currently selected engine is incompatible with the inserted DVD or Blu-ray disc.
+    pub fn apply_detected_disc_format(
+        &mut self,
+        format: crate::dvd::OpticalDiscFormat,
+        volume_label: Option<String>,
+        drive_path: String,
+        is_encrypted: bool,
+    ) {
+        let format_changed =
+            self.detected_disc_format != format || self.disc_is_encrypted != is_encrypted;
+        self.detected_disc_format = format;
+        self.detected_volume_label = volume_label;
+        self.detected_drive_path = drive_path;
+        self.disc_is_encrypted = is_encrypted;
+
+        if !crate::infrastructure::engines::is_engine_relevant_for_disc(
+            &self.engine,
+            format,
+            is_encrypted,
+        ) {
+            let prev = self.engine.clone();
+            let replacement = crate::infrastructure::engines::recommended_engine_for_disc(
+                format,
+                self.transcode || (self.profile != "archival" && self.codec != "copy"),
+            );
+            self.engine = replacement.to_string();
+            let notice = format!(
+                "{} detected — switched from incompatible engine '{}' to '{}'.",
+                format.display_name(),
+                prev,
+                replacement
+            );
+            self.engine_switch_notice = Some(notice.clone());
+            self.append_log(notice);
+        } else if format_changed && !format.is_present() {
+            self.engine_switch_notice = None;
+        }
+    }
+
     pub fn poll_events(&mut self, ctx: &egui::Context) {
         self.process_events();
+
+        if !self.is_ripping && !self.detecting {
+            let drive_changed = self.input_drive != self.last_polled_input_drive;
+            let poll_due = self
+                .last_format_poll
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3));
+            if drive_changed || poll_due {
+                self.last_polled_input_drive = self.input_drive.clone();
+                self.last_format_poll = Some(Instant::now());
+                self.controller.probe_disc_format_async(&self.input_drive);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(3));
+        }
 
         if !self.is_ripping && !self.detecting && !self.completed_episodes.is_empty() {
             let should_poll_disc = self
@@ -1506,6 +1573,14 @@ impl DvdRipperApp {
                 }
                 ProgressEvent::TitleStreamsProbed(details) => {
                     self.probed_stream_details = Some(details);
+                }
+                ProgressEvent::DiscFormatDetected {
+                    format,
+                    volume_label,
+                    drive_path,
+                    is_encrypted,
+                } => {
+                    self.apply_detected_disc_format(format, volume_label, drive_path, is_encrypted);
                 }
                 ProgressEvent::PreviewClipReady(path) => {
                     self.status_message = format!("Preview sample ready: {}", path.display());

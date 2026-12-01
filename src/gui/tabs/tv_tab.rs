@@ -2,6 +2,7 @@
 //! Follows Jakob Nielsen's Heuristic #2 (Match Real World), #6 (Recognition), and #7 (Efficiency).
 
 use crate::domain::entities::disc::TvEpisodeInfo;
+use crate::dvd::OpticalDiscFormat;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 
@@ -9,6 +10,10 @@ use std::collections::{HashMap, HashSet};
 #[allow(clippy::too_many_arguments)]
 pub fn render_tv_tab(
     ui: &mut egui::Ui,
+    disc_format: OpticalDiscFormat,
+    disc_is_encrypted: bool,
+    engine: &mut String,
+    engine_switch_notice: Option<&str>,
     show_name: &mut String,
     season_number: &mut u32,
     start_episode: &mut u32,
@@ -29,9 +34,16 @@ pub fn render_tv_tab(
     let mut range_changed = false;
 
     ui.group(|ui| {
-        ui.heading("📺 TV Series Box Set Extraction");
+        ui.horizontal(|ui| {
+            ui.heading("📺 TV Series Box Set Extraction");
+            super::super::components::status_banner::render_disc_format_pill(
+                ui,
+                disc_format,
+                disc_is_encrypted,
+            );
+        });
         ui.label("Automatically discovers episodic titles, strips menu loops, and sequences multi-disc box sets.");
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         let effective_end = end_episode.unwrap_or_else(|| {
             if !detected_episodes.is_empty() {
@@ -124,6 +136,15 @@ pub fn render_tv_tab(
                         on_scan_disc();
                     }
                 });
+
+                ui.add_space(4.0);
+                let _ = super::super::components::engine_selector::render_engine_selector(
+                    ui,
+                    engine,
+                    disc_format,
+                    disc_is_encrypted,
+                    engine_switch_notice,
+                );
             });
 
             ui.add_space(8.0);
@@ -204,8 +225,21 @@ pub fn render_tv_tab(
 
                                     if let Some((_, Some(texture))) = title_thumbnails.get(&ep.title_num) {
                                         ui.add(egui::Image::new(texture).max_height(24.0).rounding(2.0));
-                                    } else if ui.small_button("📸").on_hover_text("Capture visual thumbnail preview").clicked() {
-                                        requested_thumb = Some(ep.title_num);
+                                    } else {
+                                        let thumb_btn = ui.add_enabled(
+                                            !disc_format.is_bluray(),
+                                            egui::Button::new("📸").small(),
+                                        );
+                                        if disc_format.is_bluray() {
+                                            thumb_btn.on_disabled_hover_text(
+                                                "DVD-Video only: thumbnail preview uses FFmpeg's dvdvideo demuxer.",
+                                            );
+                                        } else if thumb_btn
+                                            .on_hover_text("Capture visual thumbnail preview")
+                                            .clicked()
+                                        {
+                                            requested_thumb = Some(ep.title_num);
+                                        }
                                     }
 
                                     let text_style = if is_done {
@@ -325,6 +359,7 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut show_name = "Lost".to_string();
+                let mut engine = "auto".to_string();
                 let mut season = 1;
                 let mut start_ep = 1;
                 let mut end_ep = Some(4);
@@ -334,9 +369,13 @@ mod tests {
                 let mut completed = HashSet::new();
                 completed.insert(1);
 
-                // 1. Empty episodes
+                // 1. Empty episodes (DVD-Video)
                 render_tv_tab(
                     ui,
+                    OpticalDiscFormat::DvdVideo,
+                    false,
+                    &mut engine,
+                    None,
                     &mut show_name,
                     &mut season,
                     &mut start_ep,
@@ -355,7 +394,7 @@ mod tests {
                     || {},
                 );
 
-                // 2. With detected episodes
+                // 2. With detected episodes (Blu-ray AACS)
                 let episodes = vec![
                     TvEpisodeInfo {
                         title_num: 1,
@@ -373,6 +412,10 @@ mod tests {
 
                 render_tv_tab(
                     ui,
+                    OpticalDiscFormat::BluRay,
+                    true,
+                    &mut engine,
+                    None,
                     &mut show_name,
                     &mut season,
                     &mut start_ep,
@@ -395,6 +438,10 @@ mod tests {
                 let mut empty_show = String::new();
                 render_tv_tab(
                     ui,
+                    OpticalDiscFormat::Unknown,
+                    false,
+                    &mut engine,
+                    None,
                     &mut empty_show,
                     &mut season,
                     &mut start_ep,

@@ -1,6 +1,53 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Classification of the physical or mounted optical media format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OpticalDiscFormat {
+    DvdVideo,
+    BluRay,
+    AudioCd,
+    #[default]
+    Unknown,
+}
+
+impl OpticalDiscFormat {
+    /// Human-readable full name for UI banners and logs.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::DvdVideo => "DVD-Video (VIDEO_TS)",
+            Self::BluRay => "Blu-ray Disc (BDMV)",
+            Self::AudioCd => "Audio CD (CDDA)",
+            Self::Unknown => "Unknown / Data Disc",
+        }
+    }
+
+    /// Short uppercase badge label for header pills and tabs.
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            Self::DvdVideo => "DVD-VIDEO",
+            Self::BluRay => "BLU-RAY",
+            Self::AudioCd => "AUDIO CD",
+            Self::Unknown => "NO DISC",
+        }
+    }
+
+    /// Returns true if the detected optical disc is a Blu-ray (`BDMV`).
+    pub fn is_bluray(&self) -> bool {
+        matches!(self, Self::BluRay)
+    }
+
+    /// Returns true if the detected optical disc is a DVD-Video (`VIDEO_TS`).
+    pub fn is_dvd(&self) -> bool {
+        matches!(self, Self::DvdVideo)
+    }
+
+    /// Returns true if a known optical media format was detected in the drive.
+    pub fn is_present(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
 /// Basic probed duration and title index for a DVD title track.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DvdTitleInfo {

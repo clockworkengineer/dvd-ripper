@@ -50,6 +50,7 @@ pub struct GuiApplicationController {
     event_rx: Receiver<ProgressEvent>,
     cancel_flag: Option<Arc<AtomicBool>>,
     cancel_tx: Option<Sender<()>>,
+    format_probe_in_flight: Arc<AtomicBool>,
 }
 
 impl GuiApplicationController {
@@ -62,7 +63,46 @@ impl GuiApplicationController {
             event_rx,
             cancel_flag: None,
             cancel_tx: None,
+            format_probe_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Probes the optical drive in the background to detect DVD-Video vs Blu-ray (`BDMV`) vs Audio CD
+    /// without blocking the GUI render loop.
+    pub fn probe_disc_format_async(&self, drive: &str) {
+        if self
+            .format_probe_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let drive = drive.to_string();
+        let tx = self.event_tx.clone();
+        let container = self.container.clone();
+        let in_flight = self.format_probe_in_flight.clone();
+
+        thread::spawn(move || {
+            let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let format = crate::dvd::detect_optical_disc_format(&dvd_path);
+            let is_encrypted = if format.is_bluray() {
+                crate::dvd::detect_bluray_aacs(&dvd_path)
+            } else {
+                false
+            };
+            let volume_label = if format.is_present() {
+                container.disc_inspector.read_volume_label(&dvd_path)
+            } else {
+                None
+            };
+            let _ = tx.send(ProgressEvent::DiscFormatDetected {
+                format,
+                volume_label,
+                drive_path: dvd_path.to_string_lossy().to_string(),
+                is_encrypted,
+            });
+            in_flight.store(false, Ordering::SeqCst);
+        });
     }
 
     /// Returns a shared reference to the inner `AppContainer`.
@@ -141,6 +181,29 @@ impl GuiApplicationController {
 
         thread::spawn(move || {
             let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let disc_format = crate::dvd::detect_optical_disc_format(&dvd_path);
+            let is_encrypted = if disc_format.is_bluray() {
+                crate::dvd::detect_bluray_aacs(&dvd_path)
+            } else {
+                false
+            };
+            let volume_label = container.disc_inspector.read_volume_label(&dvd_path);
+            let _ = tx.send(ProgressEvent::DiscFormatDetected {
+                format: disc_format,
+                volume_label: volume_label.clone(),
+                drive_path: dvd_path.to_string_lossy().to_string(),
+                is_encrypted,
+            });
+            if disc_format.is_present() {
+                let enc_note = if is_encrypted { " [AACS]" } else { "" };
+                let _ = tx.send(ProgressEvent::Log(format!(
+                    "Detected {}{} in '{}'",
+                    disc_format.display_name(),
+                    enc_note,
+                    dvd_path.display()
+                )));
+            }
+
             let (best_title, best_dur) = crate::ffmpeg::detect_best_title_info("", &dvd_path, None);
             if best_title > 0 {
                 let _ = tx.send(ProgressEvent::DetectedTitle {
@@ -152,24 +215,25 @@ impl GuiApplicationController {
                     .probe_stream_details(&dvd_path, best_title);
                 let _ = tx.send(ProgressEvent::TitleStreamsProbed(stream_details));
 
-                let temp_thumb = crate::infrastructure::storage::TempResource::new(
-                    &format!("dvd_thumb_title_{}", best_title),
-                    "jpg",
-                );
-                if container
-                    .thumbnail_extractor
-                    .extract_thumbnail(&dvd_path, best_title, 120.0, temp_thumb.path())
-                    .is_ok()
-                    && let Ok(bytes) = std::fs::read(temp_thumb.path())
-                {
-                    let _ = tx.send(ProgressEvent::TitleThumbnailReady {
-                        title_num: best_title,
-                        image_bytes: bytes,
-                    });
+                if !disc_format.is_bluray() {
+                    let temp_thumb = crate::infrastructure::storage::TempResource::new(
+                        &format!("dvd_thumb_title_{}", best_title),
+                        "jpg",
+                    );
+                    if container
+                        .thumbnail_extractor
+                        .extract_thumbnail(&dvd_path, best_title, 120.0, temp_thumb.path())
+                        .is_ok()
+                        && let Ok(bytes) = std::fs::read(temp_thumb.path())
+                    {
+                        let _ = tx.send(ProgressEvent::TitleThumbnailReady {
+                            title_num: best_title,
+                            image_bytes: bytes,
+                        });
+                    }
                 }
             }
 
-            let volume_label = container.disc_inspector.read_volume_label(&dvd_path);
             if query_override.is_none() && volume_label.is_some() {
                 let fp = container.disc_inspector.compute_fingerprint(&dvd_path);
                 if let Some(cached_meta) = container.fingerprint_repo.lookup_fingerprint(&fp) {
@@ -259,8 +323,22 @@ impl GuiApplicationController {
 
         thread::spawn(move || {
             let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let disc_format = crate::dvd::detect_optical_disc_format(&dvd_path);
+            let is_encrypted = if disc_format.is_bluray() {
+                crate::dvd::detect_bluray_aacs(&dvd_path)
+            } else {
+                false
+            };
+            let volume_label = container.disc_inspector.read_volume_label(&dvd_path);
+            let _ = tx.send(ProgressEvent::DiscFormatDetected {
+                format: disc_format,
+                volume_label,
+                drive_path: dvd_path.to_string_lossy().to_string(),
+                is_encrypted,
+            });
             let _ = tx.send(ProgressEvent::Log(format!(
-                "Scanning optical disc in '{}' for TV episode titles (MakeMKV / FFmpeg)...",
+                "Scanning {} in '{}' for TV episode titles...",
+                disc_format.display_name(),
                 dvd_path.display()
             )));
             let mut episodes =
@@ -447,54 +525,130 @@ impl GuiApplicationController {
                 &spec.handbrake_path,
             );
             let registry = crate::infrastructure::engines::TranscoderRegistry::default();
+            let disc_format = crate::dvd::detect_optical_disc_format(&dvd_path);
+            let is_encrypted = if disc_format.is_bluray() {
+                crate::dvd::detect_bluray_aacs(&dvd_path)
+            } else {
+                false
+            };
+
+            if !spec.is_iso
+                && !spec.engine.eq_ignore_ascii_case("auto")
+                && let Some(reason) = crate::infrastructure::engines::engine_incompatibility_reason(
+                    &spec.engine,
+                    disc_format,
+                    is_encrypted,
+                )
+            {
+                let _ = tx.send(ProgressEvent::Error(format!(
+                    "Incompatible transcoder '{}' for {}: {}",
+                    spec.engine,
+                    disc_format.display_name(),
+                    reason
+                )));
+                return;
+            }
 
             let task_transcoder: Arc<dyn crate::domain::ports::transcoder::Transcoder> = if spec
                 .engine
                 .eq_ignore_ascii_case("auto")
             {
-                // "auto": Smart fallback across engines
-                let ffmpeg_transcoder =
-                    Arc::new(crate::infrastructure::ffmpeg::FfmpegTranscoder::with_args(
-                        &spec.ffmpeg_path,
-                        base_args.clone(),
-                    ));
-                let native_transcoder = registry
-                    .create_transcoder("native", &engine_cfg, trans_options.clone())
-                    .unwrap_or_else(|_| {
-                        Arc::new(crate::infrastructure::engines::NativeIfoTranscoder::new(
-                            &spec.ffmpeg_path,
+                if disc_format.is_bluray() {
+                    // Blu-ray Auto pipeline: only use Blu-ray-capable transcoders (skip DVD-only FFmpeg & Native IFO)
+                    let mut engines: Vec<(
+                        &'static str,
+                        Arc<dyn crate::domain::ports::transcoder::Transcoder>,
+                    )> = Vec::new();
+                    if registry.is_available("makemkv", &engine_cfg) {
+                        let primary_mkv = if trans_options.transcode {
+                            "makemkv+ffmpeg"
+                        } else {
+                            "makemkv"
+                        };
+                        if let Ok(mkv) = registry.create_transcoder(
+                            primary_mkv,
+                            &engine_cfg,
                             trans_options.clone(),
-                        ))
-                    });
-
-                let mut engines: Vec<(
-                    &'static str,
-                    Arc<dyn crate::domain::ports::transcoder::Transcoder>,
-                )> = vec![
-                    ("ffmpeg", ffmpeg_transcoder),
-                    ("native_ifo", native_transcoder),
-                ];
-                if registry.is_available("handbrake", &engine_cfg)
-                    && let Ok(hb) =
-                        registry.create_transcoder("handbrake", &engine_cfg, trans_options.clone())
-                {
-                    engines.push(("handbrake", hb));
-                }
-                if registry.is_available("makemkv", &engine_cfg) {
-                    let mkv_engine = if trans_options.transcode {
-                        "makemkv+ffmpeg"
-                    } else {
-                        "makemkv"
-                    };
-                    if let Ok(mkv) =
-                        registry.create_transcoder(mkv_engine, &engine_cfg, trans_options)
-                    {
-                        engines.push((mkv_engine, mkv));
+                        ) {
+                            engines.push((primary_mkv, mkv));
+                        }
                     }
+                    if !is_encrypted
+                        && registry.is_available("handbrake", &engine_cfg)
+                        && let Ok(hb) = registry.create_transcoder(
+                            "handbrake",
+                            &engine_cfg,
+                            trans_options.clone(),
+                        )
+                    {
+                        engines.push(("handbrake", hb));
+                    }
+                    if engines.is_empty() && !spec.is_iso {
+                        let _ = tx.send(ProgressEvent::Error(
+                            "No Blu-ray compatible transcoder is available. Please install MakeMKV (makemkvcon) and configure its path in Settings."
+                                .to_string(),
+                        ));
+                        return;
+                    }
+                    let _ = tx.send(ProgressEvent::Log(format!(
+                        "[Blu-ray Auto Pipeline] Selected relevant engines: {}",
+                        engines
+                            .iter()
+                            .map(|(n, _)| *n)
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    )));
+                    Arc::new(crate::infrastructure::engines::AutoFallbackTranscoder::new(
+                        engines,
+                    ))
+                } else {
+                    // DVD-Video Auto pipeline: Smart fallback across DVD-compatible engines
+                    let ffmpeg_transcoder =
+                        Arc::new(crate::infrastructure::ffmpeg::FfmpegTranscoder::with_args(
+                            &spec.ffmpeg_path,
+                            base_args.clone(),
+                        ));
+                    let native_transcoder = registry
+                        .create_transcoder("native", &engine_cfg, trans_options.clone())
+                        .unwrap_or_else(|_| {
+                            Arc::new(crate::infrastructure::engines::NativeIfoTranscoder::new(
+                                &spec.ffmpeg_path,
+                                trans_options.clone(),
+                            ))
+                        });
+
+                    let mut engines: Vec<(
+                        &'static str,
+                        Arc<dyn crate::domain::ports::transcoder::Transcoder>,
+                    )> = vec![
+                        ("ffmpeg", ffmpeg_transcoder),
+                        ("native_ifo", native_transcoder),
+                    ];
+                    if registry.is_available("handbrake", &engine_cfg)
+                        && let Ok(hb) = registry.create_transcoder(
+                            "handbrake",
+                            &engine_cfg,
+                            trans_options.clone(),
+                        )
+                    {
+                        engines.push(("handbrake", hb));
+                    }
+                    if registry.is_available("makemkv", &engine_cfg) {
+                        let mkv_engine = if trans_options.transcode {
+                            "makemkv+ffmpeg"
+                        } else {
+                            "makemkv"
+                        };
+                        if let Ok(mkv) =
+                            registry.create_transcoder(mkv_engine, &engine_cfg, trans_options)
+                        {
+                            engines.push((mkv_engine, mkv));
+                        }
+                    }
+                    Arc::new(crate::infrastructure::engines::AutoFallbackTranscoder::new(
+                        engines,
+                    ))
                 }
-                Arc::new(crate::infrastructure::engines::AutoFallbackTranscoder::new(
-                    engines,
-                ))
             } else if spec.engine.eq_ignore_ascii_case("ffmpeg") {
                 Arc::new(crate::infrastructure::ffmpeg::FfmpegTranscoder::with_args(
                     &spec.ffmpeg_path,

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use super::disc::{DriveBenchmarkReport, TitleStreamDetails, TvEpisodeInfo};
+use super::disc::{DriveBenchmarkReport, OpticalDiscFormat, TitleStreamDetails, TvEpisodeInfo};
 use super::media::{FilmMetadata, SearchCandidate};
 
 /// Execution status of an optical rip job.
@@ -158,6 +158,12 @@ pub enum ProgressEvent {
         image_bytes: Vec<u8>,
     },
     TitleStreamsProbed(TitleStreamDetails),
+    DiscFormatDetected {
+        format: OpticalDiscFormat,
+        volume_label: Option<String>,
+        drive_path: String,
+        is_encrypted: bool,
+    },
     PreviewClipReady(PathBuf),
     Progress {
         percent: f64,
