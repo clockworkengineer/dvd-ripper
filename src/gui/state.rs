@@ -45,6 +45,42 @@ impl crate::domain::ports::transcoder::ProgressObserver for GuiProgressObserver 
     }
 }
 
+/// Validates and rounds a window position coordinate pair within safe multi-monitor bounds.
+pub(crate) fn sanitize_window_pos(x: f32, y: f32) -> Option<[f32; 2]> {
+    (x.is_finite()
+        && y.is_finite()
+        && (-3840.0..=7680.0).contains(&x)
+        && (-2160.0..=4320.0).contains(&y))
+    .then(|| [x.round(), y.round()])
+}
+
+/// Validates and rounds a window size pair within safe min..max viewport bounds.
+pub(crate) fn sanitize_window_size(w: f32, h: f32, min_dim: f32) -> Option<[f32; 2]> {
+    (w.is_finite()
+        && h.is_finite()
+        && (min_dim..=7680.0).contains(&w)
+        && (min_dim..=4320.0).contains(&h))
+    .then(|| [w.round(), h.round()])
+}
+
+/// Resolves the best starting directory for an OS file picker given a current file or folder path.
+fn resolve_picker_start_dir(path: &Path) -> Option<&Path> {
+    if path.is_file() {
+        path.parent()
+    } else if path.is_dir() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Loads `~/.dvd-ripper/config.toml`, applies `mutate`, and persists the updated configuration.
+fn update_persisted_config(mutate: impl FnOnce(&mut crate::config::AppConfig)) -> bool {
+    let mut cfg = crate::config::load_config(None);
+    mutate(&mut cfg);
+    crate::config::save_default_config(&cfg).is_ok()
+}
+
 /// Main application state for the eframe GUI.
 pub struct DvdRipperApp {
     // Navigation & UX mode flags
@@ -202,28 +238,14 @@ impl Default for DvdRipperApp {
                 .to_string()
         });
         let file_log_enabled = cfg.file_log_enabled.unwrap_or(false);
-        let initial_window_pos = match (cfg.window_pos_x, cfg.window_pos_y) {
-            (Some(x), Some(y))
-                if x.is_finite()
-                    && y.is_finite()
-                    && (-3840.0..=7680.0).contains(&x)
-                    && (-2160.0..=4320.0).contains(&y) =>
-            {
-                Some([x, y])
-            }
-            _ => None,
-        };
-        let initial_window_size = match (cfg.window_width, cfg.window_height) {
-            (Some(w), Some(h))
-                if w.is_finite()
-                    && h.is_finite()
-                    && (400.0..=7680.0).contains(&w)
-                    && (400.0..=4320.0).contains(&h) =>
-            {
-                Some([w, h])
-            }
-            _ => None,
-        };
+        let initial_window_pos = cfg
+            .window_pos_x
+            .zip(cfg.window_pos_y)
+            .and_then(|(x, y)| sanitize_window_pos(x, y));
+        let initial_window_size = cfg
+            .window_width
+            .zip(cfg.window_height)
+            .and_then(|(w, h)| sanitize_window_size(w, h, 400.0));
         let initial_window_maximized = cfg.window_maximized.unwrap_or(false);
         let initial_subwindow_rects = cfg.subwindow_rects.unwrap_or_default();
         Self {
@@ -399,30 +421,19 @@ impl DvdRipperApp {
             }
 
             if !maximized {
-                if let Some(pos) = outer_pos
-                    && pos.x.is_finite()
-                    && pos.y.is_finite()
-                    && (-3840.0..=7680.0).contains(&pos.x)
-                    && (-2160.0..=4320.0).contains(&pos.y)
+                if let Some(rounded) = outer_pos.and_then(|pos| sanitize_window_pos(pos.x, pos.y))
+                    && self.window_pos != Some(rounded)
                 {
-                    let rounded = [pos.x.round(), pos.y.round()];
-                    if self.window_pos != Some(rounded) {
-                        self.window_pos = Some(rounded);
-                        self.window_state_dirty = true;
-                    }
+                    self.window_pos = Some(rounded);
+                    self.window_state_dirty = true;
                 }
 
-                if let Some(size) = inner_size
-                    && size.x.is_finite()
-                    && size.y.is_finite()
-                    && (400.0..=7680.0).contains(&size.x)
-                    && (400.0..=4320.0).contains(&size.y)
+                if let Some(rounded) =
+                    inner_size.and_then(|size| sanitize_window_size(size.x, size.y, 400.0))
+                    && self.window_size != Some(rounded)
                 {
-                    let rounded = [size.x.round(), size.y.round()];
-                    if self.window_size != Some(rounded) {
-                        self.window_size = Some(rounded);
-                        self.window_state_dirty = true;
-                    }
+                    self.window_size = Some(rounded);
+                    self.window_state_dirty = true;
                 }
             }
         }
@@ -462,20 +473,21 @@ impl DvdRipperApp {
         if !self.window_state_dirty {
             return;
         }
-        let mut cfg = crate::config::load_config(None);
-        if let Some([x, y]) = self.window_pos {
-            cfg.window_pos_x = Some(x);
-            cfg.window_pos_y = Some(y);
-        }
-        if let Some([w, h]) = self.window_size {
-            cfg.window_width = Some(w);
-            cfg.window_height = Some(h);
-        }
-        cfg.window_maximized = Some(self.window_maximized);
-        if !self.subwindow_rects.is_empty() {
-            cfg.subwindow_rects = Some(self.subwindow_rects.clone());
-        }
-        if crate::config::save_default_config(&cfg).is_ok() {
+        let saved = update_persisted_config(|cfg| {
+            if let Some([x, y]) = self.window_pos {
+                cfg.window_pos_x = Some(x);
+                cfg.window_pos_y = Some(y);
+            }
+            if let Some([w, h]) = self.window_size {
+                cfg.window_width = Some(w);
+                cfg.window_height = Some(h);
+            }
+            cfg.window_maximized = Some(self.window_maximized);
+            if !self.subwindow_rects.is_empty() {
+                cfg.subwindow_rects = Some(self.subwindow_rects.clone());
+            }
+        });
+        if saved {
             self.window_state_dirty = false;
             self.last_window_state_save = Some(Instant::now());
         }
@@ -533,15 +545,20 @@ impl DvdRipperApp {
         }
     }
 
+    fn pick_executable_binary(&self, current_path: &str, title: &str) -> Option<String> {
+        let starting = resolve_picker_start_dir(Path::new(current_path));
+        #[cfg(target_os = "windows")]
+        let (filter_name, extensions) = ("Executable Files (*.exe)", Some(&["exe"][..]));
+        #[cfg(not(target_os = "windows"))]
+        let (filter_name, extensions): (&str, Option<&[&str]>) = ("Executable Files (*)", None);
+
+        self.controller
+            .pick_file(starting, title, Some(filter_name), extensions)
+            .map(|file| file.to_string_lossy().to_string())
+    }
+
     pub fn pick_log_file(&mut self) {
-        let current = Path::new(&self.log_file);
-        let starting = if current.is_file() {
-            current.parent()
-        } else if current.is_dir() {
-            Some(current)
-        } else {
-            None
-        };
+        let starting = resolve_picker_start_dir(Path::new(&self.log_file));
         if let Some(file) = self.controller.pick_file(
             starting,
             "Select Destination Log File",
@@ -554,69 +571,30 @@ impl DvdRipperApp {
     }
 
     pub fn pick_handbrake_binary(&mut self) {
-        let current = Path::new(&self.handbrake_path);
-        let starting = if current.is_file() {
-            current.parent()
-        } else if current.is_dir() {
-            Some(current)
-        } else {
-            None
-        };
-        #[cfg(target_os = "windows")]
-        let (filter_name, extensions) = ("Executable Files (*.exe)", &["exe"][..]);
-        #[cfg(not(target_os = "windows"))]
-        let (filter_name, extensions) = ("Executable Files (*)", &[][..]);
-
-        if let Some(file) = self.controller.pick_file(
-            starting,
-            "Select HandBrakeCLI Executable",
-            Some(filter_name),
-            if extensions.is_empty() {
-                None
-            } else {
-                Some(extensions)
-            },
-        ) {
-            self.handbrake_path = file.to_string_lossy().to_string();
+        if let Some(selected) =
+            self.pick_executable_binary(&self.handbrake_path, "Select HandBrakeCLI Executable")
+        {
+            self.handbrake_path = selected;
             self.save_engine_preferences();
         }
     }
 
     pub fn pick_makemkv_binary(&mut self) {
-        let current = Path::new(&self.makemkv_path);
-        let starting = if current.is_file() {
-            current.parent()
-        } else if current.is_dir() {
-            Some(current)
-        } else {
-            None
-        };
-        #[cfg(target_os = "windows")]
-        let (filter_name, extensions) = ("Executable Files (*.exe)", &["exe"][..]);
-        #[cfg(not(target_os = "windows"))]
-        let (filter_name, extensions) = ("Executable Files (*)", &[][..]);
-
-        if let Some(file) = self.controller.pick_file(
-            starting,
+        if let Some(selected) = self.pick_executable_binary(
+            &self.makemkv_path,
             "Select MakeMKV CLI Binary (makemkvcon / makemkvcon64)",
-            Some(filter_name),
-            if extensions.is_empty() {
-                None
-            } else {
-                Some(extensions)
-            },
         ) {
-            self.makemkv_path = file.to_string_lossy().to_string();
+            self.makemkv_path = selected;
             self.save_engine_preferences();
         }
     }
 
     pub fn save_engine_preferences(&self) {
-        let mut cfg = crate::config::load_config(None);
-        cfg.engine = Some(self.engine.clone());
-        cfg.handbrake = Some(self.handbrake_path.clone());
-        cfg.makemkv = Some(self.makemkv_path.clone());
-        let _ = crate::config::save_default_config(&cfg);
+        update_persisted_config(|cfg| {
+            cfg.engine = Some(self.engine.clone());
+            cfg.handbrake = Some(self.handbrake_path.clone());
+            cfg.makemkv = Some(self.makemkv_path.clone());
+        });
     }
 
     pub fn open_log_file(&self) {
@@ -629,20 +607,20 @@ impl DvdRipperApp {
     }
 
     pub fn save_logging_preference(&self) {
-        let mut cfg = crate::config::load_config(None);
-        cfg.file_log_enabled = Some(self.file_log_enabled);
-        cfg.log_file = Some(self.log_file.clone());
-        let _ = crate::config::save_default_config(&cfg);
+        update_persisted_config(|cfg| {
+            cfg.file_log_enabled = Some(self.file_log_enabled);
+            cfg.log_file = Some(self.log_file.clone());
+        });
     }
 
     pub fn save_current_output_dir_preference(&self) {
-        let mut cfg = crate::config::load_config(None);
-        cfg.out_dir = Some(self.out_dir.clone());
-        cfg.films_dir = Some(self.films_dir.clone());
-        cfg.tv_dir = Some(self.tv_dir.clone());
-        cfg.file_log_enabled = Some(self.file_log_enabled);
-        cfg.log_file = Some(self.log_file.clone());
-        let _ = crate::config::save_default_config(&cfg);
+        update_persisted_config(|cfg| {
+            cfg.out_dir = Some(self.out_dir.clone());
+            cfg.films_dir = Some(self.films_dir.clone());
+            cfg.tv_dir = Some(self.tv_dir.clone());
+            cfg.file_log_enabled = Some(self.file_log_enabled);
+            cfg.log_file = Some(self.log_file.clone());
+        });
     }
 
     /// Appends a log line to the in-memory ring buffer, and if file logging is enabled, writes to disk.

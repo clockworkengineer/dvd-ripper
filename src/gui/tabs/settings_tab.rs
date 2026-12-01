@@ -1,16 +1,14 @@
 //! Global settings, preferences, and hardware configuration tab.
 //! Follows Jakob Nielsen's Heuristic #7 (Flexibility & Efficiency of Use) and #10 (Help & Documentation).
 
-use crate::dvd::OpticalDiscFormat;
+use super::super::components::DiscViewContext;
 use eframe::egui;
 
 /// Renders the global settings tab view.
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_tab(
     ui: &mut egui::Ui,
-    disc_format: OpticalDiscFormat,
-    disc_is_encrypted: bool,
-    engine_switch_notice: Option<&str>,
+    disc_ctx: &DiscViewContext<'_>,
     out_dir: &mut String,
     films_dir: &mut String,
     tv_dir: &mut String,
@@ -37,6 +35,9 @@ pub fn render_settings_tab(
     on_open_log_file: impl FnOnce(),
     on_reset_defaults: impl FnOnce(),
 ) {
+    let disc_format = disc_ctx.format;
+    let disc_is_encrypted = disc_ctx.is_encrypted;
+    let engine_switch_notice = disc_ctx.engine_switch_notice;
     ui.group(|ui| {
         ui.heading("⚙️ Application Settings & Preferences");
         ui.label("Configure persistent transcoding defaults, storage limits, and integration hooks.");
@@ -256,11 +257,16 @@ mod tests {
                 let mut file_log_enabled = false;
                 let mut log_file = "C:\\test.log".to_string();
 
-                render_settings_tab(
-                    ui,
-                    OpticalDiscFormat::BluRay,
+                let bd_ctx = DiscViewContext::new(
+                    crate::dvd::OpticalDiscFormat::BluRay,
+                    None,
+                    "D:\\",
                     true,
                     None,
+                );
+                render_settings_tab(
+                    ui,
+                    &bd_ctx,
                     &mut out_dir,
                     &mut films_dir,
                     &mut tv_dir,

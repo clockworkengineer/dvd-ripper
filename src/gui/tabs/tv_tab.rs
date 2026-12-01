@@ -1,8 +1,8 @@
 //! TV Series season box set multi-episode batch ripper tab.
 //! Follows Jakob Nielsen's Heuristic #2 (Match Real World), #6 (Recognition), and #7 (Efficiency).
 
+use super::super::components::DiscViewContext;
 use crate::domain::entities::disc::TvEpisodeInfo;
-use crate::dvd::OpticalDiscFormat;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 
@@ -10,10 +10,8 @@ use std::collections::{HashMap, HashSet};
 #[allow(clippy::too_many_arguments)]
 pub fn render_tv_tab(
     ui: &mut egui::Ui,
-    disc_format: OpticalDiscFormat,
-    disc_is_encrypted: bool,
+    disc_ctx: &DiscViewContext<'_>,
     engine: &mut String,
-    engine_switch_notice: Option<&str>,
     show_name: &mut String,
     season_number: &mut u32,
     start_episode: &mut u32,
@@ -31,6 +29,9 @@ pub fn render_tv_tab(
     on_start_batch_rip: impl FnOnce(),
     on_cancel_rip: impl FnOnce(),
 ) {
+    let disc_format = disc_ctx.format;
+    let disc_is_encrypted = disc_ctx.is_encrypted;
+    let engine_switch_notice = disc_ctx.engine_switch_notice;
     let mut range_changed = false;
 
     ui.group(|ui| {
@@ -370,12 +371,17 @@ mod tests {
                 completed.insert(1);
 
                 // 1. Empty episodes (DVD-Video)
+                let dvd_ctx = DiscViewContext::new(
+                    crate::dvd::OpticalDiscFormat::DvdVideo,
+                    None,
+                    "D:\\",
+                    false,
+                    None,
+                );
                 render_tv_tab(
                     ui,
-                    OpticalDiscFormat::DvdVideo,
-                    false,
+                    &dvd_ctx,
                     &mut engine,
-                    None,
                     &mut show_name,
                     &mut season,
                     &mut start_ep,
@@ -409,13 +415,17 @@ mod tests {
                         formatted_name: "Pilot 2".to_string(),
                     },
                 ];
-
+                let bd_ctx = DiscViewContext::new(
+                    crate::dvd::OpticalDiscFormat::BluRay,
+                    None,
+                    "D:\\",
+                    true,
+                    None,
+                );
                 render_tv_tab(
                     ui,
-                    OpticalDiscFormat::BluRay,
-                    true,
+                    &bd_ctx,
                     &mut engine,
-                    None,
                     &mut show_name,
                     &mut season,
                     &mut start_ep,
@@ -436,12 +446,17 @@ mod tests {
 
                 // 3. Busy state with empty show title
                 let mut empty_show = String::new();
+                let unk_ctx = DiscViewContext::new(
+                    crate::dvd::OpticalDiscFormat::Unknown,
+                    None,
+                    "",
+                    false,
+                    None,
+                );
                 render_tv_tab(
                     ui,
-                    OpticalDiscFormat::Unknown,
-                    false,
+                    &unk_ctx,
                     &mut engine,
-                    None,
                     &mut empty_show,
                     &mut season,
                     &mut start_ep,

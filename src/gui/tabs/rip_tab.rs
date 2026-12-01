@@ -2,6 +2,7 @@
 //! Supports Simple Mode vs Advanced Mode progressive disclosure.
 //! Follows Jakob Nielsen's Heuristics #1, #2, #5, #7, #8.
 
+use super::super::components::DiscViewContext;
 use crate::dvd::OpticalDiscFormat;
 use eframe::egui;
 use std::collections::HashMap;
@@ -12,12 +13,8 @@ pub fn render_rip_tab(
     ui: &mut egui::Ui,
     simple_mode: &mut bool,
     input_drive: &mut String,
-    disc_format: OpticalDiscFormat,
-    detected_volume_label: Option<&str>,
-    detected_drive_path: &str,
-    disc_is_encrypted: bool,
+    disc_ctx: &DiscViewContext<'_>,
     engine: &mut String,
-    engine_switch_notice: Option<&str>,
     film_name: &mut String,
     film_year: &mut String,
     out_dir: &mut String,
@@ -62,6 +59,11 @@ pub fn render_rip_tab(
     on_start_rip: impl FnOnce(),
     on_cancel_rip: impl FnOnce(),
 ) {
+    let disc_format = disc_ctx.format;
+    let detected_volume_label = disc_ctx.volume_label;
+    let detected_drive_path = disc_ctx.drive_path;
+    let disc_is_encrypted = disc_ctx.is_encrypted;
+    let engine_switch_notice = disc_ctx.engine_switch_notice;
     ui.add_enabled_ui(!is_busy, |ui| {
         ui.horizontal(|ui| {
         ui.heading("🎬 Disc Extraction");
@@ -584,16 +586,19 @@ mod tests {
                 let title_thumbnails = HashMap::new();
 
                 // 1. Simple mode, DVD-Video idle
-                render_rip_tab(
-                    ui,
-                    &mut simple_mode,
-                    &mut input_drive,
+                let dvd_ctx = DiscViewContext::new(
                     OpticalDiscFormat::DvdVideo,
                     Some("THE_MATRIX"),
                     "D:\\",
                     false,
-                    &mut engine,
                     None,
+                );
+                render_rip_tab(
+                    ui,
+                    &mut simple_mode,
+                    &mut input_drive,
+                    &dvd_ctx,
+                    &mut engine,
                     &mut film_name,
                     &mut film_year,
                     &mut out_dir,
@@ -646,16 +651,19 @@ mod tests {
                 dual_audio = true;
                 subtitles = true;
                 ocr = true;
-                render_rip_tab(
-                    ui,
-                    &mut simple_mode,
-                    &mut input_drive,
+                let bd_ctx = DiscViewContext::new(
                     OpticalDiscFormat::BluRay,
                     Some("THE_MATRIX_BD"),
                     "D:\\",
                     true,
-                    &mut engine,
                     Some("Blu-ray Disc (BDMV) detected — switched from 'ffmpeg' to 'auto'."),
+                );
+                render_rip_tab(
+                    ui,
+                    &mut simple_mode,
+                    &mut input_drive,
+                    &bd_ctx,
+                    &mut engine,
                     &mut film_name,
                     &mut film_year,
                     &mut out_dir,
@@ -704,16 +712,14 @@ mod tests {
                 // 3. Advanced mode + ISO mode + busy
                 simple_mode = false;
                 iso_mode = true;
+                let unk_ctx =
+                    DiscViewContext::new(OpticalDiscFormat::Unknown, None, "", false, None);
                 render_rip_tab(
                     ui,
                     &mut simple_mode,
                     &mut input_drive,
-                    OpticalDiscFormat::Unknown,
-                    None,
-                    "",
-                    false,
+                    &unk_ctx,
                     &mut engine,
-                    None,
                     &mut film_name,
                     &mut film_year,
                     &mut out_dir,

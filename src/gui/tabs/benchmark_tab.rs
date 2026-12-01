@@ -1,19 +1,20 @@
 //! Optical drive read performance and speed benchmarking tab.
 //! Follows Jakob Nielsen's Heuristic #1 (Visibility of System Status) and #8 (Minimalist Design).
 
-use crate::dvd::OpticalDiscFormat;
+use super::super::components::DiscViewContext;
 use eframe::egui;
 
 /// Renders the drive benchmark tab view.
 pub fn render_benchmark_tab(
     ui: &mut egui::Ui,
     input_drive: &mut String,
-    disc_format: OpticalDiscFormat,
-    disc_is_encrypted: bool,
+    disc_ctx: &DiscViewContext<'_>,
     benchmark_report: Option<&crate::dvd::DriveBenchmarkReport>,
     is_busy: bool,
     on_run_benchmark: impl FnOnce(),
 ) {
+    let disc_format = disc_ctx.format;
+    let disc_is_encrypted = disc_ctx.is_encrypted;
     ui.group(|ui| {
         ui.horizontal(|ui| {
             ui.heading("⚡ Optical Drive Read Benchmark");
@@ -104,15 +105,14 @@ mod tests {
                 let mut drive = "D:\\".to_string();
 
                 // 1. Without benchmark report (DVD-Video)
-                render_benchmark_tab(
-                    ui,
-                    &mut drive,
-                    OpticalDiscFormat::DvdVideo,
+                let dvd_ctx = DiscViewContext::new(
+                    crate::dvd::OpticalDiscFormat::DvdVideo,
+                    None,
+                    "D:\\",
                     false,
                     None,
-                    false,
-                    || {},
                 );
+                render_benchmark_tab(ui, &mut drive, &dvd_ctx, None, false, || {});
 
                 // 2. With benchmark report (Blu-ray disables DVD benchmark button)
                 let report = crate::dvd::DriveBenchmarkReport {
@@ -124,15 +124,14 @@ mod tests {
                     fps: "240.0".to_string(),
                     rating_summary: "Fast 8x Optical Read".to_string(),
                 };
-                render_benchmark_tab(
-                    ui,
-                    &mut drive,
-                    OpticalDiscFormat::BluRay,
+                let bd_ctx = DiscViewContext::new(
+                    crate::dvd::OpticalDiscFormat::BluRay,
+                    None,
+                    "D:\\",
                     true,
-                    Some(&report),
-                    false,
-                    || {},
+                    None,
                 );
+                render_benchmark_tab(ui, &mut drive, &bd_ctx, Some(&report), false, || {});
             });
         });
     }

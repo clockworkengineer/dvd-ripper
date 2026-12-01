@@ -153,17 +153,20 @@ impl DvdRipperApp {
                     let mut browse_requested = false;
                     let mut thumb_requested = None;
 
+                    let disc_ctx = components::DiscViewContext::new(
+                        self.detected_disc_format,
+                        self.detected_volume_label.as_deref(),
+                        &self.detected_drive_path,
+                        self.disc_is_encrypted,
+                        self.engine_switch_notice.as_deref(),
+                    );
                     let prev_engine = self.engine.clone();
                     tabs::rip_tab::render_rip_tab(
                         ui,
                         &mut self.simple_mode,
                         &mut self.input_drive,
-                        self.detected_disc_format,
-                        self.detected_volume_label.as_deref(),
-                        &self.detected_drive_path,
-                        self.disc_is_encrypted,
+                        &disc_ctx,
                         &mut self.engine,
-                        self.engine_switch_notice.as_deref(),
                         &mut self.film_name,
                         &mut self.film_year,
                         &mut self.out_dir,
@@ -429,13 +432,18 @@ impl DvdRipperApp {
                     let mut thumb_req = None;
                     let mut range_changed = false;
 
+                    let disc_ctx = components::DiscViewContext::new(
+                        self.detected_disc_format,
+                        self.detected_volume_label.as_deref(),
+                        &self.detected_drive_path,
+                        self.disc_is_encrypted,
+                        self.engine_switch_notice.as_deref(),
+                    );
                     let prev_engine = self.engine.clone();
                     tabs::tv_tab::render_tv_tab(
                         ui,
-                        self.detected_disc_format,
-                        self.disc_is_encrypted,
+                        &disc_ctx,
                         &mut self.engine,
-                        self.engine_switch_notice.as_deref(),
                         &mut self.film_name,
                         &mut self.season_number,
                         &mut self.start_episode,
@@ -478,12 +486,18 @@ impl DvdRipperApp {
                 }
                 ActiveTab::Benchmark => {
                     let mut bench_requested = false;
+                    let disc_ctx = components::DiscViewContext::new(
+                        self.detected_disc_format,
+                        self.detected_volume_label.as_deref(),
+                        &self.detected_drive_path,
+                        self.disc_is_encrypted,
+                        self.engine_switch_notice.as_deref(),
+                    );
                     ui.add_enabled_ui(!is_busy, |ui| {
                         tabs::benchmark_tab::render_benchmark_tab(
                             ui,
                             &mut self.input_drive,
-                            self.detected_disc_format,
-                            self.disc_is_encrypted,
+                            &disc_ctx,
                             self.benchmark_report.as_ref(),
                             is_busy,
                             || bench_requested = true,
@@ -521,12 +535,17 @@ impl DvdRipperApp {
                     let prev_log_enabled = self.file_log_enabled;
                     let prev_log_file = self.log_file.clone();
 
+                    let disc_ctx = components::DiscViewContext::new(
+                        self.detected_disc_format,
+                        self.detected_volume_label.as_deref(),
+                        &self.detected_drive_path,
+                        self.disc_is_encrypted,
+                        self.engine_switch_notice.as_deref(),
+                    );
                     ui.add_enabled_ui(!is_busy, |ui| {
                         tabs::settings_tab::render_settings_tab(
                             ui,
-                            self.detected_disc_format,
-                            self.disc_is_encrypted,
-                            self.engine_switch_notice.as_deref(),
+                            &disc_ctx,
                             &mut self.out_dir,
                             &mut self.films_dir,
                             &mut self.tv_dir,
@@ -660,25 +679,21 @@ impl DvdRipperApp {
 
 /// Builds an [`egui::ViewportBuilder`] initialized with saved window position, size, and maximized state from [`crate::config::AppConfig`].
 pub fn build_viewport_from_config(cfg: &crate::config::AppConfig) -> egui::ViewportBuilder {
-    let default_width = cfg
+    let [default_width, default_height] = cfg
         .window_width
-        .filter(|w| w.is_finite() && (800.0..=7680.0).contains(w))
-        .unwrap_or(880.0);
-    let default_height = cfg
-        .window_height
-        .filter(|h| h.is_finite() && (800.0..=4320.0).contains(h))
-        .unwrap_or(920.0);
+        .zip(cfg.window_height)
+        .and_then(|(w, h)| state::sanitize_window_size(w, h, 800.0))
+        .unwrap_or([880.0, 920.0]);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([default_width, default_height])
         .with_min_inner_size([800.0, 800.0])
         .with_title("DVD & Blu-ray Ripper (Movies & TV Series)");
 
-    if let (Some(x), Some(y)) = (cfg.window_pos_x, cfg.window_pos_y)
-        && x.is_finite()
-        && y.is_finite()
-        && (-3840.0..=7680.0).contains(&x)
-        && (-2160.0..=4320.0).contains(&y)
+    if let Some([x, y]) = cfg
+        .window_pos_x
+        .zip(cfg.window_pos_y)
+        .and_then(|(x, y)| state::sanitize_window_pos(x, y))
     {
         viewport = viewport.with_position(egui::pos2(x, y));
     }

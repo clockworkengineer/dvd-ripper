@@ -43,6 +43,44 @@ pub struct RipTaskSpecification {
     pub no_eject: bool,
 }
 
+/// Probes the optical drive format, AACS encryption state, and volume label, emitting
+/// `ProgressEvent::DiscFormatDetected` on `tx`.
+fn probe_and_emit_disc_format(
+    tx: &Sender<ProgressEvent>,
+    container: &AppContainer,
+    dvd_path: &Path,
+    read_label_when_absent: bool,
+) -> (crate::dvd::OpticalDiscFormat, bool, Option<String>) {
+    let format = crate::dvd::detect_optical_disc_format(dvd_path);
+    let is_encrypted = format.is_bluray() && crate::dvd::detect_bluray_aacs(dvd_path);
+    let volume_label = if read_label_when_absent || format.is_present() {
+        container.disc_inspector.read_volume_label(dvd_path)
+    } else {
+        None
+    };
+    let _ = tx.send(ProgressEvent::DiscFormatDetected {
+        format,
+        volume_label: volume_label.clone(),
+        drive_path: dvd_path.to_string_lossy().to_string(),
+        is_encrypted,
+    });
+    (format, is_encrypted, volume_label)
+}
+
+/// Emits either a clean user-cancellation error or the underlying rip error on `tx`.
+fn send_rip_failure(
+    tx: &Sender<ProgressEvent>,
+    cancel_flag: &AtomicBool,
+    err: impl std::fmt::Display,
+) {
+    let msg = if cancel_flag.load(Ordering::SeqCst) {
+        "Ripping process cancelled by user.".to_string()
+    } else {
+        err.to_string()
+    };
+    let _ = tx.send(ProgressEvent::Error(msg));
+}
+
 /// Controller managing background worker threads and asynchronous progress dispatch for the desktop UI.
 pub struct GuiApplicationController {
     container: Arc<AppContainer>,
@@ -84,23 +122,7 @@ impl GuiApplicationController {
 
         thread::spawn(move || {
             let dvd_path = crate::dvd::normalize_dvd_path(&drive);
-            let format = crate::dvd::detect_optical_disc_format(&dvd_path);
-            let is_encrypted = if format.is_bluray() {
-                crate::dvd::detect_bluray_aacs(&dvd_path)
-            } else {
-                false
-            };
-            let volume_label = if format.is_present() {
-                container.disc_inspector.read_volume_label(&dvd_path)
-            } else {
-                None
-            };
-            let _ = tx.send(ProgressEvent::DiscFormatDetected {
-                format,
-                volume_label,
-                drive_path: dvd_path.to_string_lossy().to_string(),
-                is_encrypted,
-            });
+            let _ = probe_and_emit_disc_format(&tx, &container, &dvd_path, false);
             in_flight.store(false, Ordering::SeqCst);
         });
     }
@@ -181,19 +203,8 @@ impl GuiApplicationController {
 
         thread::spawn(move || {
             let dvd_path = crate::dvd::normalize_dvd_path(&drive);
-            let disc_format = crate::dvd::detect_optical_disc_format(&dvd_path);
-            let is_encrypted = if disc_format.is_bluray() {
-                crate::dvd::detect_bluray_aacs(&dvd_path)
-            } else {
-                false
-            };
-            let volume_label = container.disc_inspector.read_volume_label(&dvd_path);
-            let _ = tx.send(ProgressEvent::DiscFormatDetected {
-                format: disc_format,
-                volume_label: volume_label.clone(),
-                drive_path: dvd_path.to_string_lossy().to_string(),
-                is_encrypted,
-            });
+            let (disc_format, is_encrypted, volume_label) =
+                probe_and_emit_disc_format(&tx, &container, &dvd_path, true);
             if disc_format.is_present() {
                 let enc_note = if is_encrypted { " [AACS]" } else { "" };
                 let _ = tx.send(ProgressEvent::Log(format!(
@@ -323,19 +334,7 @@ impl GuiApplicationController {
 
         thread::spawn(move || {
             let dvd_path = crate::dvd::normalize_dvd_path(&drive);
-            let disc_format = crate::dvd::detect_optical_disc_format(&dvd_path);
-            let is_encrypted = if disc_format.is_bluray() {
-                crate::dvd::detect_bluray_aacs(&dvd_path)
-            } else {
-                false
-            };
-            let volume_label = container.disc_inspector.read_volume_label(&dvd_path);
-            let _ = tx.send(ProgressEvent::DiscFormatDetected {
-                format: disc_format,
-                volume_label,
-                drive_path: dvd_path.to_string_lossy().to_string(),
-                is_encrypted,
-            });
+            let (disc_format, _, _) = probe_and_emit_disc_format(&tx, &container, &dvd_path, true);
             let _ = tx.send(ProgressEvent::Log(format!(
                 "Scanning {} in '{}' for TV episode titles...",
                 disc_format.display_name(),
@@ -651,13 +650,7 @@ impl GuiApplicationController {
                         last_output_file = Some(absolute_output);
                     }
                     Err(e) => {
-                        if cancel_flag.load(Ordering::SeqCst) {
-                            let _ = tx.send(ProgressEvent::Error(
-                                "Ripping process cancelled by user.".to_string(),
-                            ));
-                        } else {
-                            let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                        }
+                        send_rip_failure(&tx, &cancel_flag, e);
                         return;
                     }
                 }
@@ -736,13 +729,7 @@ impl GuiApplicationController {
                             }
                         }
                         Err(e) => {
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                let _ = tx.send(ProgressEvent::Error(
-                                    "Ripping process cancelled by user.".to_string(),
-                                ));
-                            } else {
-                                let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                            }
+                            send_rip_failure(&tx, &cancel_flag, e);
                             return;
                         }
                     }
@@ -817,13 +804,7 @@ impl GuiApplicationController {
                             last_output_file = Some(absolute_output);
                         }
                         Err(e) => {
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                let _ = tx.send(ProgressEvent::Error(
-                                    "Ripping process cancelled by user.".to_string(),
-                                ));
-                            } else {
-                                let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                            }
+                            send_rip_failure(&tx, &cancel_flag, e);
                             return;
                         }
                     }
@@ -869,11 +850,8 @@ impl GuiApplicationController {
                 };
 
                 let observer = super::state::GuiProgressObserver { tx: tx.clone() };
-                match container.rip_single_title_use_case().execute(
-                    &request,
-                    Some(&observer),
-                    Some(cancel_flag.clone()),
-                ) {
+                match single_title_uc.execute(&request, Some(&observer), Some(cancel_flag.clone()))
+                {
                     Ok(_) => {
                         rip_history_records.push((
                             display_title,
@@ -884,13 +862,7 @@ impl GuiApplicationController {
                         last_output_file = Some(absolute_output);
                     }
                     Err(e) => {
-                        if cancel_flag.load(Ordering::SeqCst) {
-                            let _ = tx.send(ProgressEvent::Error(
-                                "Ripping process cancelled by user.".to_string(),
-                            ));
-                        } else {
-                            let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                        }
+                        send_rip_failure(&tx, &cancel_flag, e);
                         return;
                     }
                 }
