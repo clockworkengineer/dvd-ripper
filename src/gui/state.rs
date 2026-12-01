@@ -1193,6 +1193,10 @@ impl DvdRipperApp {
         let more_jobs_for_drive = self.has_queued_jobs_for_drive(&self.input_drive);
         let suppress_eject = self.no_eject || (self.is_processing_queue && more_jobs_for_drive);
 
+        let should_transcode = self.transcode
+            || self.engine == "makemkv+ffmpeg"
+            || (self.profile != "archival" && self.codec != "copy");
+
         let spec = RipTaskSpecification {
             drive: self.input_drive.clone(),
             out_dir: self.out_dir.clone(),
@@ -1201,7 +1205,7 @@ impl DvdRipperApp {
             is_iso: self.iso_mode,
             is_tv: self.is_tv_mode,
             all_episodes: self.all_episodes,
-            transcode: self.transcode,
+            transcode: should_transcode,
             film_name: self.film_name_opt(),
             film_year: self.film_year.trim().parse::<u32>().ok(),
             season: self.season_number,
@@ -1382,13 +1386,23 @@ impl DvdRipperApp {
                     self.poster_texture = None;
                     if meta.is_series {
                         self.is_tv_mode = true;
-                        if !self.completed_episodes.is_empty()
-                            || self.is_episode_ripped_in_history_or_disk(self.start_episode)
+                        let norm_dvd = normalize_dvd_path(&self.input_drive);
+                        if let Some(lbl) = self
+                            .controller
+                            .container()
+                            .disc_inspector
+                            .read_volume_label(&norm_dvd)
+                            && let Some(s) = crate::utils::extract_season_from_string(&lbl)
                         {
-                            self.advance_start_episode_for_next_disc();
+                            self.season_number = s;
                         }
+                        self.advance_start_episode_for_next_disc();
                         self.update_detected_episode_names();
                         self.completed_episodes.clear();
+                        if self.detected_episodes.is_empty() && !self.is_ripping && !self.detecting
+                        {
+                            self.trigger_tv_scan();
+                        }
                     }
                     self.detecting = false;
                     self.detect_status = "Detection complete.".to_string();

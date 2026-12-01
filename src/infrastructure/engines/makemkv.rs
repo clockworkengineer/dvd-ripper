@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 
+use crate::domain::entities::disc::DvdTitleInfo;
 use crate::domain::ports::transcoder::{ProgressObserver, TranscodeJob, Transcoder};
 use crate::infrastructure::ffmpeg::ChildGuard;
 
@@ -154,6 +155,197 @@ impl MakeMkvTranscoder {
         }
         None
     }
+
+    /// Formats the source DVD/disc path for MakeMKV syntax:
+    /// `iso:<path>`, `file:<path>`, `dev:<path>`, or `disc:0`.
+    pub fn format_source_arg(source_dvd: &Path) -> String {
+        let src_str = source_dvd.to_string_lossy();
+        let trimmed_src = src_str.trim();
+        if trimmed_src.ends_with(".iso") || trimmed_src.ends_with(".ISO") {
+            format!("iso:{}", trimmed_src)
+        } else if trimmed_src.contains("VIDEO_TS") || trimmed_src.contains("video_ts") {
+            format!("file:{}", trimmed_src)
+        } else {
+            let clean = trimmed_src.trim_end_matches('\\').trim_end_matches('/');
+            if (clean.len() == 2 && clean.ends_with(':')) || clean.starts_with("/dev/") {
+                format!("dev:{}", clean)
+            } else if clean.starts_with("disc:")
+                || clean.starts_with("dev:")
+                || clean.starts_with("file:")
+                || clean.starts_with("iso:")
+            {
+                clean.to_string()
+            } else if Path::new(clean).is_dir() {
+                format!("file:{}", clean)
+            } else {
+                "disc:0".to_string()
+            }
+        }
+    }
+
+    /// Parses MakeMKV robot info lines (`TINFO:title_idx,attr_id,code,"val"`).
+    ///
+    /// If any titles have `.mpls` playlists (standard Blu-ray authoring), raw `.m2ts` stream
+    /// duplicates are filtered out so each logical episode or feature appears once.
+    /// Returns 1-based `DvdTitleInfo` matching dvd-ripper title indexing.
+    pub fn parse_makemkv_info_lines(lines: &[String]) -> Vec<DvdTitleInfo> {
+        #[derive(Default, Debug)]
+        struct RawTitle {
+            duration_secs: Option<f64>,
+            source_filename: Option<String>,
+        }
+
+        let mut raw_titles: std::collections::BTreeMap<u32, RawTitle> =
+            std::collections::BTreeMap::new();
+
+        for line in lines {
+            if !line.starts_with("TINFO:") {
+                continue;
+            }
+            let rest = &line[6..];
+            let mut parts = rest.splitn(4, ',');
+            let title_idx_str = match parts.next() {
+                Some(s) => s.trim(),
+                None => continue,
+            };
+            let attr_id_str = match parts.next() {
+                Some(s) => s.trim(),
+                None => continue,
+            };
+            let _code_str = parts.next();
+            let val_raw = match parts.next() {
+                Some(s) => s.trim(),
+                None => continue,
+            };
+
+            let title_idx: u32 = match title_idx_str.parse() {
+                Ok(idx) => idx,
+                Err(_) => continue,
+            };
+            let attr_id: u32 = match attr_id_str.parse() {
+                Ok(id) => id,
+                Err(_) => continue,
+            };
+
+            // val_raw is enclosed in quotes, e.g. "0:58:13" or "00800.mpls"
+            let val = val_raw.trim_matches('"');
+
+            let entry = raw_titles.entry(title_idx).or_default();
+            match attr_id {
+                9 => {
+                    if let Some(secs) = crate::utils::parse_duration(val) {
+                        entry.duration_secs = Some(secs);
+                    }
+                }
+                16 => {
+                    entry.source_filename = Some(val.to_string());
+                }
+                _ => {}
+            }
+        }
+
+        // If any title comes from an MPLS playlist (standard Blu-ray authoring),
+        // filter out raw M2TS stream files which are duplicates of the playlists.
+        let has_mpls = raw_titles.values().any(|t| {
+            t.source_filename
+                .as_deref()
+                .map(|f| f.to_lowercase().ends_with(".mpls"))
+                .unwrap_or(false)
+        });
+
+        let mut result = Vec::new();
+        for (idx, title) in raw_titles {
+            if let Some(duration) = title.duration_secs {
+                if has_mpls {
+                    let is_mpls = title
+                        .source_filename
+                        .as_deref()
+                        .map(|f| f.to_lowercase().ends_with(".mpls"))
+                        .unwrap_or(false);
+                    if !is_mpls {
+                        continue;
+                    }
+                }
+                // dvd-ripper titles are 1-based (idx 0 -> title_num 1)
+                result.push(DvdTitleInfo {
+                    title_num: idx + 1,
+                    duration_secs: duration,
+                });
+            }
+        }
+
+        result
+    }
+
+    /// Probes disc titles by running `makemkvcon -r info <src>` and parsing the robot outputs.
+    pub fn probe_disc_titles(
+        makemkv_path: &str,
+        source_dvd: &Path,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<Vec<DvdTitleInfo>> {
+        let src_str = source_dvd.to_string_lossy();
+        let trimmed = src_str.trim();
+        let is_makemkv_uri = trimmed.starts_with("disc:")
+            || trimmed.starts_with("dev:")
+            || trimmed.starts_with("file:")
+            || trimmed.starts_with("iso:");
+        if !is_makemkv_uri && !source_dvd.exists() {
+            return Err(anyhow!(
+                "Optical source path does not exist: {}",
+                source_dvd.display()
+            ));
+        }
+
+        let resolved_path = Self::resolve_path(makemkv_path);
+        let src_arg = Self::format_source_arg(source_dvd);
+
+        let mut cmd = Command::new(&resolved_path);
+        crate::utils::configure_silent_command(&mut cmd);
+        cmd.arg("-r")
+            .arg("--messages=-stdout")
+            .arg("--progress=-stdout")
+            .arg("info")
+            .arg(&src_arg);
+
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn makemkvcon at '{}'", resolved_path))?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("Failed to capture makemkvcon stdout"))?;
+        let reader = BufReader::new(stdout);
+
+        let mut output_lines = Vec::new();
+        for line_res in reader.lines() {
+            if let Some(flag) = cancel_flag
+                && flag.load(Ordering::SeqCst)
+            {
+                let _ = child.kill();
+                break;
+            }
+            if let Ok(line) = line_res {
+                output_lines.push(line);
+            }
+        }
+        let _ = child.wait();
+
+        Ok(Self::parse_makemkv_info_lines(&output_lines))
+    }
+}
+
+/// Convenience standalone function to probe titles using MakeMKV.
+pub fn probe_disc_titles_with_makemkv(
+    makemkv_path: &str,
+    source_dvd: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Vec<DvdTitleInfo>> {
+    MakeMkvTranscoder::probe_disc_titles(makemkv_path, source_dvd, cancel_flag)
 }
 
 impl Transcoder for MakeMkvTranscoder {
@@ -200,26 +392,7 @@ impl Transcoder for MakeMkvTranscoder {
 
         let rip_start_time = std::time::SystemTime::now();
 
-        let src_str = job.source_dvd.to_string_lossy();
-        let trimmed_src = src_str.trim();
-        if trimmed_src.ends_with(".iso") || trimmed_src.ends_with(".ISO") {
-            cmd.arg(format!("iso:{}", trimmed_src));
-        } else if trimmed_src.contains("VIDEO_TS") || trimmed_src.contains("video_ts") {
-            cmd.arg(format!("file:{}", trimmed_src));
-        } else {
-            let clean = trimmed_src.trim_end_matches('\\').trim_end_matches('/');
-            if (clean.len() == 2 && clean.ends_with(':')) || clean.starts_with("/dev/") {
-                cmd.arg(format!("dev:{}", clean));
-            } else if clean.starts_with("disc:")
-                || clean.starts_with("dev:")
-                || clean.starts_with("file:")
-                || clean.starts_with("iso:")
-            {
-                cmd.arg(clean);
-            } else {
-                cmd.arg("disc:0");
-            }
-        }
+        cmd.arg(Self::format_source_arg(job.source_dvd));
 
         // Title index in makemkv is 0-based for specific title or "all"
         let title_arg = if job.title_number > 0 {
@@ -531,5 +704,57 @@ mod tests {
         let res = transcoder.transcode(&job, None, None);
         assert!(res.is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_format_source_arg() {
+        assert_eq!(
+            MakeMkvTranscoder::format_source_arg(Path::new("D:")),
+            "dev:D:"
+        );
+        assert_eq!(
+            MakeMkvTranscoder::format_source_arg(Path::new("D:\\")),
+            "dev:D:"
+        );
+        assert_eq!(
+            MakeMkvTranscoder::format_source_arg(Path::new("disc:0")),
+            "disc:0"
+        );
+        assert_eq!(
+            MakeMkvTranscoder::format_source_arg(Path::new("C:\\rips\\movie.iso")),
+            "iso:C:\\rips\\movie.iso"
+        );
+    }
+
+    #[test]
+    fn test_parse_makemkv_info_lines_bluray_filtering() {
+        let lines = vec![
+            "TINFO:0,9,0,\"0:04:05\"".to_string(),
+            "TINFO:0,16,0,\"00009.mpls\"".to_string(),
+            "TINFO:1,9,0,\"0:58:13\"".to_string(),
+            "TINFO:1,16,0,\"00800.mpls\"".to_string(),
+            "TINFO:2,9,0,\"0:25:02\"".to_string(),
+            "TINFO:2,16,0,\"00270.mpls\"".to_string(),
+            "TINFO:3,9,0,\"0:52:34\"".to_string(),
+            "TINFO:3,16,0,\"00801.mpls\"".to_string(),
+            // Raw stream duplicate of title 1
+            "TINFO:6,9,0,\"0:58:13\"".to_string(),
+            "TINFO:6,16,0,\"00045.m2ts\"".to_string(),
+            // Raw stream duplicate of title 3
+            "TINFO:9,9,0,\"0:52:34\"".to_string(),
+            "TINFO:9,16,0,\"00074.m2ts\"".to_string(),
+        ];
+
+        let titles = MakeMkvTranscoder::parse_makemkv_info_lines(&lines);
+        // Should only retain the 4 MPLS titles, discarding raw M2TS duplicates
+        assert_eq!(titles.len(), 4);
+        assert_eq!(titles[0].title_num, 1); // 00009.mpls
+        assert_eq!(titles[0].duration_secs, 245.0);
+        assert_eq!(titles[1].title_num, 2); // 00800.mpls (Ep 1)
+        assert_eq!(titles[1].duration_secs, 3493.0);
+        assert_eq!(titles[2].title_num, 3); // 00270.mpls (Bonus)
+        assert_eq!(titles[2].duration_secs, 1502.0);
+        assert_eq!(titles[3].title_num, 4); // 00801.mpls (Ep 2)
+        assert_eq!(titles[3].duration_secs, 3154.0);
     }
 }

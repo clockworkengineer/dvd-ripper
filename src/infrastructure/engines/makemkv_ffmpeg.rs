@@ -117,7 +117,9 @@ impl MakeMkvFfmpegTranscoder {
         }
 
         // Video encoding options
-        if !self.options.transcode || self.options.codec.eq_ignore_ascii_case("copy") {
+        if self.options.codec.eq_ignore_ascii_case("copy")
+            || (!self.options.transcode && self.options.profile.eq_ignore_ascii_case("archival"))
+        {
             cmd.arg("-c:v").arg("copy");
         } else {
             if self.options.hwaccel != "none" && !self.options.hwaccel.is_empty() {

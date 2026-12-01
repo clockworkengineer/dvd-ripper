@@ -909,7 +909,7 @@ impl From<&Args> for TvModeConfig {
 impl From<&Args> for crate::domain::ports::transcoder::TranscodeOptions {
     fn from(args: &Args) -> Self {
         Self {
-            transcode: args.transcode,
+            transcode: crate::ffmpeg::is_transcode_enabled(args),
             mkv: args.mkv,
             codec: args.codec.clone(),
             profile: args.profile.clone(),

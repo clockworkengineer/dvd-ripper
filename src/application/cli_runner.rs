@@ -78,11 +78,18 @@ impl<'a> CliMetadataResolver<'a> {
             );
         }
 
+        if let Some(vl) = volume_label
+            && args.season == 1
+            && let Some(s) = crate::utils::extract_season_from_string(vl)
+        {
+            args.season = s;
+        }
+
         // 3. Search query or volume label detection
         let search_term = if let Some(ref q) = args.search {
             Some(q.clone())
         } else {
-            volume_label.map(|l| l.to_string())
+            volume_label.map(crate::utils::normalize_volume_label_title)
         };
 
         if let Some(query) = search_term {

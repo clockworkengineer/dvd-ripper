@@ -11,6 +11,10 @@ pub const DEFAULT_CHAPTER_EPISODE_TARGET_SECS: f64 = 1380.0;
 /// Default composite "Play All" multiplier threshold relative to median episode runtime.
 pub const PLAY_ALL_THRESHOLD_MULTIPLIER: f64 = 1.6;
 
+/// Default bonus featurette threshold multiplier relative to median episode runtime (65%).
+/// Titles shorter than this fraction of the median are considered featurettes or extras rather than episodes.
+pub const BONUS_FEATURE_THRESHOLD_MULTIPLIER: f64 = 0.65;
+
 /// Represents a virtual TV episode segmented from a chapter range within a monolithic DVD title.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChapterEpisodeSpan {
@@ -53,7 +57,8 @@ pub fn filter_tv_episode_titles(
         .into_iter()
         .filter(|t| {
             !(total_eligible > 1
-                && t.duration_secs > median_duration * PLAY_ALL_THRESHOLD_MULTIPLIER)
+                && (t.duration_secs > median_duration * PLAY_ALL_THRESHOLD_MULTIPLIER
+                    || t.duration_secs < median_duration * BONUS_FEATURE_THRESHOLD_MULTIPLIER))
         })
         .cloned()
         .collect()
@@ -198,6 +203,29 @@ mod tests {
         let filtered = filter_tv_episode_titles(&titles, DEFAULT_MIN_TV_EPISODE_SECS);
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].title_num, 3);
+        assert_eq!(filtered[1].title_num, 4);
+    }
+
+    #[test]
+    fn test_filter_tv_episodes_rejects_short_bonus_featurettes() {
+        let titles = vec![
+            DvdTitleInfo {
+                title_num: 2,
+                duration_secs: 3493.0, // Episode 1 (58m 13s)
+            },
+            DvdTitleInfo {
+                title_num: 3,
+                duration_secs: 1502.0, // Bonus featurette (25m 02s)
+            },
+            DvdTitleInfo {
+                title_num: 4,
+                duration_secs: 3154.0, // Episode 2 (52m 34s)
+            },
+        ];
+
+        let filtered = filter_tv_episode_titles(&titles, DEFAULT_MIN_TV_EPISODE_SECS);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].title_num, 2);
         assert_eq!(filtered[1].title_num, 4);
     }
 

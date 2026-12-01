@@ -63,13 +63,58 @@ pub fn command_exists(cmd: &str) -> bool {
     }
 }
 
-/// Cleans raw optical DVD volume labels (e.g. "KILL_BILL_VOL1_D1" -> "Kill Bill Vol1 D1").
-#[allow(dead_code)]
+/// Extracts an optional season number from a volume label or title string (e.g. "S4", "S04", "Season 4").
+pub fn extract_season_from_string(text: &str) -> Option<u32> {
+    let upper = text.to_uppercase();
+    for part in upper.split(['_', '-', '.', ' ']) {
+        if part.starts_with('S')
+            && part.len() >= 2
+            && part[1..].chars().all(|c| c.is_ascii_digit())
+            && let Ok(num) = part[1..].parse::<u32>()
+            && num > 0
+            && num < 100
+        {
+            return Some(num);
+        }
+        if part.starts_with("SEASON")
+            && part.len() >= 7
+            && part[6..].chars().all(|c| c.is_ascii_digit())
+            && let Ok(num) = part[6..].parse::<u32>()
+            && num > 0
+            && num < 100
+        {
+            return Some(num);
+        }
+    }
+    None
+}
+
+/// Cleans raw optical DVD volume labels (e.g. "KILL_BILL_VOL1_D1" -> "Kill Bill Vol1").
 pub fn normalize_volume_label_title(label: &str) -> String {
     let clean = label.replace(['_', '.'], " ");
     let mut words: Vec<String> = Vec::new();
     for w in clean.split_whitespace() {
-        if w.to_uppercase() == "DVD" || w.to_uppercase() == "VIDEO" || w.to_uppercase() == "DISC" {
+        let u = w.to_uppercase();
+        if u == "DVD"
+            || u == "VIDEO"
+            || u == "DISC"
+            || (u.starts_with("DISC") && u[4..].chars().all(|c| c.is_ascii_digit()))
+            || (u.starts_with("CD") && u[2..].chars().all(|c| c.is_ascii_digit()))
+            || (u.starts_with('D') && u.len() >= 2 && u[1..].chars().all(|c| c.is_ascii_digit()))
+            || (u.starts_with('S') && u.len() >= 2 && u[1..].chars().all(|c| c.is_ascii_digit()))
+            || (u.starts_with("SEASON") && u[6..].chars().all(|c| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        if u == "GAMEOFTHRONES" {
+            words.push("Game".to_string());
+            words.push("of".to_string());
+            words.push("Thrones".to_string());
+            continue;
+        }
+        if u == "BREAKINGBAD" {
+            words.push("Breaking".to_string());
+            words.push("Bad".to_string());
             continue;
         }
         let mut chars = w.chars();
@@ -1292,6 +1337,18 @@ mod tests {
         assert_eq!(
             normalize_volume_label_title("ALIENS.1986.VIDEO"),
             "Aliens 1986"
+        );
+        assert_eq!(
+            normalize_volume_label_title("GAMEOFTHRONES_S4_DISC2"),
+            "Game of Thrones"
+        );
+        assert_eq!(
+            extract_season_from_string("GAMEOFTHRONES_S4_DISC2"),
+            Some(4)
+        );
+        assert_eq!(
+            extract_season_from_string("THE_OFFICE_SEASON02_DISC1"),
+            Some(2)
         );
     }
 

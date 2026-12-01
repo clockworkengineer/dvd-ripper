@@ -104,11 +104,22 @@ fn run_install(args: &InstallerArgs, source_binary: &Path) -> Result<()> {
     // 4. Copy executable binary
     println!("\n[1/4] Copying binary executable...");
     if let Some(parent) = target_binary.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Failed to create destination directory: {}",
-                parent.display()
-            )
+        fs::create_dir_all(parent).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied && args.system {
+                anyhow!(
+                    "Access denied creating directory '{}'.\n\n\
+                     System-wide installation requires Administrator/root privileges.\n\
+                     Please run PowerShell or Terminal as Administrator, or install for the current user:\n\
+                       .\\target\\release\\dvd-ripper-installer.exe --user\n",
+                    parent.display()
+                )
+            } else {
+                anyhow!(
+                    "Failed to create destination directory {}: {}",
+                    parent.display(),
+                    e
+                )
+            }
         })?;
     }
 
@@ -128,12 +139,23 @@ fn run_install(args: &InstallerArgs, source_binary: &Path) -> Result<()> {
         }
     }
 
-    fs::copy(source_binary, &target_binary).with_context(|| {
-        format!(
-            "Failed to copy binary from {} to {}",
-            source_binary.display(),
-            target_binary.display()
-        )
+    fs::copy(source_binary, &target_binary).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied && args.system {
+            anyhow!(
+                "Access denied writing to '{}'.\n\n\
+                 System-wide installation requires Administrator/root privileges.\n\
+                 Please run PowerShell or Terminal as Administrator, or install for the current user:\n\
+                   .\\target\\release\\dvd-ripper-installer.exe --user\n",
+                target_binary.display()
+            )
+        } else {
+            anyhow!(
+                "Failed to copy binary from {} to {}: {}",
+                source_binary.display(),
+                target_binary.display(),
+                e
+            )
+        }
     })?;
 
     #[cfg(unix)]

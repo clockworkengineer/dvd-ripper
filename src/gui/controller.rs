@@ -199,6 +199,9 @@ impl GuiApplicationController {
                 } else if let Ok(meta) = crate::imdb::lookup_film_details(&term) {
                     let fp = container.disc_inspector.compute_fingerprint(&dvd_path);
                     let cache = crate::infrastructure::metadata::DiskFingerprintCache::new();
+                    let detected_season = volume_label
+                        .as_ref()
+                        .and_then(|vl| crate::utils::extract_season_from_string(vl));
                     let entry = crate::infrastructure::metadata::CachedDiscEntry {
                         fingerprint: fp,
                         volume_label,
@@ -208,8 +211,8 @@ impl GuiApplicationController {
                         } else {
                             None
                         },
-                        is_tv: false,
-                        season: None,
+                        is_tv: meta.is_series,
+                        season: detected_season,
                         cached_at: chrono::Local::now().to_rfc3339(),
                     };
                     let _ = cache.save_entry(&entry);
@@ -256,8 +259,16 @@ impl GuiApplicationController {
 
         thread::spawn(move || {
             let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let _ = tx.send(ProgressEvent::Log(format!(
+                "Scanning optical disc in '{}' for TV episode titles (MakeMKV / FFmpeg)...",
+                dvd_path.display()
+            )));
             let mut episodes =
                 detect_tv_episodes("ffmpeg", &dvd_path, &show_name, season, start_ep, None);
+            let _ = tx.send(ProgressEvent::Log(format!(
+                "Discovered {} candidate TV episode titles.",
+                episodes.len()
+            )));
 
             // Fallback for monolithic "Play All" TV DVDs where all episodes are authored as chapters inside Title #1
             if episodes.len() <= 1 {
@@ -414,6 +425,17 @@ impl GuiApplicationController {
                 ..Default::default()
             };
             base_args.apply_encoding_options(spec.encoding_options.clone());
+
+            let is_makemkv_compress = spec.engine.eq_ignore_ascii_case("makemkv+ffmpeg")
+                || spec.engine.eq_ignore_ascii_case("makemkv-ffmpeg")
+                || spec.engine.eq_ignore_ascii_case("makemkv_ffmpeg")
+                || spec.engine.eq_ignore_ascii_case("makemkv-compress");
+            let effective_transcode = spec.transcode
+                || is_makemkv_compress
+                || (spec.encoding_options.profile != "archival"
+                    && spec.encoding_options.codec != "copy");
+            base_args.transcode = effective_transcode;
+
             if spec.engine.eq_ignore_ascii_case("makemkv") {
                 base_args.mkv = true;
             }

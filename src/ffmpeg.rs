@@ -985,6 +985,21 @@ pub fn probe_dvd_titles(
         return ifo_titles;
     }
 
+    // Check if disc is Blu-ray format (BDMV) and probe via MakeMKV
+    if (crate::dvd::detect_optical_disc_format(dvd_path) == crate::dvd::OpticalDiscFormat::BluRay
+        || dvd_path.join("BDMV").exists()
+        || dvd_path.join("bdmv").exists())
+        && let Ok(mkv_titles) =
+            crate::infrastructure::engines::makemkv::probe_disc_titles_with_makemkv(
+                "makemkvcon",
+                dvd_path,
+                cancel_flag,
+            )
+        && !mkv_titles.is_empty()
+    {
+        return mkv_titles;
+    }
+
     let fast_results = probe_dvd_titles_fast(ffmpeg_path, dvd_path);
     if fast_results.iter().any(|t| t.duration_secs >= 300.0) {
         return fast_results;
@@ -1050,6 +1065,18 @@ pub fn probe_dvd_titles(
     }
 
     if titles.is_empty() {
+        if fast_results.is_empty()
+            && dvd_path.exists()
+            && let Ok(mkv_titles) =
+                crate::infrastructure::engines::makemkv::probe_disc_titles_with_makemkv(
+                    "makemkvcon",
+                    dvd_path,
+                    cancel_flag,
+                )
+            && !mkv_titles.is_empty()
+        {
+            return mkv_titles;
+        }
         fast_results
     } else {
         titles

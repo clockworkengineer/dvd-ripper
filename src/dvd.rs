@@ -709,15 +709,22 @@ impl OpticalDiscFormat {
 
 /// Automatically detects whether a mounted optical disc path is a DVD-Video, Blu-ray (`BDMV`), or Audio CD (`CDDA`).
 pub fn detect_optical_disc_format(drive_path: &std::path::Path) -> OpticalDiscFormat {
-    if drive_path.join("BDMV").join("index.bdmv").exists()
-        || drive_path.join("BDMV").join("INDEX.BDMV").exists()
-        || drive_path.join("bdmv").join("index.bdmv").exists()
-        || drive_path.join("BDMV").is_dir()
+    let normalized = normalize_dvd_path(&drive_path.to_string_lossy());
+    if normalized.join("BDMV").join("index.bdmv").exists()
+        || normalized.join("BDMV").join("INDEX.BDMV").exists()
+        || normalized.join("bdmv").join("index.bdmv").exists()
+        || normalized.join("BDMV").is_dir()
+        || normalized.join("bdmv").is_dir()
+        || drive_path.join("BDMV").exists()
+        || drive_path.join("bdmv").exists()
     {
         return OpticalDiscFormat::BluRay;
     }
 
-    if drive_path.join("VIDEO_TS").is_dir()
+    if normalized.join("VIDEO_TS").is_dir()
+        || normalized.join("video_ts").is_dir()
+        || normalized.join("VIDEO_TS.IFO").exists()
+        || drive_path.join("VIDEO_TS").is_dir()
         || drive_path.join("video_ts").is_dir()
         || drive_path.join("VIDEO_TS.IFO").exists()
     {

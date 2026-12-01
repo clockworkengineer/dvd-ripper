@@ -344,10 +344,42 @@ pub fn inspect_disc_copy_protection(dvd_path: &Path) -> DiscCopyProtectionReport
             }
         }
     } else {
-        diagnostic_notes.push(format!(
-            "VIDEO_TS directory not found at path {}",
-            dvd_path.display()
-        ));
+        let normalized = normalize_dvd_path(&dvd_path.to_string_lossy());
+        let bdmv = if dvd_path.join("BDMV").exists() {
+            dvd_path.join("BDMV")
+        } else {
+            normalized.join("BDMV")
+        };
+        let aacs = if dvd_path.join("AACS").exists() {
+            dvd_path.join("AACS")
+        } else {
+            normalized.join("AACS")
+        };
+
+        if bdmv.exists() && bdmv.is_dir() {
+            diagnostic_notes.push("Blu-ray Disc (BDMV) filesystem structure detected.".to_string());
+            if aacs.exists() && aacs.is_dir() {
+                has_css_indicators = true;
+                diagnostic_notes.push(
+                    "AACS copy protection detected in /AACS directory: hardware decryption or MakeMKV required."
+                        .to_string(),
+                );
+            }
+            let stream_dir = bdmv.join("STREAM");
+            if let Ok(entries) = std::fs::read_dir(stream_dir) {
+                for entry in entries.flatten() {
+                    if let Ok(meta) = entry.metadata() {
+                        total_bytes += meta.len();
+                        vob_count += 1;
+                    }
+                }
+            }
+        } else {
+            diagnostic_notes.push(format!(
+                "VIDEO_TS directory not found at path {}",
+                dvd_path.display()
+            ));
+        }
     }
 
     if vob_count > 0 && total_bytes < 50 * 1024 * 1024 {
