@@ -13,10 +13,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use crate::dvd::eject_disc;
-use crate::history::load_history;
+use crate::application::execute_rip_plan::{ExecuteRipPlanUseCase, RipPlanRequest};
+use crate::domain::entities::disc::DriveStatusInfo;
+use crate::domain::ports::acoustic_supervisor::{AcousticSupervisor, DriveAcousticProfile};
+use crate::domain::ports::benchmark::DriveBenchmarkService;
+use crate::infrastructure::optical::eject_disc;
+use crate::infrastructure::storage::load_history;
+use crate::infrastructure::system::sync::MutexExt;
 
-#[allow(dead_code)]
+pub use crate::domain::entities::disc::DriveStatusInfo as ApplianceStatusInfo;
+pub use crate::infrastructure::system::sync::lock_or_recover;
+
 pub const MIME_APPLICATION_JSON: &str = "application/json";
 
 /// Thread-safe, poison-resilient state store encapsulating appliance status, multi-drive pool state,
@@ -44,18 +51,7 @@ impl ApplianceStateStore {
     /// Creates an isolated [`ApplianceStateStore`] instance with clean initial state.
     pub fn new() -> Self {
         Self {
-            status: Arc::new(Mutex::new(ApplianceStatusInfo {
-                status: "Idle".to_string(),
-                drive: "auto".to_string(),
-                disc: String::new(),
-                current_title: String::new(),
-                progress: 0.0,
-                fps: "0".to_string(),
-                speed: "0x".to_string(),
-                has_selected_movie: false,
-                is_series: false,
-                year: None,
-            })),
+            status: Arc::new(Mutex::new(DriveStatusInfo::new("auto"))),
             pool: crate::application::DrivePool::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_tx: Arc::new(Mutex::new(None)),
@@ -81,17 +77,9 @@ impl ApplianceStateStore {
         fps: &str,
         speed: &str,
     ) {
-        let mut state = lock_or_recover(&self.status);
-        state.status = status.to_string();
-        if !disc.is_empty() {
-            state.disc = disc.to_string();
-        }
-        if !title.is_empty() {
-            state.current_title = title.to_string();
-        }
-        state.progress = progress;
-        state.fps = fps.to_string();
-        state.speed = speed.to_string();
+        self.status
+            .lock_recovered()
+            .apply_update(status, disc, title, progress, fps, speed);
     }
 }
 
@@ -135,18 +123,16 @@ impl SseBroadcastEngine {
     /// Registers a new SSE subscriber channel and returns its receiver.
     pub fn subscribe(&self) -> std::sync::mpsc::Receiver<String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.push(tx);
-        }
+        self.subscribers.lock_recovered().push(tx);
         rx
     }
 
     /// Broadcasts a JSON event string to all connected subscribers, pruning closed channels.
     pub fn broadcast_json_event(&self, event_json: &str) {
-        if let Ok(mut subs) = self.subscribers.lock() {
-            let payload = format!("data: {}\n\n", event_json);
-            subs.retain(|tx| tx.send(payload.clone()).is_ok());
-        }
+        let payload = format!("data: {}\n\n", event_json);
+        self.subscribers
+            .lock_recovered()
+            .retain(|tx| tx.send(payload.clone()).is_ok());
     }
 }
 
@@ -192,61 +178,16 @@ impl HttpRouter {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ApplianceStatusInfo {
-    pub status: String,
-    pub drive: String,
-    pub disc: String,
-    pub current_title: String,
-    pub progress: f64,
-    pub fps: String,
-    pub speed: String,
-    pub has_selected_movie: bool,
-    pub is_series: bool,
-    pub year: Option<u32>,
-}
-
-#[allow(dead_code)]
-impl ApplianceStatusInfo {
-    pub fn reset(&mut self) {
-        self.disc.clear();
-        self.current_title.clear();
-        self.has_selected_movie = false;
-        self.status = "Idle".to_string();
-        self.progress = 0.0;
-        self.fps = "0".to_string();
-        self.speed = "0x".to_string();
-    }
-
-    pub fn set_disc_detected(&mut self, disc_label: &str) {
-        self.disc = disc_label.to_string();
-        self.status = "Detected - Search Required".to_string();
-    }
-
-    pub fn set_ripping(&mut self, title: &str) {
-        self.current_title = title.to_string();
-        self.status = "Ripping".to_string();
-    }
-
-    pub fn update_progress(&mut self, progress: f64, fps: &str, speed: &str) {
-        self.progress = progress;
-        self.fps = fps.to_string();
-        self.speed = speed.to_string();
-    }
-}
-
 pub fn get_appliance_status_handle() -> Arc<Mutex<ApplianceStatusInfo>> {
     ApplianceStateStore::global().status.clone()
 }
 
-#[allow(dead_code)]
 pub fn increment_completed_rips() {
     ApplianceStateStore::global()
         .completed_rips
         .fetch_add(1, Ordering::SeqCst);
 }
 
-#[allow(dead_code)]
 pub fn increment_failed_rips() {
     ApplianceStateStore::global()
         .failed_rips
@@ -254,28 +195,8 @@ pub fn increment_failed_rips() {
 }
 
 pub fn render_prometheus_metrics() -> String {
-    let completed = ApplianceStateStore::global()
-        .completed_rips
-        .load(Ordering::SeqCst);
-    let failed = ApplianceStateStore::global()
-        .failed_rips
-        .load(Ordering::SeqCst);
-
-    let handle = get_appliance_status_handle();
-    let (is_active, progress) = if let Ok(state) = handle.lock() {
-        let active = if state.status.to_lowercase().contains("ripping")
-            || state.status.to_lowercase().contains("active")
-        {
-            1
-        } else {
-            0
-        };
-        (active, state.progress)
-    } else {
-        (0, 0.0)
-    };
-
-    let queued_jobs = crate::queue::list_jobs().len();
+    let metrics = snapshot_metrics();
+    let progress = get_appliance_status_handle().lock_recovered().progress;
 
     format!(
         "# HELP dvd_ripper_completed_rips_total Total number of successful DVD ripping jobs\n\
@@ -293,21 +214,18 @@ pub fn render_prometheus_metrics() -> String {
          # HELP dvd_ripper_progress_percent Current ripping job progress percentage\n\
          # TYPE dvd_ripper_progress_percent gauge\n\
          dvd_ripper_progress_percent {:.1}\n",
-        completed, failed, is_active, queued_jobs, progress
+        metrics.completed_rips,
+        metrics.failed_rips,
+        metrics.active_jobs,
+        metrics.queued_jobs,
+        progress
     )
 }
 
 pub fn set_disc_detected(disc_label: &str) {
-    let handle = get_appliance_status_handle();
-    if let Ok(mut state) = handle.lock()
-        && state.disc != disc_label
-    {
-        state.disc = disc_label.to_string();
-        state.current_title.clear();
-        state.has_selected_movie = false;
-        state.status = "Detected - Search Required".to_string();
-        state.progress = 0.0;
-    }
+    get_appliance_status_handle()
+        .lock_recovered()
+        .set_disc_detected(disc_label);
 }
 
 pub fn update_appliance_status(
@@ -318,19 +236,7 @@ pub fn update_appliance_status(
     fps: &str,
     speed: &str,
 ) {
-    let handle = get_appliance_status_handle();
-    if let Ok(mut state) = handle.lock() {
-        state.status = status.to_string();
-        if !disc.is_empty() {
-            state.disc = disc.to_string();
-        }
-        if !title.is_empty() {
-            state.current_title = title.to_string();
-        }
-        state.progress = progress;
-        state.fps = fps.to_string();
-        state.speed = speed.to_string();
-    }
+    ApplianceStateStore::global().update_status(status, disc, title, progress, fps, speed);
 }
 
 pub fn reset_appliance_status(status_name: &str) {
@@ -339,11 +245,8 @@ pub fn reset_appliance_status(status_name: &str) {
 
 pub fn fail_appliance_status(title: &str, out_dir: &str, err_msg: &str) {
     reset_appliance_status("Failed");
-    let _ = crate::history::record_rip_event(title, "Movie", out_dir, err_msg);
+    let _ = crate::infrastructure::storage::record_rip_event(title, "Movie", out_dir, err_msg);
 }
-
-/// Re-export DriveStatusInfo from the domain layer.
-pub use crate::domain::entities::disc::DriveStatusInfo;
 
 pub fn get_drive_pool_registry() -> Arc<Mutex<HashMap<String, DriveStatusInfo>>> {
     ApplianceStateStore::global().pool.statuses_handle()
@@ -357,10 +260,8 @@ pub fn get_drive_cancel_flags_map() -> Arc<Mutex<HashMap<std::path::PathBuf, Arc
 pub fn init_drive_pool(drives: &[String]) {
     ApplianceStateStore::global().pool.init_drives(drives);
     if let Some(first) = drives.first() {
-        let handle = get_appliance_status_handle();
-        if let Ok(mut state) = handle.lock()
-            && state.drive == "auto"
-        {
+        let mut state = ApplianceStateStore::global().status.lock_recovered();
+        if state.drive == "auto" {
             state.drive = first.clone();
         }
     }
@@ -372,23 +273,7 @@ pub fn get_drive_pool_statuses() -> Vec<DriveStatusInfo> {
     if !list.is_empty() {
         return list;
     }
-    let handle = get_appliance_status_handle();
-    if let Ok(state) = handle.lock() {
-        vec![DriveStatusInfo {
-            drive: state.drive.clone(),
-            disc: state.disc.clone(),
-            status: state.status.clone(),
-            current_title: state.current_title.clone(),
-            progress: state.progress,
-            fps: state.fps.clone(),
-            speed: state.speed.clone(),
-            has_selected_movie: state.has_selected_movie,
-            is_series: state.is_series,
-            year: state.year,
-        }]
-    } else {
-        Vec::new()
-    }
+    vec![get_appliance_status_handle().lock_recovered().clone()]
 }
 
 /// Retrieves status for a specific optical drive from the pool.
@@ -400,15 +285,7 @@ pub fn get_drive_status(drive: &str) -> Option<DriveStatusInfo> {
 pub fn set_drive_disc_detected(drive: &str, disc_label: &str) {
     ApplianceStateStore::global()
         .pool
-        .update_drive_status(drive, |entry| {
-            if entry.disc != disc_label {
-                entry.disc = disc_label.to_string();
-                entry.current_title.clear();
-                entry.has_selected_movie = false;
-                entry.status = "Detected - Search Required".to_string();
-                entry.progress = 0.0;
-            }
-        });
+        .update_drive_status(drive, |entry| entry.set_disc_detected(disc_label));
     set_disc_detected(disc_label);
 }
 
@@ -417,21 +294,11 @@ pub fn set_drive_selected_metadata(drive: &str, title: &str, is_series: bool, ye
     ApplianceStateStore::global()
         .pool
         .update_drive_status(drive, |entry| {
-            entry.current_title = title.to_string();
-            entry.is_series = is_series;
-            entry.year = year;
-            entry.has_selected_movie = true;
-            entry.status = format!("Ready (Selected: {})", title);
+            entry.set_selected_metadata(title, is_series, year);
         });
-    let handle = get_appliance_status_handle();
-    if let Ok(mut state) = handle.lock() {
-        state.drive = drive.to_string();
-        state.current_title = title.to_string();
-        state.is_series = is_series;
-        state.year = year;
-        state.has_selected_movie = true;
-        state.status = format!("Ready (Selected: {})", title);
-    }
+    let mut state = ApplianceStateStore::global().status.lock_recovered();
+    state.drive = drive.to_string();
+    state.set_selected_metadata(title, is_series, year);
 }
 
 /// Updates progress and status for a specific drive in the pool.
@@ -447,16 +314,7 @@ pub fn update_drive_status(
     ApplianceStateStore::global()
         .pool
         .update_drive_status(drive, |entry| {
-            entry.status = status.to_string();
-            if !disc.is_empty() {
-                entry.disc = disc.to_string();
-            }
-            if !title.is_empty() {
-                entry.current_title = title.to_string();
-            }
-            entry.progress = progress;
-            entry.fps = fps.to_string();
-            entry.speed = speed.to_string();
+            entry.apply_update(status, disc, title, progress, fps, speed);
         });
     update_appliance_status(status, disc, title, progress, fps, speed);
 }
@@ -470,17 +328,7 @@ pub fn reset_drive_status(drive: &str, status_name: &str) {
     {
         ApplianceStateStore::global()
             .pool
-            .update_drive_status(drive, |entry| {
-                entry.status = status_name.to_string();
-                entry.progress = 0.0;
-                entry.fps = "0".to_string();
-                entry.speed = "0x".to_string();
-                if status_name == "Idle" {
-                    entry.disc.clear();
-                    entry.current_title.clear();
-                    entry.has_selected_movie = false;
-                }
-            });
+            .update_drive_status(drive, |entry| entry.reset(status_name));
     }
     reset_appliance_status(status_name);
 }
@@ -514,9 +362,7 @@ pub fn cancel_all_drive_rips() -> usize {
     }
     let global_flag = get_cancel_flag_handle();
     global_flag.store(true, Ordering::SeqCst);
-    if let Ok(mut lock) = get_cancel_tx_handle().lock()
-        && let Some(tx) = lock.take()
-    {
+    if let Some(tx) = get_cancel_tx_handle().lock_recovered().take() {
         let _ = tx.send(());
     }
     count
@@ -541,23 +387,9 @@ pub fn execute_rip_for_drive(
     custom_args: Option<crate::cli::Args>,
 ) -> Result<()> {
     let drive_info = get_drive_status(drive_path_str).unwrap_or_else(|| {
-        let handle = get_appliance_status_handle();
-        if let Ok(st) = handle.lock() {
-            DriveStatusInfo {
-                drive: drive_path_str.to_string(),
-                disc: st.disc.clone(),
-                status: st.status.clone(),
-                current_title: st.current_title.clone(),
-                progress: st.progress,
-                fps: st.fps.clone(),
-                speed: st.speed.clone(),
-                has_selected_movie: st.has_selected_movie,
-                is_series: st.is_series,
-                year: st.year,
-            }
-        } else {
-            DriveStatusInfo::new(drive_path_str)
-        }
+        let mut fallback = get_appliance_status_handle().lock_recovered().clone();
+        fallback.drive = drive_path_str.to_string();
+        fallback
     });
 
     if drive_info.disc.trim().is_empty() {
@@ -590,85 +422,48 @@ pub fn execute_rip_for_drive(
         let config = crate::config::load_config(None);
         crate::config::apply_config_defaults(&mut args, &config);
         if is_series {
-            args.out_dir = "TV".to_string();
+            args.out_dir = crate::domain::defaults::DEFAULT_TV_DIR.to_string();
+            args.all_episodes = true;
+            args.auto_boxset = true;
         }
-        let dvd_path = crate::dvd::normalize_dvd_path(&drive_clone);
+        if args.title == 0 {
+            args.title = 1;
+        }
+        let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive_clone);
+        let volume_label =
+            crate::infrastructure::optical::get_volume_label(&dvd_path.to_string_lossy());
 
-        let container = crate::AppContainer::build_from_args(&args);
+        let container = Arc::new(crate::AppContainer::build_from_args(&args));
         let observer = DriveStatusProgressObserver {
             drive: drive_clone.clone(),
             title: title.clone(),
         };
 
-        let res = if is_series {
-            let episodes = crate::ffmpeg::detect_tv_episodes(
-                &args.ffmpeg,
-                &dvd_path,
-                &title,
-                args.season,
-                args.start_episode,
-                Some(&cancel_flag),
-            );
-            let request = crate::application::rip_tv_batch::RipTvBatchRequest {
-                source_dvd: dvd_path.clone(),
-                series_title: title.clone(),
-                season_number: args.season,
-                start_episode: args.start_episode,
-                end_episode: args.end_episode,
-                output_dir: std::path::PathBuf::from(&args.out_dir),
-                episodes,
-                metadata: None,
-                min_free_gb: args.min_free_gb,
-                file_extension: Some("mkv".to_string()),
-                lookup_episode_titles: true,
-                track_boxset: true,
-                tv_dir: Some(args.tv_dir.clone()),
-            };
-            let use_case = container.rip_tv_batch_use_case();
-            use_case
-                .execute(&request, Some(&observer), Some(cancel_flag.clone()))
-                .map(|_| ())
-        } else if args.iso {
-            if let Ok(out_path) = crate::ffmpeg::resolve_output_path(&args, Some(&title), year) {
-                let label = crate::dvd::get_volume_label(&dvd_path.to_string_lossy());
-                let request = crate::application::dump_iso::DumpIsoRequest {
-                    source_dvd: dvd_path.clone(),
-                    output_path: out_path,
-                    volume_label: label,
-                    display_title: title.clone(),
-                    min_free_gb: args.min_free_gb,
-                };
-                let use_case = container.dump_iso_use_case();
-                use_case
-                    .execute(&request, Some(&observer), Some(cancel_flag.clone()))
-                    .map(|_| ())
-            } else {
-                Err(anyhow::anyhow!("Failed to resolve output path"))
-            }
-        } else {
-            if let Ok(out_path) = crate::ffmpeg::resolve_output_path(&args, Some(&title), year) {
-                let request = crate::application::rip_single_title::RipSingleTitleRequest {
-                    source_dvd: dvd_path.clone(),
-                    title_number: args.title.max(1),
-                    output_path: out_path,
-                    display_title: title.clone(),
-                    expected_duration_secs: None,
-                    metadata: None,
-                    min_free_gb: args.min_free_gb,
-                };
-                let use_case = container.rip_single_title_use_case();
-                use_case.execute(&request, Some(&observer), Some(cancel_flag.clone()))
-            } else {
-                Err(anyhow::anyhow!("Failed to resolve output path"))
-            }
+        let plan = RipPlanRequest {
+            args: args.clone(),
+            dvd_path,
+            title_name: Some(title.clone()),
+            title_year: year,
+            volume_label,
+            expected_runtime_secs: None,
+            poster_bytes: None,
+            detected_episodes: Vec::new(),
+            tv_batch_extension_override: Some("mkv".to_string()),
+            run_post_processor: true,
+            run_ocr_sidecar: false,
         };
+
+        let res = ExecuteRipPlanUseCase::new(container).execute(
+            &plan,
+            Some(&observer),
+            Some(cancel_flag.clone()),
+        );
 
         if cancel_flag.load(Ordering::SeqCst) {
             update_drive_status(&drive_clone, "Cancelled", "", "", 0.0, "0", "0x");
         } else if res.is_ok() {
             increment_completed_rips();
             update_drive_status(&drive_clone, "Completed", "", &title, 100.0, "0", "0x");
-            let _ = crate::dvd::eject_disc(&drive_clone);
             thread::sleep(Duration::from_secs(3));
             reset_drive_status(&drive_clone, "Idle");
         } else {
@@ -723,23 +518,13 @@ const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
                 <button class="btn btn-secondary" style="font-size:0.85rem; padding:0.4rem 0.8rem;" onclick="fetchHistory()">🔄 Refresh History</button>
             </div>
             <div id="drives-container">
-                <div id="status-text" class="muted">Querying optical drive pool status...</div>
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; margin-bottom: 0.25rem;">
-                    <span class="muted" id="progress-state-label">Progress</span>
-                    <span id="progress-percent-label" style="font-weight: bold; color: var(--accent); font-size: 1.1rem;">0.0%</span>
-                </div>
-                <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
-                <div style="margin-top: 1rem;">
-                    <button class="btn" id="start-rip-btn" onclick="triggerRip()" disabled style="opacity: 0.4; cursor: not-allowed;" title="Insert DVD and select a movie to enable ripping.">▶ Start Rip</button>
-                    <button class="btn btn-danger" onclick="cancelRip()">⏹ Cancel</button>
-                    <button class="btn btn-secondary" onclick="ejectDisc()">⏏ Eject Tray</button>
-                </div>
-                <div style="margin-top: 0.75rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-                    <span class="muted" style="font-size:0.85rem;">Drive Acoustic Profile:</span>
-                    <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('silent')">🔇 Silent (4x)</button>
-                    <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('balanced')">⚖️ Balanced (8x)</button>
-                    <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('turbo')">🚀 Turbo (16x)</button>
-                </div>
+                <div class="muted">Querying optical drive pool status...</div>
+            </div>
+            <div style="margin-top: 0.75rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                <span class="muted" style="font-size:0.85rem;">Drive Acoustic Profile:</span>
+                <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('silent')">🔇 Silent (4x)</button>
+                <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('balanced')">⚖️ Balanced (8x)</button>
+                <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('turbo')">🚀 Turbo (16x)</button>
             </div>
         </div>
 
@@ -761,76 +546,56 @@ const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <script>
         let currentPool = [];
 
+        async function postApi(url, body) {
+            const opts = { method: 'POST' };
+            if (body !== undefined) {
+                opts.headers = { 'Content-Type': 'application/json' };
+                opts.body = JSON.stringify(body);
+            }
+            const res = await fetch(url, opts);
+            return res.json();
+        }
+
         function renderStatusData(data) {
             document.getElementById('appliance-badge').innerText = data.status || 'Idle';
-            if (data.pool && data.pool.length > 0) {
-                currentPool = data.pool;
-                const container = document.getElementById('drives-container');
-                container.innerHTML = data.pool.map(d => {
-                    const pct = (d.progress || 0).toFixed(1);
-                    const isRipping = d.status && d.status.toLowerCase().includes('rip');
-                    const hasDvd = d.disc && d.disc.length > 0;
-                    const hasSelected = d.has_selected_movie === true;
-                    const canRip = hasDvd && hasSelected && !isRipping;
-                    let statusDetails = `<strong>Drive:</strong> ${d.drive} | <strong>Disc:</strong> ${d.disc || 'None'} | <strong>Title:</strong> ${d.current_title || 'None'}`;
-                    if (d.fps && d.fps !== '0' && d.fps !== 'N/A') {
-                        statusDetails += ` | <strong>FPS:</strong> ${d.fps} | <strong>Speed:</strong> ${d.speed}`;
-                    }
-                    return `
-                    <div style="background:#0f172a; border:1px solid #334155; border-radius:10px; padding:1.2rem; margin-bottom:1rem;">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <span style="font-weight:bold; font-size:1.1rem; color:var(--accent);">💿 Optical Drive ${d.drive}</span>
-                            <span class="badge" style="background:${isRipping ? 'var(--accent)' : (d.status === 'Completed' ? 'var(--success)' : '#64748b')}; color:#000;">${d.status}</span>
-                        </div>
-                        <div class="muted" style="margin:0.5rem 0;">${statusDetails}</div>
-                        <div style="display:flex; justify-content:space-between; margin-bottom:0.25rem;">
-                            <span class="muted">Progress</span>
-                            <span style="font-weight:bold; color:var(--accent);">${pct}%</span>
-                        </div>
-                        <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
-                        <div style="margin-top:0.75rem;">
-                            <button class="btn" onclick="triggerRip('${d.drive}')" ${canRip ? '' : 'disabled style="opacity:0.4; cursor:not-allowed;"'}>▶ Start Rip</button>
-                            <button class="btn btn-danger" onclick="cancelRip('${d.drive}')" ${isRipping ? '' : 'disabled style="opacity:0.4; cursor:not-allowed;"'}>⏹ Cancel</button>
-                            <button class="btn btn-secondary" onclick="ejectDisc('${d.drive}')">⏏ Eject Tray</button>
-                        </div>
-                    </div>`;
-                }).join('');
-            } else {
-                const pct = (data.progress || 0).toFixed(1);
-                let statusDetails = `<strong>State:</strong> ${data.status} | <strong>Drive:</strong> ${data.drive} | <strong>Disc/Title:</strong> ${data.current_title || data.disc || 'None'}`;
-                if (data.fps && data.fps !== '0' && data.fps !== 'N/A') {
-                    statusDetails += ` | <strong>FPS:</strong> ${data.fps} | <strong>Speed:</strong> ${data.speed}`;
+            const drives = (data.pool && data.pool.length > 0) ? data.pool : [data];
+            currentPool = drives;
+            const container = document.getElementById('drives-container');
+            container.innerHTML = drives.map(d => {
+                const pct = (d.progress || 0).toFixed(1);
+                const isRipping = d.status && d.status.toLowerCase().includes('rip');
+                const hasDvd = d.disc && d.disc.length > 0;
+                const hasSelected = d.has_selected_movie === true;
+                const canRip = hasDvd && hasSelected && !isRipping;
+                let statusDetails = `<strong>Drive:</strong> ${d.drive} | <strong>Disc:</strong> ${d.disc || 'None'} | <strong>Title:</strong> ${d.current_title || 'None'}`;
+                if (d.fps && d.fps !== '0' && d.fps !== 'N/A') {
+                    statusDetails += ` | <strong>FPS:</strong> ${d.fps} | <strong>Speed:</strong> ${d.speed}`;
                 }
-                const st = document.getElementById('status-text');
-                if (st) st.innerHTML = statusDetails;
-                const pf = document.getElementById('progress-fill');
-                if (pf) pf.style.width = pct + '%';
-                const ppl = document.getElementById('progress-percent-label');
-                if (ppl) ppl.innerText = pct + '%';
-
-                const hasDvd = data.disc && data.disc.length > 0;
-                const hasSelected = data.has_selected_movie === true;
-                const startBtn = document.getElementById('start-rip-btn');
-                if (startBtn) {
-                    if (hasDvd && hasSelected) {
-                        startBtn.disabled = false;
-                        startBtn.style.opacity = '1';
-                        startBtn.style.cursor = 'pointer';
-                        startBtn.title = 'Start Ripping DVD';
-                    } else {
-                        startBtn.disabled = true;
-                        startBtn.style.opacity = '0.4';
-                        startBtn.style.cursor = 'not-allowed';
-                    }
-                }
-            }
+                return `
+                <div style="background:#0f172a; border:1px solid #334155; border-radius:10px; padding:1.2rem; margin-bottom:1rem;">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <span style="font-weight:bold; font-size:1.1rem; color:var(--accent);">💿 Optical Drive ${d.drive}</span>
+                        <span class="badge" style="background:${isRipping ? 'var(--accent)' : (d.status === 'Completed' ? 'var(--success)' : '#64748b')}; color:#000;">${d.status}</span>
+                    </div>
+                    <div class="muted" style="margin:0.5rem 0;">${statusDetails}</div>
+                    <div style="display:flex; justify-content:space-between; margin-bottom:0.25rem;">
+                        <span class="muted">Progress</span>
+                        <span style="font-weight:bold; color:var(--accent);">${pct}%</span>
+                    </div>
+                    <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+                    <div style="margin-top:0.75rem;">
+                        <button class="btn" onclick="triggerRip('${d.drive}')" ${canRip ? '' : 'disabled'}>▶ Start Rip</button>
+                        <button class="btn btn-danger" onclick="cancelRip('${d.drive}')" ${isRipping ? '' : 'disabled'}>⏹ Cancel</button>
+                        <button class="btn btn-secondary" onclick="ejectDisc('${d.drive}')">⏏ Eject Tray</button>
+                    </div>
+                </div>`;
+            }).join('');
         }
 
         async function pollStatus() {
             try {
                 const res = await fetch('/api/status');
-                const data = await res.json();
-                renderStatusData(data);
+                renderStatusData(await res.json());
             } catch(e) {}
         }
 
@@ -847,15 +612,11 @@ const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
                     return;
                 }
                 container.innerHTML = data.map(item => {
-                    let selectBtns = '';
-                    if (currentPool && currentPool.length > 1) {
-                        selectBtns = currentPool.map(d =>
+                    const selectBtns = currentPool.length > 1
+                        ? currentPool.map(d =>
                             `<button class="btn" style="padding: 0.35rem 0.6rem; font-size: 0.8rem; margin-right: 0.3rem;" onclick="selectCandidate('${item.imdb_id}', '${d.drive}')">Select for ${d.drive}</button>`
-                        ).join('');
-                    } else {
-                        const targetDrive = (currentPool && currentPool.length === 1) ? currentPool[0].drive : '';
-                        selectBtns = `<button class="btn" style="padding: 0.35rem 0.8rem; font-size: 0.85rem;" onclick="selectCandidate('${item.imdb_id}', '${targetDrive}')">Select</button>`;
-                    }
+                        ).join('')
+                        : `<button class="btn" style="padding: 0.35rem 0.8rem; font-size: 0.85rem;" onclick="selectCandidate('${item.imdb_id}', '${currentPool[0]?.drive || ''}')">Select</button>`;
                     return `
                     <div class="history-item">
                         <div>
@@ -873,12 +634,7 @@ const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         async function selectCandidate(imdbId, drive) {
             try {
                 const url = '/api/select?imdb_id=' + encodeURIComponent(imdbId) + (drive ? '&drive=' + encodeURIComponent(drive) : '');
-                const res = await fetch(url, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ imdb_id: imdbId, drive: drive || undefined })
-                });
-                const data = await res.json();
+                const data = await postApi(url, { imdb_id: imdbId, drive: drive || undefined });
                 if (data.success) {
                     alert('Selected title: ' + data.title + (data.year ? ' (' + data.year + ')' : '') + (data.drive ? ' for ' + data.drive : ''));
                     pollStatus();
@@ -906,7 +662,7 @@ const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
                             <div class="muted">${item.output_path}</div>
                         </div>
                         <div>
-                            <span style="color:${item.status === 'Success' ? '#22c55e' : '#ef4444'}">${item.status}</span>
+                            <span style="color:${item.status === 'Success' || item.status === 'Completed' ? '#22c55e' : '#ef4444'}">${item.status}</span>
                             <div class="muted">${item.timestamp}</div>
                         </div>
                     </div>
@@ -918,31 +674,21 @@ const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
         async function ejectDisc(drive) {
             if (confirm('Eject optical drive tray' + (drive ? ' for ' + drive : '') + '?')) {
-                const url = '/api/eject' + (drive ? '?drive=' + encodeURIComponent(drive) : '');
-                const res = await fetch(url, { method: 'POST' });
-                const data = await res.json();
+                const data = await postApi('/api/eject' + (drive ? '?drive=' + encodeURIComponent(drive) : ''));
                 alert(data.success ? 'Tray ejected successfully.' : 'Failed to eject tray.');
                 pollStatus();
             }
         }
 
         async function triggerRip(drive) {
-            const url = '/api/rip' + (drive ? '?drive=' + encodeURIComponent(drive) : '');
-            const res = await fetch(url, { method: 'POST' });
-            const data = await res.json();
-            if (!data.success) {
-                alert('⚠️ ' + (data.message || 'Cannot start rip.'));
-            } else {
-                alert(data.message || 'Triggered rip job.');
-                pollStatus();
-            }
+            const data = await postApi('/api/rip' + (drive ? '?drive=' + encodeURIComponent(drive) : ''));
+            alert(!data.success ? ('⚠️ ' + (data.message || 'Cannot start rip.')) : (data.message || 'Triggered rip job.'));
+            if (data.success) pollStatus();
         }
 
         async function cancelRip(drive) {
             if (confirm('Cancel active DVD ripping process' + (drive ? ' on drive ' + drive : '') + '?')) {
-                const url = '/api/cancel' + (drive ? '?drive=' + encodeURIComponent(drive) : '');
-                const res = await fetch(url, { method: 'POST' });
-                const data = await res.json();
+                const data = await postApi('/api/cancel' + (drive ? '?drive=' + encodeURIComponent(drive) : ''));
                 alert(data.message || 'Cancelled rip job.');
                 pollStatus();
             }
@@ -950,8 +696,7 @@ const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
         async function setAcoustic(profile, drive) {
             const url = '/api/acoustic?profile=' + encodeURIComponent(profile) + (drive ? '&drive=' + encodeURIComponent(drive) : '');
-            const res = await fetch(url, { method: 'POST' });
-            const data = await res.json();
+            const data = await postApi(url);
             alert(data.message || ('Drive acoustic profile set to ' + profile));
         }
 
@@ -982,9 +727,9 @@ pub fn start_embedded_api_server(port: u16, drive_path: String) -> Result<()> {
 
     let handle = get_appliance_status_handle();
     if let Ok(mut state) = handle.lock()
-        && (state.drive == "auto" || state.drive == crate::dvd::default_dvd_drive_path())
+        && (state.drive == "auto" || state.drive == crate::infrastructure::optical::default_dvd_drive_path())
     {
-        state.drive = crate::dvd::auto_detect_dvd_drive();
+        state.drive = crate::infrastructure::optical::auto_detect_dvd_drive();
     }
 
     let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1027,17 +772,7 @@ pub fn parse_http_route(req_bytes: &[u8]) -> (&[u8], &[u8]) {
 }
 
 pub fn parse_query_param(path: &str, param_name: &str) -> Option<String> {
-    let query_start = path.find('?')?;
-    let query_str = &path[query_start + 1..];
-    for pair in query_str.split('&') {
-        let mut kv = pair.splitn(2, '=');
-        let key = kv.next()?;
-        if key == param_name {
-            let val = kv.next().unwrap_or("");
-            return Some(crate::utils::decode_url_query_value(val));
-        }
-    }
-    None
+    parse_query_map(path).remove(param_name)
 }
 
 pub fn extract_body(req_bytes: &[u8]) -> Option<&str> {
@@ -1045,17 +780,6 @@ pub fn extract_body(req_bytes: &[u8]) -> Option<&str> {
         std::str::from_utf8(&req_bytes[pos + 4..]).ok()
     } else {
         None
-    }
-}
-
-fn get_configured_api_key_handle() -> &'static Arc<Mutex<Option<String>>> {
-    &ApplianceStateStore::global().api_key
-}
-
-pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -1073,11 +797,8 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-#[allow(dead_code)]
 pub fn set_api_key(key: String) {
-    let handle = get_configured_api_key_handle();
-    let mut lock = lock_or_recover(handle);
-    *lock = Some(key);
+    *ApplianceStateStore::global().api_key.lock_recovered() = Some(key);
 }
 
 pub fn validate_api_key_header(req_bytes: &[u8], path_str: &str) -> bool {
@@ -1089,34 +810,17 @@ pub fn validate_api_key_header_with_store(
     req_bytes: &[u8],
     path_str: &str,
 ) -> bool {
-    let lock = lock_or_recover(&store.api_key);
-    let expected_key = match lock.clone() {
+    let expected_key = match store.api_key.lock_recovered().clone() {
         Some(k) if !k.trim().is_empty() => k,
         _ => return true,
     };
 
-    if let Some(param_key) = parse_query_param(path_str, "api_key")
-        && constant_time_eq(&param_key, &expected_key)
-    {
-        return true;
-    }
-
-    let req_text = String::from_utf8_lossy(req_bytes);
-    for line in req_text.lines() {
-        if line.to_lowercase().starts_with("authorization:")
-            && let Some(bearer) = line.split_once(':').map(|x| x.1)
-        {
-            let token = bearer.trim();
-            if token.to_lowercase().starts_with("bearer ") {
-                let key = token[7..].trim();
-                if constant_time_eq(key, &expected_key) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+    let headers: Vec<String> = String::from_utf8_lossy(req_bytes)
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    extract_auth_key(&headers, path_str)
+        .is_some_and(|provided| constant_time_eq(&provided, &expected_key))
 }
 
 pub const OPENAPI_V3_JSON: &str = r#"{
@@ -1309,15 +1013,8 @@ pub enum SafeHttpReadResult {
 /// Helper: Extracts Content-Length from raw header bytes if present.
 pub fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
     let s = std::str::from_utf8(header_bytes).ok()?;
-    for line in s.lines() {
-        if let Some(colon_idx) = line.find(':') {
-            let key = line[..colon_idx].trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                return line[colon_idx + 1..].trim().parse::<usize>().ok();
-            }
-        }
-    }
-    None
+    let headers: Vec<String> = s.lines().map(ToString::to_string).collect();
+    extract_header_value(&headers, "content-length")?.parse::<usize>().ok()
 }
 
 /// Safely reads an HTTP request from a stream enforcing header and body limits.
@@ -1402,681 +1099,540 @@ pub fn generate_openapi_spec() -> &'static str {
     OPENAPI_V3_JSON
 }
 
+/// Parsed query parameters and optional JSON body extracted once per HTTP request.
+struct RequestParams {
+    query: HashMap<String, String>,
+    body_json: Option<serde_json::Value>,
+}
+
+impl RequestParams {
+    fn from_request(path_str: &str, body_json: Option<serde_json::Value>) -> Self {
+        Self {
+            query: parse_query_map(path_str),
+            body_json,
+        }
+    }
+
+    fn str_param(&self, key: &str) -> Option<String> {
+        self.query.get(key).cloned().or_else(|| {
+            self.body_json
+                .as_ref()
+                .and_then(|v| v.get(key))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+        })
+    }
+
+    fn bool_param(&self, key: &str) -> bool {
+        if let Some(v) = self.query.get(key)
+            && (v.eq_ignore_ascii_case("true") || v == "1")
+        {
+            return true;
+        }
+        self.body_json
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn drive_or(&self, default_drive: &str) -> String {
+        self.str_param("drive")
+            .unwrap_or_else(|| default_drive.to_string())
+    }
+}
+
+fn send_json_value(stream: &mut TcpStream, status: &str, value: &serde_json::Value) -> Result<()> {
+    send_json_response(stream, status, &value.to_string())
+}
+
+fn send_api_error(stream: &mut TcpStream, status: &str, message: &str) -> Result<()> {
+    send_json_value(
+        stream,
+        status,
+        &serde_json::json!({ "success": false, "message": message }),
+    )
+}
+
 fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
     let req_bytes = match read_http_request_safely(&mut stream) {
         SafeHttpReadResult::Ok(bytes) => bytes,
         SafeHttpReadResult::Empty => return Ok(()),
         SafeHttpReadResult::HeadersTooLarge => {
-            let body = "{\"success\":false,\"message\":\"Request Header Fields Too Large\"}";
-            let _ = send_http_response(
+            let _ = send_api_error(
                 &mut stream,
                 "431 Request Header Fields Too Large",
-                "application/json",
-                body,
+                "Request Header Fields Too Large",
             );
             return Ok(());
         }
         SafeHttpReadResult::PayloadTooLarge => {
-            let body = "{\"success\":false,\"message\":\"Payload Too Large: Maximum allowed request size is 1MB\"}";
-            let _ = send_http_response(
+            let _ = send_api_error(
                 &mut stream,
                 "413 Payload Too Large",
-                "application/json",
-                body,
+                "Payload Too Large: Maximum allowed request size is 1MB",
             );
             return Ok(());
         }
         SafeHttpReadResult::Malformed(err) => {
-            let body = format!(
-                "{{\"success\":false,\"message\":\"Malformed HTTP request: {}\"}}",
-                crate::utils::escape_json_str(&err)
+            let _ = send_api_error(
+                &mut stream,
+                "400 Bad Request",
+                &format!("Malformed HTTP request: {}", err),
             );
-            let _ = send_http_response(&mut stream, "400 Bad Request", "application/json", &body);
             return Ok(());
         }
     };
 
     let (method, path) = parse_http_route(&req_bytes);
-
     let path_str = String::from_utf8_lossy(path);
     let method_str = String::from_utf8_lossy(method);
+    let route_path = path_str.split('?').next().unwrap_or(&path_str);
 
-    if path_str == "/api/openapi.json" {
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            generate_openapi_spec(),
-        )?;
-        return Ok(());
+    if route_path == "/api/openapi.json" {
+        return send_json_response(&mut stream, "200 OK", generate_openapi_spec());
     }
 
-    if path_str.starts_with("/api/")
-        && path_str != "/api/status"
+    if route_path.starts_with("/api/")
+        && route_path != "/api/status"
         && !validate_api_key_header(&req_bytes, &path_str)
     {
-        let body = "{\"success\":false,\"message\":\"Unauthorized: Invalid or missing API key header (Authorization: Bearer <KEY>)\"}";
-        send_http_response(&mut stream, "401 Unauthorized", "application/json", body)?;
-        return Ok(());
+        return send_api_error(
+            &mut stream,
+            "401 Unauthorized",
+            "Unauthorized: Invalid or missing API key header (Authorization: Bearer <KEY>)",
+        );
     }
 
     let body_str = extract_body(&req_bytes).unwrap_or_default();
     let is_json_post_endpoint = method_str == "POST"
-        && (path_str.starts_with("/api/queue/batch")
-            || path_str.starts_with("/api/select")
-            || path_str.starts_with("/api/rip")
-            || path_str.starts_with("/api/cancel")
-            || path_str.starts_with("/api/acoustic")
-            || path_str.starts_with("/api/eject"));
-
-    if is_json_post_endpoint
-        && !body_str.trim().is_empty()
-        && serde_json::from_str::<serde_json::Value>(body_str).is_err()
-    {
-        let resp = "{\"success\":false,\"message\":\"Malformed JSON request body\"}";
-        send_http_response(&mut stream, "400 Bad Request", "application/json", resp)?;
-        return Ok(());
-    }
-
-    if method_str == "GET" && path_str == "/metrics" {
-        let metrics = render_prometheus_metrics();
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "text/plain; version=0.0.4; charset=utf-8",
-            &metrics,
-        )?;
-        return Ok(());
-    }
-
-    if method_str == "GET"
-        && (path_str == "/" || path_str == "/index.html" || path_str.starts_with("/dashboard"))
-    {
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            EMBEDDED_DASHBOARD_HTML,
-        )?;
-    } else if method_str == "GET" && path_str == "/api/events" {
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
-        if stream.write_all(headers.as_bytes()).is_ok() {
-            for _ in 0..10 {
-                let handle = get_appliance_status_handle();
-                let json_body = if let Ok(state) = handle.lock() {
-                    serde_json::to_string(&*state).unwrap_or_else(|_| "{}".to_string())
-                } else {
-                    "{}".to_string()
-                };
-                let event_payload = format!("data: {}\n\n", json_body);
-                if stream.write_all(event_payload.as_bytes()).is_err() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
-        }
-    } else if method_str == "GET"
-        && (path_str == "/api/status" || path_str.starts_with("/api/status"))
-    {
-        let req_drive = parse_query_param(&path_str, "drive");
-        let pool = get_drive_pool_statuses();
-        let json_body = if let Some(ref d) = req_drive {
-            if let Some(status) = get_drive_status(d) {
-                serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
-            } else {
-                serde_json::json!({
-                    "status": "Idle",
-                    "drive": d,
-                    "disc": "",
-                    "current_title": "",
-                    "progress": 0.0,
-                    "fps": "0",
-                    "speed": "0x",
-                    "has_selected_movie": false,
-                    "is_series": false,
-                    "year": null,
-                    "pool": pool
-                })
-                .to_string()
-            }
-        } else {
-            let handle = get_appliance_status_handle();
-            let mut val = if let Ok(state) = handle.lock() {
-                serde_json::to_value(&*state).unwrap_or_else(|_| serde_json::json!({}))
-            } else {
-                let label = crate::dvd::get_volume_label(drive_path).unwrap_or_default();
-                serde_json::json!({
-                    "status": "Active",
-                    "drive": drive_path,
-                    "disc": label,
-                    "current_title": "",
-                    "progress": 0.0,
-                    "fps": "0",
-                    "speed": "0x",
-                    "has_selected_movie": false,
-                    "is_series": false,
-                    "year": null
-                })
-            };
-            val["pool"] = serde_json::to_value(&pool).unwrap_or_else(|_| serde_json::json!([]));
-            val.to_string()
-        };
-        send_http_response(&mut stream, "200 OK", "application/json", &json_body)?;
-    } else if method_str == "GET"
-        && (path_str.starts_with("/api/pool/status") || path_str.starts_with("/api/drives/status"))
-    {
-        let pool = get_drive_pool_statuses();
-        let resp_obj = serde_json::json!({ "drives": pool, "count": pool.len() });
-        send_json_response(&mut stream, "200 OK", &resp_obj.to_string())?;
-    } else if method_str == "GET" && path_str == "/api/history" {
-        let history = load_history(None);
-        let json_body = serde_json::to_string(&history).unwrap_or_else(|_| "[]".to_string());
-        send_http_response(&mut stream, "200 OK", "application/json", &json_body)?;
-    } else if method_str == "POST"
-        && (path_str == "/api/history/clear" || path_str.starts_with("/api/history/clear"))
-    {
-        match crate::history::clear_history(None) {
-            Ok(()) => {
-                let resp_obj = serde_json::json!({
-                    "success": true,
-                    "message": "Ripping history cleared"
-                });
-                send_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json",
-                    &resp_obj.to_string(),
-                )?;
-            }
-            Err(e) => {
-                let resp_obj = serde_json::json!({
-                    "success": false,
-                    "message": format!("Failed to clear history: {}", e)
-                });
-                send_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "application/json",
-                    &resp_obj.to_string(),
-                )?;
-            }
-        }
-    } else if method_str == "GET" && path_str.starts_with("/api/thumbnail") {
-        let title_num: u32 = parse_query_param(&path_str, "title")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
-        let time_sec: f64 = parse_query_param(&path_str, "time")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(120.0);
-        let drive = parse_query_param(&path_str, "drive").unwrap_or_else(|| drive_path.to_string());
-
-        let temp_thumb = crate::infrastructure::storage::TempResource::new(
-            &format!("dvd_ripper_thumb_{}", title_num),
-            "jpg",
+        && matches!(
+            route_path,
+            "/api/queue/batch"
+                | "/api/select"
+                | "/api/rip"
+                | "/api/cancel"
+                | "/api/acoustic"
+                | "/api/eject"
         );
-        let ffmpeg_path = std::env::var("FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
 
-        match crate::ffmpeg::generate_title_thumbnail(
-            &ffmpeg_path,
-            std::path::Path::new(&drive),
-            title_num,
-            time_sec,
-            temp_thumb.path(),
-        ) {
-            Ok(_) => {
-                if let Ok(bytes) = std::fs::read(temp_thumb.path()) {
-                    let resp = build_http_response_bytes("200 OK", "image/jpeg", &bytes);
-                    stream.write_all(&resp)?;
+    let parsed_body = if !body_str.trim().is_empty() {
+        match serde_json::from_str::<serde_json::Value>(body_str) {
+            Ok(v) => Some(v),
+            Err(_) if is_json_post_endpoint => {
+                return send_api_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Malformed JSON request body",
+                );
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let params = RequestParams::from_request(&path_str, parsed_body);
+
+    match (method_str.as_ref(), route_path) {
+        ("GET", "/metrics") => {
+            let metrics = render_prometheus_metrics();
+            send_http_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                &metrics,
+            )?;
+        }
+        ("GET", "/" | "/index.html" | "/dashboard") => {
+            send_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                EMBEDDED_DASHBOARD_HTML,
+            )?;
+        }
+        ("GET", "/docs") => {
+            send_http_response(&mut stream, "200 OK", "text/html", render_swagger_docs_html())?;
+        }
+        ("GET", "/api/events") => {
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            if stream.write_all(headers.as_bytes()).is_ok() {
+                for _ in 0..10 {
+                    let json_body = serde_json::to_string(
+                        &*get_appliance_status_handle().lock_recovered(),
+                    )
+                    .unwrap_or_else(|_| "{}".to_string());
+                    let event_payload = format!("data: {}\n\n", json_body);
+                    if stream.write_all(event_payload.as_bytes()).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+        ("GET", "/api/status") => {
+            let pool = get_drive_pool_statuses();
+            if let Some(d) = params.str_param("drive") {
+                if let Some(status) = get_drive_status(&d) {
+                    let json_body =
+                        serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
+                    send_json_response(&mut stream, "200 OK", &json_body)?;
                 } else {
-                    let body = "{\"success\":false,\"message\":\"Thumbnail file not readable\"}";
-                    send_http_response(
+                    let mut val = serde_json::to_value(DriveStatusInfo::new(&d))
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    val["pool"] =
+                        serde_json::to_value(&pool).unwrap_or_else(|_| serde_json::json!([]));
+                    send_json_value(&mut stream, "200 OK", &val)?;
+                }
+            } else {
+                let mut val = serde_json::to_value(
+                    &*get_appliance_status_handle().lock_recovered(),
+                )
+                .unwrap_or_else(|_| serde_json::json!({}));
+                val["pool"] =
+                    serde_json::to_value(&pool).unwrap_or_else(|_| serde_json::json!([]));
+                send_json_value(&mut stream, "200 OK", &val)?;
+            }
+        }
+        ("GET", "/api/pool/status" | "/api/drives/status") => {
+            let pool = get_drive_pool_statuses();
+            send_json_value(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({ "drives": pool, "count": pool.len() }),
+            )?;
+        }
+        ("GET", "/api/history") => {
+            let history = load_history(None);
+            let json_body = serde_json::to_string(&history).unwrap_or_else(|_| "[]".to_string());
+            send_json_response(&mut stream, "200 OK", &json_body)?;
+        }
+        ("POST", "/api/history/clear") => match crate::infrastructure::storage::clear_history(None)
+        {
+            Ok(()) => send_json_value(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({ "success": true, "message": "Ripping history cleared" }),
+            )?,
+            Err(e) => send_api_error(
+                &mut stream,
+                "500 Internal Server Error",
+                &format!("Failed to clear history: {}", e),
+            )?,
+        },
+        ("GET", "/api/thumbnail") => {
+            let title_num: u32 = params
+                .str_param("title")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            let time_sec: f64 = params
+                .str_param("time")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(120.0);
+            let drive = params.drive_or(drive_path);
+
+            let temp_thumb = crate::infrastructure::storage::TempResource::new(
+                &format!("dvd_ripper_thumb_{}", title_num),
+                "jpg",
+            );
+            let ffmpeg_path = std::env::var("FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
+
+            match crate::infrastructure::ffmpeg::generate_title_thumbnail(
+                &ffmpeg_path,
+                std::path::Path::new(&drive),
+                title_num,
+                time_sec,
+                temp_thumb.path(),
+            ) {
+                Ok(_) => {
+                    if let Ok(bytes) = std::fs::read(temp_thumb.path()) {
+                        let resp = build_http_response_bytes("200 OK", "image/jpeg", &bytes);
+                        stream.write_all(&resp)?;
+                    } else {
+                        send_api_error(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "Thumbnail file not readable",
+                        )?;
+                    }
+                }
+                Err(e) => {
+                    send_api_error(
                         &mut stream,
                         "500 Internal Server Error",
-                        "application/json",
-                        body,
+                        &format!("Failed to generate thumbnail: {}", e),
                     )?;
                 }
             }
-            Err(e) => {
-                let body = format!(
-                    "{{\"success\":false,\"message\":\"Failed to generate thumbnail: {}\"}}",
-                    e
-                );
-                send_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "application/json",
-                    &body,
-                )?;
-            }
         }
-    } else if method_str == "GET"
-        && (path_str == "/api/disc-cache" || path_str.starts_with("/api/disc-cache"))
-    {
-        let cache = crate::infrastructure::metadata::DiskFingerprintCache::new();
-        let entries = cache.list_all_entries();
-        let json_body = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
-        send_http_response(&mut stream, "200 OK", "application/json", &json_body)?;
-    } else if method_str == "GET" && path_str == "/api/queue/list" {
-        let jobs = crate::queue::list_jobs();
-        let json_body = serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".to_string());
-        send_http_response(&mut stream, "200 OK", "application/json", &json_body)?;
-    } else if method_str == "POST" && path_str.starts_with("/api/queue/add") {
-        let title = parse_query_param(&path_str, "title").unwrap_or_else(|| "Unknown".to_string());
-        let media_type =
-            parse_query_param(&path_str, "type").unwrap_or_else(|| "Movie".to_string());
-        let id = crate::queue::add_job(&title, &media_type, drive_path);
-        let resp_obj = serde_json::json!({ "success": true, "job_id": id });
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            &resp_obj.to_string(),
-        )?;
-    } else if method_str == "POST" && path_str.starts_with("/api/queue/batch") {
-        let body_str = extract_body(&req_bytes).unwrap_or_default();
-        let mut added_ids = Vec::new();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
-            && let Some(arr) = parsed.as_array()
-        {
-            for item in arr {
-                let title = item
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Unknown");
-                let media_type = item
-                    .get("media_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Movie");
-                let drive = item
-                    .get("drive")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(drive_path);
-                let id = crate::queue::add_job(title, media_type, drive);
-                added_ids.push(id);
-            }
+        ("GET", "/api/disc-cache") => {
+            let entries =
+                crate::infrastructure::metadata::DiskFingerprintCache::new().list_all_entries();
+            let json_body = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+            send_json_response(&mut stream, "200 OK", &json_body)?;
         }
-        let resp_obj =
-            serde_json::json!({ "success": true, "job_ids": added_ids, "count": added_ids.len() });
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            &resp_obj.to_string(),
-        )?;
-    } else if method_str == "POST" && path_str.starts_with("/api/queue/remove") {
-        let id = parse_query_param(&path_str, "id").unwrap_or_default();
-        let ok = crate::queue::remove_job(&id);
-        let resp_obj = serde_json::json!({ "success": ok });
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            &resp_obj.to_string(),
-        )?;
-    } else if method_str == "GET" && path_str.starts_with("/api/search") {
-        let query = parse_query_param(&path_str, "q").unwrap_or_default();
-        let candidates = if !query.trim().is_empty() {
-            crate::imdb::fetch_search_candidates(query.trim())
-        } else {
-            Vec::new()
-        };
-        let json_body = serde_json::to_string(&candidates).unwrap_or_else(|_| "[]".to_string());
-        send_http_response(&mut stream, "200 OK", "application/json", &json_body)?;
-    } else if method_str == "POST" && path_str.starts_with("/api/select") {
-        let body_str = extract_body(&req_bytes).unwrap_or_default();
-        let mut imdb_id = parse_query_param(&path_str, "imdb_id");
-        let mut target_drive = parse_query_param(&path_str, "drive");
-        if !body_str.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
-        {
-            if imdb_id.is_none()
-                && let Some(id) = parsed.get("imdb_id").and_then(|v| v.as_str())
-            {
-                imdb_id = Some(id.to_string());
-            }
-            if target_drive.is_none()
-                && let Some(d) = parsed.get("drive").and_then(|v| v.as_str())
-            {
-                target_drive = Some(d.to_string());
-            }
+        ("GET", "/api/queue/list") => {
+            let jobs = crate::infrastructure::storage::job_queue::list_jobs();
+            let json_body = serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".to_string());
+            send_json_response(&mut stream, "200 OK", &json_body)?;
         }
-
-        let chosen_drive = target_drive.unwrap_or_else(|| drive_path.to_string());
-        if let Some(ref id) = imdb_id {
-            if let Some(meta) = crate::imdb::lookup_omdb_by_id(id) {
-                set_drive_selected_metadata(&chosen_drive, &meta.title, meta.is_series, meta.year);
-                let resp_obj = serde_json::json!({
-                    "success": true,
-                    "drive": chosen_drive,
-                    "title": meta.title,
-                    "year": meta.year,
-                    "is_series": meta.is_series
-                });
-                send_http_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json",
-                    &resp_obj.to_string(),
-                )?;
-            } else {
-                let json_body =
-                    "{\"success\":false,\"message\":\"Failed to find metadata for IMDb ID\"}";
-                send_http_response(&mut stream, "404 Not Found", "application/json", json_body)?;
-            }
-        } else {
-            let json_body = "{\"success\":false,\"message\":\"Missing imdb_id parameter\"}";
-            send_http_response(
+        ("POST", "/api/queue/add") => {
+            let title = params
+                .str_param("title")
+                .unwrap_or_else(|| "Unknown".to_string());
+            let media_type = params
+                .str_param("type")
+                .unwrap_or_else(|| "Movie".to_string());
+            let id =
+                crate::infrastructure::storage::job_queue::add_job(&title, &media_type, drive_path);
+            send_json_value(
                 &mut stream,
-                "400 Bad Request",
-                "application/json",
-                json_body,
+                "200 OK",
+                &serde_json::json!({ "success": true, "job_id": id }),
             )?;
         }
-    } else if method_str == "POST"
-        && (path_str == "/api/eject" || path_str.starts_with("/api/eject"))
-    {
-        let body_str = extract_body(&req_bytes).unwrap_or_default();
-        let mut target_drive = parse_query_param(&path_str, "drive");
-        if target_drive.is_none()
-            && !body_str.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
-            && let Some(d) = parsed.get("drive").and_then(|v| v.as_str())
-        {
-            target_drive = Some(d.to_string());
-        }
-        let chosen_drive = target_drive.unwrap_or_else(|| drive_path.to_string());
-        let ok = eject_disc(&chosen_drive);
-        reset_drive_status(&chosen_drive, "Idle");
-        let resp_obj = serde_json::json!({ "success": ok, "drive": chosen_drive });
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            &resp_obj.to_string(),
-        )?;
-    } else if method_str == "POST"
-        && (path_str == "/api/acoustic" || path_str.starts_with("/api/acoustic"))
-    {
-        let body_str = extract_body(&req_bytes).unwrap_or_default();
-        let mut target_drive = parse_query_param(&path_str, "drive");
-        let mut profile_str = parse_query_param(&path_str, "profile");
-
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str) {
-            if target_drive.is_none()
-                && let Some(d) = parsed.get("drive").and_then(|v| v.as_str())
-            {
-                target_drive = Some(d.to_string());
+        ("POST", "/api/queue/batch") => {
+            let mut added_ids = Vec::new();
+            if let Some(arr) = params.body_json.as_ref().and_then(|v| v.as_array()) {
+                for item in arr {
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown");
+                    let media_type = item
+                        .get("media_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Movie");
+                    let drive = item
+                        .get("drive")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(drive_path);
+                    added_ids.push(crate::infrastructure::storage::job_queue::add_job(
+                        title, media_type, drive,
+                    ));
+                }
             }
-            if profile_str.is_none()
-                && let Some(p) = parsed.get("profile").and_then(|v| v.as_str())
-            {
-                profile_str = Some(p.to_string());
+            send_json_value(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({ "success": true, "job_ids": added_ids, "count": added_ids.len() }),
+            )?;
+        }
+        ("POST", "/api/queue/remove") => {
+            let id = params.str_param("id").unwrap_or_default();
+            let ok = crate::infrastructure::storage::job_queue::remove_job(&id);
+            send_json_value(&mut stream, "200 OK", &serde_json::json!({ "success": ok }))?;
+        }
+        ("GET", "/api/search") => {
+            let query = params.str_param("q").unwrap_or_default();
+            let candidates = if !query.trim().is_empty() {
+                crate::infrastructure::metadata::fetch_search_candidates(query.trim())
+            } else {
+                Vec::new()
+            };
+            let json_body =
+                serde_json::to_string(&candidates).unwrap_or_else(|_| "[]".to_string());
+            send_json_response(&mut stream, "200 OK", &json_body)?;
+        }
+        ("POST", "/api/select") => {
+            let chosen_drive = params.drive_or(drive_path);
+            if let Some(id) = params.str_param("imdb_id") {
+                if let Some(meta) = crate::infrastructure::metadata::lookup_omdb_by_id(&id) {
+                    set_drive_selected_metadata(
+                        &chosen_drive,
+                        &meta.title,
+                        meta.is_series,
+                        meta.year,
+                    );
+                    send_json_value(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({
+                            "success": true,
+                            "drive": chosen_drive,
+                            "title": meta.title,
+                            "year": meta.year,
+                            "is_series": meta.is_series
+                        }),
+                    )?;
+                } else {
+                    send_api_error(
+                        &mut stream,
+                        "404 Not Found",
+                        "Failed to find metadata for IMDb ID",
+                    )?;
+                }
+            } else {
+                send_api_error(&mut stream, "400 Bad Request", "Missing imdb_id parameter")?;
             }
         }
-
-        let chosen_drive = target_drive.unwrap_or_else(|| drive_path.to_string());
-        let chosen_profile_name = profile_str.unwrap_or_else(|| "balanced".to_string());
-
-        let profile = match chosen_profile_name.to_lowercase().as_str() {
-            "silent" => crate::domain::ports::DriveAcousticProfile::Silent,
-            "turbo" => crate::domain::ports::DriveAcousticProfile::Turbo,
-            _ => crate::domain::ports::DriveAcousticProfile::Balanced,
-        };
-
-        use crate::domain::ports::acoustic_supervisor::AcousticSupervisor;
-        let supervisor = crate::infrastructure::optical::ScsiSpeedController::new();
-        let _ = supervisor.apply_profile(std::path::Path::new(&chosen_drive), profile);
-
-        let resp_obj = serde_json::json!({
-            "success": true,
-            "profile": chosen_profile_name,
-            "drive": chosen_drive,
-            "message": format!("Drive acoustic profile set to {}", chosen_profile_name)
-        });
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "application/json",
-            &resp_obj.to_string(),
-        )?;
-    } else if method_str == "POST" && (path_str == "/api/rip" || path_str.starts_with("/api/rip")) {
-        let body_str = extract_body(&req_bytes).unwrap_or_default();
-        let mut target_drive = parse_query_param(&path_str, "drive");
-        if target_drive.is_none()
-            && !body_str.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
-            && let Some(d) = parsed.get("drive").and_then(|v| v.as_str())
-        {
-            target_drive = Some(d.to_string());
+        ("POST", "/api/eject") => {
+            let chosen_drive = params.drive_or(drive_path);
+            let ok = eject_disc(&chosen_drive);
+            reset_drive_status(&chosen_drive, "Idle");
+            send_json_value(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({ "success": ok, "drive": chosen_drive }),
+            )?;
         }
-        let mut is_iso = parse_query_param(&path_str, "iso")
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false);
-        if !is_iso
-            && !body_str.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
-            && let Some(b) = parsed.get("iso").and_then(|v| v.as_bool())
-        {
-            is_iso = b;
+        ("POST", "/api/acoustic") => {
+            let chosen_drive = params.drive_or(drive_path);
+            let chosen_profile_name = params
+                .str_param("profile")
+                .unwrap_or_else(|| crate::domain::defaults::DEFAULT_ACOUSTIC_PROFILE.to_string());
+            let profile = DriveAcousticProfile::parse_lossy(&chosen_profile_name);
+            let supervisor = crate::infrastructure::optical::ScsiSpeedController::new();
+            let _ = supervisor.apply_profile(std::path::Path::new(&chosen_drive), profile);
+
+            send_json_value(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "success": true,
+                    "profile": chosen_profile_name,
+                    "drive": chosen_drive,
+                    "message": format!("Drive acoustic profile set to {}", chosen_profile_name)
+                }),
+            )?;
         }
-        let chosen_drive = target_drive.unwrap_or_else(|| drive_path.to_string());
-        let custom_args = if is_iso {
-            Some(crate::cli::Args {
+        ("POST", "/api/rip") => {
+            let chosen_drive = params.drive_or(drive_path);
+            let custom_args = params.bool_param("iso").then(|| crate::cli::Args {
                 iso: true,
                 ..Default::default()
-            })
-        } else {
-            None
-        };
-        match execute_rip_for_drive(&chosen_drive, custom_args) {
-            Ok(()) => {
-                let resp_obj = serde_json::json!({
-                    "success": true,
-                    "drive": chosen_drive,
-                    "message": format!("Started ripping on drive {}", chosen_drive)
-                });
-                send_http_response(
+            });
+            match execute_rip_for_drive(&chosen_drive, custom_args) {
+                Ok(()) => send_json_value(
                     &mut stream,
                     "200 OK",
-                    "application/json",
-                    &resp_obj.to_string(),
-                )?;
-            }
-            Err(e) => {
-                let resp_obj = serde_json::json!({
-                    "success": false,
-                    "drive": chosen_drive,
-                    "message": e.to_string()
-                });
-                send_http_response(
+                    &serde_json::json!({
+                        "success": true,
+                        "drive": chosen_drive,
+                        "message": format!("Started ripping on drive {}", chosen_drive)
+                    }),
+                )?,
+                Err(e) => send_json_value(
                     &mut stream,
                     "400 Bad Request",
-                    "application/json",
-                    &resp_obj.to_string(),
+                    &serde_json::json!({
+                        "success": false,
+                        "drive": chosen_drive,
+                        "message": e.to_string()
+                    }),
+                )?,
+            }
+        }
+        ("POST", "/api/cancel") => {
+            if let Some(d) = params.str_param("drive") {
+                let ok = cancel_drive_rip(&d);
+                send_json_value(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({
+                        "success": ok,
+                        "drive": d,
+                        "message": format!("Cancellation signal sent to drive {}", d)
+                    }),
+                )?;
+            } else {
+                let count = cancel_all_drive_rips();
+                send_json_value(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({
+                        "success": true,
+                        "count": count,
+                        "message": "Cancellation signal sent to all active ripping jobs"
+                    }),
                 )?;
             }
         }
-    } else if method_str == "POST"
-        && (path_str == "/api/cancel" || path_str.starts_with("/api/cancel"))
-    {
-        let body_str = extract_body(&req_bytes).unwrap_or_default();
-        let mut target_drive = parse_query_param(&path_str, "drive");
-        if target_drive.is_none()
-            && !body_str.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body_str)
-            && let Some(d) = parsed.get("drive").and_then(|v| v.as_str())
-        {
-            target_drive = Some(d.to_string());
+        ("GET", "/api/boxset") => {
+            let boxsets = crate::infrastructure::storage::boxset::list_boxsets();
+            let json_body = serde_json::to_string(&boxsets).unwrap_or_else(|_| "[]".to_string());
+            send_json_response(&mut stream, "200 OK", &json_body)?;
         }
-        if let Some(ref d) = target_drive {
-            let ok = cancel_drive_rip(d);
-            let resp_obj = serde_json::json!({
-                "success": ok,
-                "drive": d,
-                "message": format!("Cancellation signal sent to drive {}", d)
-            });
-            send_http_response(
+        ("POST", "/api/boxset/reset") => {
+            let query_show = params.str_param("show").unwrap_or_default();
+            let query_season = params
+                .str_param("season")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            let reset = crate::infrastructure::storage::boxset::reset_boxset_tracker(
+                &query_show,
+                query_season,
+            );
+            send_json_value(
                 &mut stream,
                 "200 OK",
-                "application/json",
-                &resp_obj.to_string(),
+                &serde_json::json!({
+                    "success": reset,
+                    "show": query_show,
+                    "season": query_season
+                }),
             )?;
-        } else {
-            let count = cancel_all_drive_rips();
-            let resp_obj = serde_json::json!({
-                "success": true,
-                "count": count,
-                "message": "Cancellation signal sent to all active ripping jobs"
-            });
-            send_http_response(
+        }
+        ("GET", "/api/drives") => {
+            let drives = crate::infrastructure::optical::detect_dvd_drives();
+            send_json_value(
                 &mut stream,
                 "200 OK",
-                "application/json",
-                &resp_obj.to_string(),
+                &serde_json::json!({ "drives": drives, "count": drives.len() }),
             )?;
         }
-    } else if method_str == "GET" && path_str == "/api/boxset" {
-        let boxsets = crate::queue::list_boxsets();
-        let json_body = serde_json::to_string(&boxsets).unwrap_or_else(|_| "[]".to_string());
-        send_json_response(&mut stream, "200 OK", &json_body)?;
-    } else if method_str == "POST" && path_str.starts_with("/api/boxset/reset") {
-        let query_show = parse_query_param(&path_str, "show").unwrap_or_default();
-        let query_season = parse_query_param(&path_str, "season")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(1);
-        let reset = crate::queue::reset_boxset_tracker(&query_show, query_season);
-        let resp_obj = serde_json::json!({
-            "success": reset,
-            "show": query_show,
-            "season": query_season
-        });
-        send_json_response(&mut stream, "200 OK", &resp_obj.to_string())?;
-    } else if method_str == "GET" && (path_str == "/docs" || path_str.starts_with("/docs")) {
-        send_http_response(
-            &mut stream,
-            "200 OK",
-            "text/html",
-            render_swagger_docs_html(),
-        )?;
-    } else if method_str == "GET" && path_str.starts_with("/api/drives") {
-        let drives = crate::dvd::detect_dvd_drives();
-        let resp_obj = serde_json::json!({
-            "drives": drives,
-            "count": drives.len()
-        });
-        send_json_response(&mut stream, "200 OK", &resp_obj.to_string())?;
-    } else if method_str == "GET" && path_str.starts_with("/api/health") {
-        let handle = get_appliance_status_handle();
-        let current_status = if let Ok(state) = handle.lock() {
-            state.status.clone()
-        } else {
-            "Idle".to_string()
-        };
-        let resp_obj = serde_json::json!({
-            "status": "healthy",
-            "appliance_state": current_status
-        });
-        send_json_response(&mut stream, "200 OK", &resp_obj.to_string())?;
-    } else if method_str == "POST" && path_str.starts_with("/api/benchmark") {
-        let drive = parse_query_param(&path_str, "drive").unwrap_or_else(|| "auto".to_string());
-        let dvd_path = crate::dvd::normalize_dvd_path(&drive);
-        match crate::dvd::run_drive_benchmark("ffmpeg", &dvd_path, 10) {
-            Ok(report) => {
-                let json_body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
-                send_json_response(&mut stream, "200 OK", &json_body)?;
-            }
-            Err(e) => {
-                send_json_error(&mut stream, "500 Internal Server Error", &e.to_string())?;
+        ("GET", "/api/health") => {
+            let current_status = get_appliance_status_handle().lock_recovered().status.clone();
+            send_json_value(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({
+                    "status": "healthy",
+                    "appliance_state": current_status
+                }),
+            )?;
+        }
+        ("POST", "/api/benchmark") => {
+            let drive = params.drive_or("auto");
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
+            match crate::infrastructure::optical::FfmpegDriveBenchmarkService::new("ffmpeg")
+                .benchmark(&dvd_path, 10)
+            {
+                Ok(report) => {
+                    let json_body =
+                        serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+                    send_json_response(&mut stream, "200 OK", &json_body)?;
+                }
+                Err(e) => {
+                    send_json_error(&mut stream, "500 Internal Server Error", &e.to_string())?;
+                }
             }
         }
-    } else if method_str == "POST" && path_str.starts_with("/api/trigger") {
-        let drive = parse_query_param(&path_str, "drive").unwrap_or_else(|| drive_path.to_string());
-        let label = crate::dvd::get_volume_label(&drive).unwrap_or_else(|| "DVD_DISC".to_string());
-        set_disc_detected(&label);
-        let resp_obj = serde_json::json!({ "success": true, "disc": label });
-        send_json_response(&mut stream, "200 OK", &resp_obj.to_string())?;
-    } else if method_str == "GET" && path_str.starts_with("/api/ws") {
-        let response = "HTTP/1.1 101 Switching Protocols\r\n\
-                        Upgrade: websocket\r\n\
-                        Connection: Upgrade\r\n\
-                        Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-        stream.write_all(response.as_bytes())?;
-        return Ok(());
-    } else {
-        send_http_response(&mut stream, "404 Not Found", "text/plain", "404 Not Found")?;
+        ("POST", "/api/trigger") => {
+            let drive = params.drive_or(drive_path);
+            let label = crate::infrastructure::optical::get_volume_label(&drive)
+                .unwrap_or_else(|| "DVD_DISC".to_string());
+            set_disc_detected(&label);
+            send_json_value(
+                &mut stream,
+                "200 OK",
+                &serde_json::json!({ "success": true, "disc": label }),
+            )?;
+        }
+        ("GET", "/api/ws") => {
+            let response = "HTTP/1.1 101 Switching Protocols\r\n\
+                            Upgrade: websocket\r\n\
+                            Connection: Upgrade\r\n\
+                            Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+            stream.write_all(response.as_bytes())?;
+        }
+        _ => {
+            send_http_response(&mut stream, "404 Not Found", "text/plain", "404 Not Found")?;
+        }
     }
 
     Ok(())
-}
-
-/// Interface Segregation (ISP/SOLID): Segregated trait for REST status endpoint queries.
-#[allow(dead_code)]
-pub trait ApiStatusEndpoint {
-    fn query_status(&self) -> ApplianceStatusInfo;
-}
-
-/// Interface Segregation (ISP/SOLID): Segregated trait for REST optical drives endpoint queries.
-#[allow(dead_code)]
-pub trait ApiDrivesEndpoint {
-    fn query_drives(&self) -> Vec<String>;
-}
-
-#[derive(Debug, Default)]
-pub struct DefaultApiStatusEndpoint;
-
-impl ApiStatusEndpoint for DefaultApiStatusEndpoint {
-    fn query_status(&self) -> ApplianceStatusInfo {
-        let handle = get_appliance_status_handle();
-        if let Ok(state) = handle.lock() {
-            state.clone()
-        } else {
-            ApplianceStatusInfo {
-                status: "Idle".to_string(),
-                drive: "auto".to_string(),
-                disc: String::new(),
-                current_title: String::new(),
-                progress: 0.0,
-                fps: "0".to_string(),
-                speed: "0x".to_string(),
-                has_selected_movie: false,
-                is_series: false,
-                year: None,
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct DefaultApiDrivesEndpoint;
-
-impl ApiDrivesEndpoint for DefaultApiDrivesEndpoint {
-    fn query_drives(&self) -> Vec<String> {
-        crate::dvd::detect_dvd_drives()
-    }
-}
-
-/// Dependency Inversion (DIP/SOLID): High-level trait abstraction for drive diagnostics and detection.
-#[allow(dead_code)]
-pub trait DriveDiagnosticProvider {
-    fn detect_drives(&self) -> Vec<String>;
-    fn benchmark(&self, drive: &str) -> anyhow::Result<crate::dvd::DriveBenchmarkReport>;
-}
-
-#[derive(Debug, Default)]
-pub struct DefaultDriveDiagnosticProvider;
-
-impl DriveDiagnosticProvider for DefaultDriveDiagnosticProvider {
-    fn detect_drives(&self) -> Vec<String> {
-        DefaultApiDrivesEndpoint.query_drives()
-    }
-
-    fn benchmark(&self, drive: &str) -> anyhow::Result<crate::dvd::DriveBenchmarkReport> {
-        use crate::domain::ports::benchmark::DriveBenchmarkService;
-        let dvd_path = crate::dvd::normalize_dvd_path(drive);
-        crate::infrastructure::optical::FfmpegDriveBenchmarkService::new("ffmpeg")
-            .benchmark(&dvd_path, 10)
-    }
 }
 
 /// Renders an embedded interactive Swagger API documentation UI interface.
@@ -2095,7 +1651,6 @@ fn render_swagger_docs_html() -> &'static str {
 }
 
 /// Helper: Extracts a case-insensitive header value from an HTTP header vector without heap allocations.
-#[allow(dead_code)]
 pub fn extract_header_value<'a>(headers: &'a [String], header_name: &str) -> Option<&'a str> {
     for line in headers {
         if let Some(colon_idx) = line.find(':') {
@@ -2109,7 +1664,6 @@ pub fn extract_header_value<'a>(headers: &'a [String], header_name: &str) -> Opt
 }
 
 /// Helper: Parses JSON HTTP request body after verifying Content-Type header.
-#[allow(dead_code)]
 pub fn parse_json_request_body<'a>(req: &'a [u8], headers: &[String]) -> Option<&'a str> {
     if let Some(ct) = extract_header_value(headers, "content-type")
         && !ct.to_lowercase().contains("application/json")
@@ -2120,7 +1674,6 @@ pub fn parse_json_request_body<'a>(req: &'a [u8], headers: &[String]) -> Option<
 }
 
 /// Extracts API authentication key from HTTP Bearer headers or `api_key=` query parameters.
-#[allow(dead_code)]
 pub fn extract_auth_key(headers: &[String], path: &str) -> Option<String> {
     if let Some(auth_val) = extract_header_value(headers, "authorization")
         && auth_val.to_lowercase().starts_with("bearer ")
@@ -2131,7 +1684,6 @@ pub fn extract_auth_key(headers: &[String], path: &str) -> Option<String> {
 }
 
 /// Returns the HTTP MIME Content-Type header string based on file path extension.
-#[allow(dead_code)]
 pub fn mime_type_for_path(path: &str) -> &'static str {
     let lower = path.to_lowercase();
     if lower.ends_with(".html") || lower.ends_with(".htm") {
@@ -2154,7 +1706,6 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
 }
 
 /// Parses all URL query parameters into a HashMap of key-value pairs.
-#[allow(dead_code)]
 pub fn parse_query_map(url_path: &str) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
     if let Some(q_idx) = url_path.find('?') {
@@ -2164,7 +1715,7 @@ pub fn parse_query_map(url_path: &str) -> std::collections::HashMap<String, Stri
             if let (Some(k), Some(v)) = (parts.next(), parts.next())
                 && !k.is_empty()
             {
-                map.insert(k.to_string(), crate::utils::decode_url_query_value(v));
+                map.insert(k.to_string(), crate::infrastructure::system::http::decode_url_query_value(v));
             }
         }
     }
@@ -2181,8 +1732,12 @@ pub struct MetricCounters {
 }
 
 /// Returns a thread-safe snapshot of current appliance telemetry metric counters.
-#[allow(dead_code)]
 pub fn snapshot_metrics() -> MetricCounters {
+    let active_jobs = usize::from(
+        get_appliance_status_handle()
+            .lock_recovered()
+            .is_active_rip(),
+    );
     MetricCounters {
         completed_rips: ApplianceStateStore::global()
             .completed_rips
@@ -2190,20 +1745,12 @@ pub fn snapshot_metrics() -> MetricCounters {
         failed_rips: ApplianceStateStore::global()
             .failed_rips
             .load(Ordering::SeqCst),
-        active_jobs: if get_appliance_status_handle()
-            .lock()
-            .is_ok_and(|s| s.status == "Ripping")
-        {
-            1
-        } else {
-            0
-        },
-        queued_jobs: crate::queue::list_jobs().len(),
+        active_jobs,
+        queued_jobs: crate::infrastructure::storage::job_queue::list_jobs().len(),
     }
 }
 
 /// Helper: Formats MetricCounters snapshot into a JSON string.
-#[allow(dead_code)]
 pub fn format_metrics_json(metrics: &MetricCounters) -> String {
     serde_json::to_string(metrics).unwrap_or_else(|_| "{}".to_string())
 }
@@ -2224,34 +1771,30 @@ pub fn build_http_response_bytes(status: &str, content_type: &str, body: &[u8]) 
 }
 
 /// Helper: Formats an HTTP Content-Length header string (e.g. "Content-Length: 1024\r\n").
-#[allow(dead_code)]
 pub fn format_content_length_header(length: usize) -> String {
     format!("Content-Length: {}\r\n", length)
 }
 
 /// Helper: Constructs a complete HTTP/1.1 JSON response byte buffer.
-#[allow(dead_code)]
 pub fn build_http_json_response_bytes(status: &str, json_body: &str) -> Vec<u8> {
-    build_http_response_bytes(status, "application/json", json_body.as_bytes())
+    build_http_response_bytes(status, MIME_APPLICATION_JSON, json_body.as_bytes())
 }
 
 fn send_json_response(stream: &mut TcpStream, status: &str, body_json: &str) -> Result<()> {
-    send_http_response(stream, status, "application/json", body_json)
+    send_http_response(stream, status, MIME_APPLICATION_JSON, body_json)
 }
 
 /// Helper: Sends a simple single key-value JSON response body (e.g. {"success": "true"} or {"message": "..."}).
-#[allow(dead_code)]
 pub fn send_json_message(stream: &mut TcpStream, status: &str, key: &str, val: &str) -> Result<()> {
     let json_body = format!(
         "{{\"{}\": \"{}\"}}",
         key,
-        crate::utils::escape_json_str(val)
+        crate::infrastructure::system::http::escape_json_str(val)
     );
     send_json_response(stream, status, &json_body)
 }
 
 /// Helper: Sends a standardized boolean status JSON response (e.g. {"success": true}).
-#[allow(dead_code)]
 pub fn send_json_status_bool(
     stream: &mut TcpStream,
     success: bool,
@@ -2261,7 +1804,7 @@ pub fn send_json_status_bool(
         format!(
             "{{\"success\": {}, \"message\": \"{}\"}}",
             success,
-            crate::utils::escape_json_str(msg)
+            crate::infrastructure::system::http::escape_json_str(msg)
         )
     } else {
         format!("{{\"success\": {}}}", success)
@@ -2271,11 +1814,7 @@ pub fn send_json_status_bool(
 }
 
 fn send_json_error(stream: &mut TcpStream, status: &str, message: &str) -> Result<()> {
-    let err_body = format!(
-        "{{\"error\": \"{}\"}}",
-        crate::utils::escape_json_str(message)
-    );
-    send_http_response(stream, status, "application/json", &err_body)
+    send_json_value(stream, status, &serde_json::json!({ "error": message }))
 }
 
 fn send_http_response(
@@ -2436,21 +1975,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_auth_key() {
-        let headers = vec!["Authorization: Bearer my_token_123".to_string()];
-        assert_eq!(
-            extract_auth_key(&headers, "/api/rip"),
-            Some("my_token_123".to_string())
-        );
-
-        let empty_headers: Vec<String> = Vec::new();
-        assert_eq!(
-            extract_auth_key(&empty_headers, "/api/rip?api_key=query_token"),
-            Some("query_token".to_string())
-        );
-    }
-
-    #[test]
     fn test_parse_query_map() {
         let map = parse_query_map("/api/search?q=Aliens&api_key=secret");
         assert_eq!(map.get("q"), Some(&"Aliens".to_string()));
@@ -2463,7 +1987,7 @@ mod tests {
         let json_body = format!(
             "{{\"{}\": \"{}\"}}",
             "status",
-            crate::utils::escape_json_str("success")
+            crate::infrastructure::system::http::escape_json_str("success")
         );
         assert_eq!(json_body, "{\"status\": \"success\"}");
     }
@@ -2477,7 +2001,7 @@ mod tests {
         let json_msg = format!(
             "{{\"success\": {}, \"message\": \"{}\"}}",
             false,
-            crate::utils::escape_json_str("Error occurred")
+            crate::infrastructure::system::http::escape_json_str("Error occurred")
         );
         assert_eq!(
             json_msg,
@@ -2488,7 +2012,7 @@ mod tests {
     #[test]
     fn test_snapshot_metrics() {
         let metrics = snapshot_metrics();
-        assert_eq!(metrics.queued_jobs, crate::queue::list_jobs().len());
+        assert_eq!(metrics.queued_jobs, crate::infrastructure::storage::job_queue::list_jobs().len());
 
         let json = format_metrics_json(&metrics);
         assert!(json.contains("completed_rips"));
@@ -2539,14 +2063,14 @@ mod tests {
             "out.mp4",
             "Success",
         );
-        let _ = crate::history::save_history(&[rec], Some(&hist_file));
-        let loaded = crate::history::load_history(Some(&hist_file));
+        let _ = crate::infrastructure::storage::save_history(&[rec], Some(&hist_file));
+        let loaded = crate::infrastructure::storage::load_history(Some(&hist_file));
         assert_eq!(loaded.len(), 1);
 
-        let clear_res = crate::history::clear_history(Some(&hist_file));
+        let clear_res = crate::infrastructure::storage::clear_history(Some(&hist_file));
         assert!(clear_res.is_ok());
 
-        let after_clear = crate::history::load_history(Some(&hist_file));
+        let after_clear = crate::infrastructure::storage::load_history(Some(&hist_file));
         assert_eq!(after_clear.len(), 0);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -2883,17 +2407,8 @@ mod tests {
     }
 
     #[test]
-    fn test_api_traits_and_appliance_status_updates() {
+    fn test_api_appliance_status_updates() {
         let _lock = TEST_API_LOCK.lock().unwrap();
-        let status_ep = DefaultApiStatusEndpoint;
-        let _ = status_ep.query_status();
-
-        let drives_ep = DefaultApiDrivesEndpoint;
-        let _ = drives_ep.query_drives();
-
-        let diag = DefaultDriveDiagnosticProvider;
-        let _ = diag.detect_drives();
-        let _ = diag.benchmark("D:\\");
 
         update_appliance_status("Active", "THE_DISC", "The Movie", 75.0, "30", "1.8x");
         set_disc_detected("THE_DISC");

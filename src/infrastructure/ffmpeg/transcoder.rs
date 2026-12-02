@@ -119,7 +119,7 @@ impl Transcoder for FfmpegTranscoder {
             observer,
             "FFmpeg transcoding",
             move |tx| {
-                crate::ffmpeg::run_ffmpeg_with_channel(
+                crate::infrastructure::ffmpeg::process_runner::run_ffmpeg_process(
                     &args,
                     &source_dvd,
                     &output_path,

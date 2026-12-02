@@ -2,12 +2,17 @@
 
 use eframe::egui;
 
-/// Renders a standardized drive input text box alongside an auto-detecting ComboBox.
-pub fn render_drive_selector(ui: &mut egui::Ui, id_salt: &str, input_drive: &mut String) {
+/// Renders a standardized drive input text box alongside a ComboBox populated from `detected_drives`
+/// (avoiding OS drive enumeration on every UI frame).
+pub fn render_drive_selector_with_drives(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    input_drive: &mut String,
+    detected_drives: &[String],
+) {
     ui.label("Drive:");
     ui.text_edit_singleline(input_drive);
 
-    let detected = crate::dvd::detect_dvd_drives();
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(if input_drive.is_empty() {
             "auto"
@@ -16,10 +21,16 @@ pub fn render_drive_selector(ui: &mut egui::Ui, id_salt: &str, input_drive: &mut
         })
         .show_ui(ui, |ui| {
             ui.selectable_value(input_drive, "auto".to_string(), "⚡ Auto-Detect");
-            for d in detected {
+            for d in detected_drives {
                 ui.selectable_value(input_drive, d.clone(), format!("💿 {}", d));
             }
         });
+}
+
+/// Renders a standardized drive input text box alongside an auto-detecting ComboBox.
+pub fn render_drive_selector(ui: &mut egui::Ui, id_salt: &str, input_drive: &mut String) {
+    let detected = crate::infrastructure::optical::detect_dvd_drives();
+    render_drive_selector_with_drives(ui, id_salt, input_drive, &detected);
 }
 
 #[cfg(test)]

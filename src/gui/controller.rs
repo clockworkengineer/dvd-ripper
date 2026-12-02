@@ -8,12 +8,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
 use crate::AppContainer;
+use crate::application::execute_rip_plan::{ExecuteRipPlanUseCase, RipPlanRequest};
 use crate::cli::{Args, EncodingOptions};
 use crate::domain::entities::disc::TvEpisodeInfo;
-use crate::domain::entities::job::RipRecord;
-use crate::ffmpeg::{
-    ProgressEvent, detect_tv_episodes, resolve_output_path, resolve_tv_output_path_with_title,
-};
+use crate::domain::entities::job::{ProgressEvent, RipRecord};
+use crate::infrastructure::ffmpeg::detect_tv_episodes;
 
 /// Specification parameters required to start a background ripping process.
 #[derive(Debug, Clone)]
@@ -41,6 +40,36 @@ pub struct RipTaskSpecification {
     pub poster_bytes: Option<Vec<u8>>,
     pub encoding_options: EncodingOptions,
     pub no_eject: bool,
+    pub nfo: bool,
+}
+
+/// Extracts a preview JPEG frame for `title_num` and emits [`ProgressEvent::TitleThumbnailReady`].
+fn extract_and_emit_thumbnail(
+    container: &AppContainer,
+    tx: &Sender<ProgressEvent>,
+    dvd_path: &Path,
+    title_num: u32,
+    prefix: &str,
+    log_on_failure: bool,
+) {
+    let temp_thumb =
+        crate::infrastructure::storage::TempResource::new(&format!("{}_{}", prefix, title_num), "jpg");
+    if container
+        .thumbnail_extractor
+        .extract_thumbnail(dvd_path, title_num, 120.0, temp_thumb.path())
+        .is_ok()
+        && let Ok(bytes) = std::fs::read(temp_thumb.path())
+    {
+        let _ = tx.send(ProgressEvent::TitleThumbnailReady {
+            title_num,
+            image_bytes: bytes,
+        });
+    } else if log_on_failure {
+        let _ = tx.send(ProgressEvent::Log(format!(
+            "Thumbnail snapshot extraction failed for Title #{}",
+            title_num
+        )));
+    }
 }
 
 /// Probes the optical drive format, AACS encryption state, and volume label, emitting
@@ -50,9 +79,9 @@ fn probe_and_emit_disc_format(
     container: &AppContainer,
     dvd_path: &Path,
     read_label_when_absent: bool,
-) -> (crate::dvd::OpticalDiscFormat, bool, Option<String>) {
-    let format = crate::dvd::detect_optical_disc_format(dvd_path);
-    let is_encrypted = format.is_bluray() && crate::dvd::detect_bluray_aacs(dvd_path);
+) -> (crate::domain::entities::disc::OpticalDiscFormat, bool, Option<String>) {
+    let format = crate::infrastructure::optical::detect_optical_disc_format(dvd_path);
+    let is_encrypted = format.is_bluray() && crate::infrastructure::optical::detect_bluray_aacs(dvd_path);
     let volume_label = if read_label_when_absent || format.is_present() {
         container.disc_inspector.read_volume_label(dvd_path)
     } else {
@@ -87,7 +116,6 @@ pub struct GuiApplicationController {
     event_tx: Sender<ProgressEvent>,
     event_rx: Receiver<ProgressEvent>,
     cancel_flag: Option<Arc<AtomicBool>>,
-    cancel_tx: Option<Sender<()>>,
     format_probe_in_flight: Arc<AtomicBool>,
 }
 
@@ -100,7 +128,6 @@ impl GuiApplicationController {
             event_tx,
             event_rx,
             cancel_flag: None,
-            cancel_tx: None,
             format_probe_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -121,7 +148,7 @@ impl GuiApplicationController {
         let in_flight = self.format_probe_in_flight.clone();
 
         thread::spawn(move || {
-            let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
             let _ = probe_and_emit_disc_format(&tx, &container, &dvd_path, false);
             in_flight.store(false, Ordering::SeqCst);
         });
@@ -146,9 +173,6 @@ impl GuiApplicationController {
     pub fn cancel(&mut self) {
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(tx) = &self.cancel_tx {
-            let _ = tx.send(());
         }
         let _ = self.event_tx.send(ProgressEvent::Error(
             "Ripping process cancelled by user.".to_string(),
@@ -202,7 +226,7 @@ impl GuiApplicationController {
         let container = self.container.clone();
 
         thread::spawn(move || {
-            let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
             let (disc_format, is_encrypted, volume_label) =
                 probe_and_emit_disc_format(&tx, &container, &dvd_path, true);
             if disc_format.is_present() {
@@ -215,7 +239,7 @@ impl GuiApplicationController {
                 )));
             }
 
-            let (best_title, best_dur) = crate::ffmpeg::detect_best_title_info("", &dvd_path, None);
+            let (best_title, best_dur) = crate::infrastructure::ffmpeg::detect_best_title_info("", &dvd_path, None);
             if best_title > 0 {
                 let _ = tx.send(ProgressEvent::DetectedTitle {
                     title_num: best_title,
@@ -227,21 +251,14 @@ impl GuiApplicationController {
                 let _ = tx.send(ProgressEvent::TitleStreamsProbed(stream_details));
 
                 if !disc_format.is_bluray() {
-                    let temp_thumb = crate::infrastructure::storage::TempResource::new(
-                        &format!("dvd_thumb_title_{}", best_title),
-                        "jpg",
+                    extract_and_emit_thumbnail(
+                        &container,
+                        &tx,
+                        &dvd_path,
+                        best_title,
+                        "dvd_thumb_title",
+                        false,
                     );
-                    if container
-                        .thumbnail_extractor
-                        .extract_thumbnail(&dvd_path, best_title, 120.0, temp_thumb.path())
-                        .is_ok()
-                        && let Ok(bytes) = std::fs::read(temp_thumb.path())
-                    {
-                        let _ = tx.send(ProgressEvent::TitleThumbnailReady {
-                            title_num: best_title,
-                            image_bytes: bytes,
-                        });
-                    }
                 }
             }
 
@@ -259,7 +276,7 @@ impl GuiApplicationController {
 
             let search_term = query_override.or_else(|| {
                 volume_label.as_ref().map(|l| {
-                    crate::utils::normalize_volume_label_title(&crate::dvd::clean_volume_label(l))
+                    crate::domain::naming::normalize_volume_label_title(&crate::infrastructure::optical::clean_volume_label(l))
                 })
             });
 
@@ -268,15 +285,15 @@ impl GuiApplicationController {
                     "Searching metadata for '{}'...",
                     term
                 )));
-                let candidates = crate::imdb::fetch_search_candidates(&term);
+                let candidates = crate::infrastructure::metadata::fetch_search_candidates(&term);
                 if candidates.len() > 1 {
                     let _ = tx.send(ProgressEvent::SearchResults(candidates));
-                } else if let Ok(meta) = crate::imdb::lookup_film_details(&term) {
+                } else if let Ok(meta) = crate::infrastructure::metadata::lookup_film_details(&term) {
                     let fp = container.disc_inspector.compute_fingerprint(&dvd_path);
                     let cache = crate::infrastructure::metadata::DiskFingerprintCache::new();
                     let detected_season = volume_label
                         .as_ref()
-                        .and_then(|vl| crate::utils::extract_season_from_string(vl));
+                        .and_then(|vl| crate::domain::naming::extract_season_from_string(vl));
                     let entry = crate::infrastructure::metadata::CachedDiscEntry {
                         fingerprint: fp,
                         volume_label,
@@ -293,17 +310,14 @@ impl GuiApplicationController {
                     let _ = cache.save_entry(&entry);
                     let _ = tx.send(ProgressEvent::Metadata(meta));
                 } else {
-                    let _ = tx.send(ProgressEvent::Log(format!(
-                        "No metadata found for '{}'.",
-                        term
-                    )));
-                    let _ = tx.send(ProgressEvent::Log("META_FAIL".to_string()));
+                    let msg = format!("No metadata found for '{}'.", term);
+                    let _ = tx.send(ProgressEvent::Log(msg.clone()));
+                    let _ = tx.send(ProgressEvent::DetectionFailed(msg));
                 }
             } else {
-                let _ = tx.send(ProgressEvent::Log(
-                    "No DVD disc detected or volume label is empty. Insert a disc or enter title manually.".to_string(),
-                ));
-                let _ = tx.send(ProgressEvent::Log("META_FAIL".to_string()));
+                let msg = "No DVD disc detected or volume label is empty. Insert a disc or enter title manually.".to_string();
+                let _ = tx.send(ProgressEvent::Log(msg.clone()));
+                let _ = tx.send(ProgressEvent::DetectionFailed(msg));
             }
         });
     }
@@ -314,13 +328,12 @@ impl GuiApplicationController {
         let tx = self.event_tx.clone();
 
         thread::spawn(move || {
-            if let Some(meta) = crate::imdb::lookup_omdb_by_id(&id) {
+            if let Some(meta) = crate::infrastructure::metadata::lookup_omdb_by_id(&id) {
                 let _ = tx.send(ProgressEvent::Metadata(meta));
             } else {
-                let _ = tx.send(ProgressEvent::Log(
-                    "Failed to load details for selected title.".to_string(),
-                ));
-                let _ = tx.send(ProgressEvent::Log("META_FAIL".to_string()));
+                let msg = "Failed to load details for selected title.".to_string();
+                let _ = tx.send(ProgressEvent::Log(msg.clone()));
+                let _ = tx.send(ProgressEvent::DetectionFailed(msg));
             }
         });
     }
@@ -333,7 +346,7 @@ impl GuiApplicationController {
         let container = self.container.clone();
 
         thread::spawn(move || {
-            let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
             let (disc_format, _, _) = probe_and_emit_disc_format(&tx, &container, &dvd_path, true);
             let _ = tx.send(ProgressEvent::Log(format!(
                 "Scanning {} in '{}' for TV episode titles...",
@@ -393,27 +406,34 @@ impl GuiApplicationController {
         let container = self.container.clone();
 
         thread::spawn(move || {
-            let dvd_path = crate::dvd::normalize_dvd_path(&drive);
-            let temp_thumb = crate::infrastructure::storage::TempResource::new(
-                &format!("dvd_preview_thumb_title_{}", title_num),
-                "jpg",
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
+            extract_and_emit_thumbnail(
+                &container,
+                &tx,
+                &dvd_path,
+                title_num,
+                "dvd_preview_thumb_title",
+                true,
             );
-            if container
-                .thumbnail_extractor
-                .extract_thumbnail(&dvd_path, title_num, 120.0, temp_thumb.path())
-                .is_ok()
-                && let Ok(bytes) = std::fs::read(temp_thumb.path())
-            {
-                let _ = tx.send(ProgressEvent::TitleThumbnailReady {
-                    title_num,
-                    image_bytes: bytes,
-                });
-            } else {
-                let _ = tx.send(ProgressEvent::Log(format!(
-                    "Thumbnail snapshot extraction failed for Title #{}",
-                    title_num
-                )));
-            }
+        });
+    }
+
+    /// Probes optimal CRF for 98% SSIM perceptual quality asynchronously (off the UI thread).
+    pub fn start_auto_crf(&self, drive: &str, title_num: u32, codec: &str) {
+        let drive = drive.to_string();
+        let codec = codec.to_string();
+        let tx = self.event_tx.clone();
+        let container = self.container.clone();
+
+        thread::spawn(move || {
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
+            let (crf, mean_ssim) = container.video_analyzer.predict_optimal_crf(
+                &dvd_path,
+                title_num.max(1),
+                &codec,
+                0.98,
+            );
+            let _ = tx.send(ProgressEvent::AutoCrfReady { crf, mean_ssim });
         });
     }
 
@@ -423,14 +443,14 @@ impl GuiApplicationController {
         let tx = self.event_tx.clone();
 
         thread::spawn(move || {
-            let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
             let out_preview = std::env::temp_dir()
                 .join(format!("dvd_ripper_preview_title_{}.mp4", title_num.max(1)));
             let _ = tx.send(ProgressEvent::Log(format!(
                 "Generating 10-second live preview sample for Title #{}...",
                 title_num.max(1)
             )));
-            match crate::ffmpeg::generate_preview_clip(
+            match crate::infrastructure::ffmpeg::generate_preview_clip(
                 &args,
                 &dvd_path,
                 title_num.max(1),
@@ -457,7 +477,7 @@ impl GuiApplicationController {
         let container = self.container.clone();
 
         thread::spawn(move || {
-            let dvd_path = crate::dvd::normalize_dvd_path(&drive);
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
             let _ = tx.send(ProgressEvent::Log(format!(
                 "Starting 10-second optical benchmark on '{}'...",
                 dvd_path.display()
@@ -467,8 +487,9 @@ impl GuiApplicationController {
                     let _ = tx.send(ProgressEvent::BenchmarkFinished(report));
                 }
                 Err(e) => {
-                    let _ = tx.send(ProgressEvent::Log(format!("Benchmark failed: {}", e)));
-                    let _ = tx.send(ProgressEvent::Log("BENCH_FAIL".to_string()));
+                    let msg = format!("Benchmark failed: {}", e);
+                    let _ = tx.send(ProgressEvent::Log(msg.clone()));
+                    let _ = tx.send(ProgressEvent::BenchmarkFailed(msg));
                 }
             }
         });
@@ -479,14 +500,11 @@ impl GuiApplicationController {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel_flag.clone());
 
-        let (cancel_tx, _cancel_rx) = channel();
-        self.cancel_tx = Some(cancel_tx);
-
         let tx = self.event_tx.clone();
         let container = self.container.clone();
 
         thread::spawn(move || {
-            let dvd_path = crate::dvd::normalize_dvd_path(&spec.drive);
+            let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&spec.drive);
             let mut base_args = Args {
                 input: spec.drive.clone(),
                 out_dir: spec.out_dir.clone(),
@@ -499,6 +517,13 @@ impl GuiApplicationController {
                 transcode: spec.transcode,
                 preset: spec.preset.clone(),
                 no_eject: spec.no_eject,
+                nfo: spec.nfo,
+                iso: spec.is_iso,
+                tv: spec.is_tv,
+                all_episodes: spec.all_episodes,
+                season: spec.season,
+                start_episode: spec.start_episode,
+                title: spec.title_number.max(1),
                 ..Default::default()
             };
             base_args.apply_encoding_options(spec.encoding_options.clone());
@@ -521,12 +546,9 @@ impl GuiApplicationController {
                 &spec.handbrake_path,
             );
             let registry = crate::infrastructure::engines::TranscoderRegistry::default();
-            let disc_format = crate::dvd::detect_optical_disc_format(&dvd_path);
-            let is_encrypted = if disc_format.is_bluray() {
-                crate::dvd::detect_bluray_aacs(&dvd_path)
-            } else {
-                false
-            };
+            let disc_format = crate::infrastructure::optical::detect_optical_disc_format(&dvd_path);
+            let is_encrypted = disc_format.is_bluray()
+                && crate::infrastructure::optical::detect_bluray_aacs(&dvd_path);
 
             if !spec.is_iso
                 && !spec.engine.eq_ignore_ascii_case("auto")
@@ -574,329 +596,45 @@ impl GuiApplicationController {
                         }
                     }
                 };
-            let single_title_uc = crate::application::rip_single_title::RipSingleTitleUseCase::new(
-                task_transcoder.clone(),
-                container.notifier.clone(),
-                container.disk_guard.clone(),
-                container.history_repo.clone(),
-            );
-            let tv_batch_uc = crate::application::rip_tv_batch::RipTvBatchUseCase::new(
-                task_transcoder,
-                container.notifier.clone(),
-                container.disk_guard.clone(),
-                container.history_repo.clone(),
-            )
-            .with_ports(
-                container.tv_metadata_provider.clone(),
-                container.stream_prober.clone(),
-                container.boxset_repo.clone(),
-            );
 
-            let mut rip_history_records: Vec<(String, String, PathBuf, f64)> = Vec::new();
-            let mut last_output_file: Option<PathBuf> = None;
-
-            if spec.is_iso {
-                let _ = tx.send(ProgressEvent::Log(
-                    "Starting bit-for-bit ISO Disc Image Backup...".to_string(),
-                ));
-                let absolute_output = match resolve_output_path(
-                    &base_args,
-                    spec.film_name.as_deref(),
-                    spec.film_year,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                        return;
-                    }
-                };
-
-                let observer = super::state::GuiProgressObserver { tx: tx.clone() };
-                let mut req_builder = crate::application::dump_iso::DumpIsoRequest::builder(
-                    &dvd_path,
-                    &absolute_output,
-                )
-                .min_free_gb(spec.encoding_options.min_free_gb);
-                if let Some(ref title) = spec.film_name {
-                    req_builder = req_builder.display_title(title);
-                }
-                let request = match req_builder.build() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                        return;
-                    }
-                };
-
-                match container.dump_iso_use_case().execute(
-                    &request,
-                    Some(&observer),
-                    Some(cancel_flag.clone()),
-                ) {
-                    Ok(_) => {
-                        let _ = tx.send(ProgressEvent::Log(
-                            "ISO dump completed successfully!".to_string(),
-                        ));
-                        let title = spec
-                            .film_name
-                            .clone()
-                            .unwrap_or_else(|| "DVD ISO Backup".to_string());
-                        rip_history_records.push((
-                            title,
-                            "ISO Backup".to_string(),
-                            absolute_output.clone(),
-                            0.0,
-                        ));
-                        last_output_file = Some(absolute_output);
-                    }
-                    Err(e) => {
-                        send_rip_failure(&tx, &cancel_flag, e);
-                        return;
-                    }
-                }
-            } else if spec.is_tv {
-                let show_name = spec.film_name.as_deref().unwrap_or("TV Show");
-                if spec.all_episodes {
-                    let _ = tx.send(ProgressEvent::Log(format!(
-                        "Batch ripping {} TV episodes for '{}'...",
-                        spec.detected_episodes.len(),
-                        show_name
-                    )));
-                    let ext = if spec.encoding_options.mkv
-                        || spec.engine.eq_ignore_ascii_case("makemkv")
-                    {
-                        "mkv"
-                    } else {
-                        "mp4"
-                    };
-                    let mut req_builder =
-                        crate::application::rip_tv_batch::RipTvBatchRequest::builder(
-                            &dvd_path,
-                            show_name,
-                            &spec.out_dir,
-                        )
-                        .tv_dir(&spec.tv_dir)
-                        .season(spec.season)
-                        .start_episode(spec.start_episode)
-                        .episodes(spec.detected_episodes.clone())
-                        .min_free_gb(spec.encoding_options.min_free_gb)
-                        .file_extension(ext)
-                        .lookup_episode_titles(true)
-                        .track_boxset(base_args.auto_boxset);
-
-                    if let Some(year) = spec.film_year {
-                        req_builder = req_builder.metadata(crate::domain::FilmMetadata {
-                            title: show_name.to_string(),
-                            year: Some(year),
-                            is_series: true,
-                            ..Default::default()
-                        });
-                    }
-
-                    let request = match req_builder.build() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                            return;
-                        }
-                    };
-
-                    let observer = super::state::GuiProgressObserver { tx: tx.clone() };
-                    match tv_batch_uc.execute(&request, Some(&observer), Some(cancel_flag.clone()))
-                    {
-                        Ok(count) => {
-                            let _ = tx.send(ProgressEvent::Log(format!(
-                                "Batch rip complete: {} episodes ripped.",
-                                count
-                            )));
-                            for ep in &spec.detected_episodes {
-                                if let Ok(ep_path) = resolve_tv_output_path_with_title(
-                                    &base_args,
-                                    Some(show_name),
-                                    spec.film_year,
-                                    spec.season,
-                                    ep.episode_num,
-                                    None,
-                                ) {
-                                    rip_history_records.push((
-                                        ep.formatted_name.clone(),
-                                        "TV Series".to_string(),
-                                        ep_path.clone(),
-                                        ep.duration_secs,
-                                    ));
-                                    last_output_file = Some(ep_path);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            send_rip_failure(&tx, &cancel_flag, e);
-                            return;
-                        }
-                    }
-                } else {
-                    let ep_num = if spec.start_episode > 0 {
-                        spec.start_episode
-                    } else {
-                        1
-                    };
-                    let ep_title = container
-                        .tv_metadata_provider
-                        .find_episode_title(show_name, spec.season, ep_num)
-                        .ok()
-                        .flatten();
-                    let absolute_output = match resolve_tv_output_path_with_title(
-                        &base_args,
-                        Some(show_name),
-                        spec.film_year,
-                        spec.season,
-                        ep_num,
-                        ep_title.as_deref(),
-                    ) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                            return;
-                        }
-                    };
-
-                    let formatted_title = crate::utils::format_episode_name_with_title(
-                        show_name,
-                        spec.season,
-                        ep_num,
-                        ep_title.as_deref(),
-                    );
-                    let mut req_builder =
-                        crate::application::rip_single_title::RipSingleTitleRequest::builder(
-                            &dvd_path,
-                            if spec.title_number == 0 {
-                                1
-                            } else {
-                                spec.title_number
-                            },
-                            &absolute_output,
-                        )
-                        .display_title(&formatted_title)
-                        .min_free_gb(spec.encoding_options.min_free_gb);
-                    if let Some(dur) = spec.expected_runtime_secs {
-                        req_builder = req_builder.expected_duration(dur);
-                    }
-                    let request = match req_builder.build() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                            return;
-                        }
-                    };
-
-                    let observer = super::state::GuiProgressObserver { tx: tx.clone() };
-                    match single_title_uc.execute(
-                        &request,
-                        Some(&observer),
-                        Some(cancel_flag.clone()),
-                    ) {
-                        Ok(_) => {
-                            rip_history_records.push((
-                                formatted_title,
-                                "TV Series".to_string(),
-                                absolute_output.clone(),
-                                spec.expected_runtime_secs.unwrap_or(0.0),
-                            ));
-                            last_output_file = Some(absolute_output);
-                        }
-                        Err(e) => {
-                            send_rip_failure(&tx, &cancel_flag, e);
-                            return;
-                        }
-                    }
-                }
-            } else {
-                let absolute_output = match resolve_output_path(
-                    &base_args,
-                    spec.film_name.as_deref(),
-                    spec.film_year,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                        return;
-                    }
-                };
-
-                let display_title = spec
-                    .film_name
-                    .clone()
-                    .unwrap_or_else(|| "Unknown DVD Title".to_string());
-                let mut req_builder =
-                    crate::application::rip_single_title::RipSingleTitleRequest::builder(
-                        &dvd_path,
-                        if spec.title_number == 0 {
-                            1
-                        } else {
-                            spec.title_number
-                        },
-                        &absolute_output,
-                    )
-                    .display_title(&display_title)
-                    .min_free_gb(spec.encoding_options.min_free_gb);
-                if let Some(dur) = spec.expected_runtime_secs {
-                    req_builder = req_builder.expected_duration(dur);
-                }
-                let request = match req_builder.build() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx.send(ProgressEvent::Error(e.to_string()));
-                        return;
-                    }
-                };
-
-                let observer = super::state::GuiProgressObserver { tx: tx.clone() };
-                match single_title_uc.execute(&request, Some(&observer), Some(cancel_flag.clone()))
-                {
-                    Ok(_) => {
-                        rip_history_records.push((
-                            display_title,
-                            "Movie".to_string(),
-                            absolute_output.clone(),
-                            spec.expected_runtime_secs.unwrap_or(0.0),
-                        ));
-                        last_output_file = Some(absolute_output);
-                    }
-                    Err(e) => {
-                        send_rip_failure(&tx, &cancel_flag, e);
-                        return;
-                    }
-                }
-            }
-
-            // Record history and run post-processing
-            for (title, media_type, path, dur) in rip_history_records {
-                let mut rec =
-                    RipRecord::new(&title, &media_type, &path.to_string_lossy(), "Success");
-                if dur > 0.0 {
-                    rec.duration_secs = Some(dur);
-                }
-                let _ = container.history_repo.append_record(&rec, None);
-            }
-
-            let post_title = spec.film_name.unwrap_or_else(|| "DVD Rip".to_string());
-            let post_context = base_args.to_post_process_context(
-                last_output_file.clone(),
-                &post_title,
-                spec.film_year,
+            let observer = super::state::GuiProgressObserver { tx: tx.clone() };
+            let plan_request = RipPlanRequest {
+                args: base_args,
                 dvd_path,
-                spec.poster_bytes,
-            );
-            let _ = container.post_processor.process(&post_context);
+                title_name: spec.film_name,
+                title_year: spec.film_year,
+                volume_label: None,
+                expected_runtime_secs: spec.expected_runtime_secs,
+                poster_bytes: spec.poster_bytes,
+                detected_episodes: spec.detected_episodes,
+                tv_batch_extension_override: None,
+                run_post_processor: true,
+                run_ocr_sidecar: true,
+            };
 
-            if let Some(saved_path) = last_output_file {
-                let _ = tx.send(ProgressEvent::Success(saved_path));
-            } else {
-                let fallback = if spec.is_tv {
-                    crate::domain::naming::resolve_tv_root_custom(&spec.out_dir, &spec.tv_dir)
-                } else {
-                    crate::domain::naming::resolve_films_root_custom(&spec.out_dir, &spec.films_dir)
-                };
-                let _ = tx.send(ProgressEvent::Success(fallback));
+            let plan_uc = ExecuteRipPlanUseCase::new(container)
+                .with_transcoder_override(task_transcoder);
+
+            match plan_uc.execute(&plan_request, Some(&observer), Some(cancel_flag.clone())) {
+                Ok(outcome) => {
+                    let saved_path = outcome.last_output_file.unwrap_or_else(|| {
+                        if spec.is_tv {
+                            crate::domain::naming::resolve_tv_root_custom(
+                                &spec.out_dir,
+                                &spec.tv_dir,
+                            )
+                        } else {
+                            crate::domain::naming::resolve_films_root_custom(
+                                &spec.out_dir,
+                                &spec.films_dir,
+                            )
+                        }
+                    });
+                    let _ = tx.send(ProgressEvent::Success(saved_path));
+                }
+                Err(e) => {
+                    send_rip_failure(&tx, &cancel_flag, e);
+                }
             }
         });
     }
@@ -905,6 +643,35 @@ impl GuiApplicationController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_spec(drive: &str, engine: &str) -> RipTaskSpecification {
+        RipTaskSpecification {
+            drive: drive.to_string(),
+            out_dir: "C:\\Out".to_string(),
+            films_dir: "Films".to_string(),
+            tv_dir: "TV".to_string(),
+            is_iso: false,
+            is_tv: false,
+            all_episodes: false,
+            transcode: true,
+            film_name: Some("The Matrix".to_string()),
+            film_year: Some(1999),
+            season: 1,
+            start_episode: 1,
+            title_number: 1,
+            preset: "fast".to_string(),
+            engine: engine.to_string(),
+            handbrake_path: "HandBrakeCLI".to_string(),
+            makemkv_path: "makemkvcon".to_string(),
+            ffmpeg_path: "ffmpeg".to_string(),
+            expected_runtime_secs: None,
+            detected_episodes: Vec::new(),
+            poster_bytes: None,
+            encoding_options: crate::cli::EncodingOptions::default(),
+            no_eject: false,
+            nfo: false,
+        }
+    }
 
     #[test]
     fn test_gui_controller_lifecycle_and_channel() {
@@ -935,31 +702,9 @@ mod tests {
 
     #[test]
     fn test_rip_task_specification_clone_and_debug() {
-        let spec = RipTaskSpecification {
-            drive: "D:\\".to_string(),
-            out_dir: "C:\\Out".to_string(),
-            films_dir: "Films".to_string(),
-            tv_dir: "TV".to_string(),
-            is_iso: false,
-            is_tv: false,
-            all_episodes: false,
-            transcode: true,
-            film_name: Some("The Matrix".to_string()),
-            film_year: Some(1999),
-            season: 1,
-            start_episode: 1,
-            title_number: 1,
-            preset: "slow".to_string(),
-            engine: "auto".to_string(),
-            handbrake_path: "HandBrakeCLI".to_string(),
-            makemkv_path: "makemkvcon".to_string(),
-            ffmpeg_path: "ffmpeg".to_string(),
-            expected_runtime_secs: Some(8160.0),
-            detected_episodes: Vec::new(),
-            poster_bytes: None,
-            encoding_options: crate::cli::EncodingOptions::default(),
-            no_eject: false,
-        };
+        let mut spec = sample_spec("D:\\", "auto");
+        spec.preset = "slow".to_string();
+        spec.expected_runtime_secs = Some(8160.0);
 
         let cloned = spec.clone();
         assert_eq!(spec.drive, cloned.drive);
@@ -989,31 +734,11 @@ mod tests {
         let container = Arc::new(AppContainer::build_production("ffmpeg"));
         let mut controller = GuiApplicationController::new(container);
 
-        let spec = RipTaskSpecification {
-            drive: "Z:\\NonExistentDrive".to_string(),
-            out_dir: "C:\\Out".to_string(),
-            films_dir: "Films".to_string(),
-            tv_dir: "TV".to_string(),
-            is_iso: true,
-            is_tv: false,
-            all_episodes: false,
-            transcode: false,
-            film_name: Some("Test ISO".to_string()),
-            film_year: None,
-            season: 1,
-            start_episode: 1,
-            title_number: 1,
-            preset: "slow".to_string(),
-            engine: "auto".to_string(),
-            handbrake_path: "HandBrakeCLI".to_string(),
-            makemkv_path: "makemkvcon".to_string(),
-            ffmpeg_path: "ffmpeg".to_string(),
-            expected_runtime_secs: None,
-            detected_episodes: Vec::new(),
-            poster_bytes: None,
-            encoding_options: crate::cli::EncodingOptions::default(),
-            no_eject: false,
-        };
+        let mut spec = sample_spec("Z:\\NonExistentDrive", "auto");
+        spec.is_iso = true;
+        spec.transcode = false;
+        spec.film_name = Some("Test ISO".to_string());
+        spec.film_year = None;
 
         controller.start_ripping(spec);
 
@@ -1027,92 +752,32 @@ mod tests {
         let mut controller = GuiApplicationController::new(container);
 
         // 1. Movie rip with HandBrake engine
-        let spec_hb = RipTaskSpecification {
-            drive: "Z:\\NonExistentDrive".to_string(),
-            out_dir: "C:\\Out".to_string(),
-            films_dir: "Films".to_string(),
-            tv_dir: "TV".to_string(),
-            is_iso: false,
-            is_tv: false,
-            all_episodes: false,
-            transcode: true,
-            film_name: Some("HandBrake Movie".to_string()),
-            film_year: Some(2020),
-            season: 1,
-            start_episode: 1,
-            title_number: 1,
-            preset: "fast".to_string(),
-            engine: "handbrake".to_string(),
-            handbrake_path: "HandBrakeCLI".to_string(),
-            makemkv_path: "makemkvcon".to_string(),
-            ffmpeg_path: "ffmpeg".to_string(),
-            expected_runtime_secs: Some(3600.0),
-            detected_episodes: Vec::new(),
-            poster_bytes: None,
-            encoding_options: crate::cli::EncodingOptions::default(),
-            no_eject: false,
-        };
+        let mut spec_hb = sample_spec("Z:\\NonExistentDrive", "handbrake");
+        spec_hb.film_name = Some("HandBrake Movie".to_string());
+        spec_hb.film_year = Some(2020);
+        spec_hb.expected_runtime_secs = Some(3600.0);
         controller.start_ripping(spec_hb);
 
         // 2. TV rip with MakeMKV engine
-        let spec_mmkv = RipTaskSpecification {
-            drive: "Z:\\NonExistentDrive".to_string(),
-            out_dir: "C:\\Out".to_string(),
-            films_dir: "Films".to_string(),
-            tv_dir: "TV".to_string(),
-            is_iso: false,
-            is_tv: true,
-            all_episodes: true,
-            transcode: false,
-            film_name: Some("Show Name".to_string()),
-            film_year: None,
-            season: 1,
-            start_episode: 1,
-            title_number: 1,
-            preset: "fast".to_string(),
-            engine: "makemkv".to_string(),
-            handbrake_path: "HandBrakeCLI".to_string(),
-            makemkv_path: "makemkvcon".to_string(),
-            ffmpeg_path: "ffmpeg".to_string(),
-            expected_runtime_secs: None,
-            detected_episodes: vec![crate::domain::entities::disc::TvEpisodeInfo {
-                title_num: 1,
-                episode_num: 1,
-                duration_secs: 2700.0,
-                formatted_name: "Pilot".to_string(),
-            }],
-            poster_bytes: None,
-            encoding_options: crate::cli::EncodingOptions::default(),
-            no_eject: false,
-        };
+        let mut spec_mmkv = sample_spec("Z:\\NonExistentDrive", "makemkv");
+        spec_mmkv.is_tv = true;
+        spec_mmkv.all_episodes = true;
+        spec_mmkv.transcode = false;
+        spec_mmkv.film_name = Some("Show Name".to_string());
+        spec_mmkv.film_year = None;
+        spec_mmkv.detected_episodes = vec![crate::domain::entities::disc::TvEpisodeInfo {
+            title_num: 1,
+            episode_num: 1,
+            duration_secs: 2700.0,
+            formatted_name: "Pilot".to_string(),
+        }];
         controller.start_ripping(spec_mmkv);
 
         // 3. Native IFO engine
-        let spec_native = RipTaskSpecification {
-            drive: "Z:\\NonExistentDrive".to_string(),
-            out_dir: "C:\\Out".to_string(),
-            films_dir: "Films".to_string(),
-            tv_dir: "TV".to_string(),
-            is_iso: false,
-            is_tv: false,
-            all_episodes: false,
-            transcode: false,
-            film_name: Some("Native Movie".to_string()),
-            film_year: None,
-            season: 1,
-            start_episode: 1,
-            title_number: 1,
-            preset: "fast".to_string(),
-            engine: "native".to_string(),
-            handbrake_path: "HandBrakeCLI".to_string(),
-            makemkv_path: "makemkvcon".to_string(),
-            ffmpeg_path: "ffmpeg".to_string(),
-            expected_runtime_secs: None,
-            detected_episodes: Vec::new(),
-            poster_bytes: None,
-            encoding_options: crate::cli::EncodingOptions::default(),
-            no_eject: false,
-        };
+        let mut spec_native = sample_spec("Z:\\NonExistentDrive", "native");
+        spec_native.transcode = false;
+        spec_native.film_name = Some("Native Movie".to_string());
+        spec_native.film_year = None;
         controller.start_ripping(spec_native);
 
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1131,7 +796,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (fmt, encrypted, _) =
             probe_and_emit_disc_format(&tx, &container, dvd_dir.path(), false);
-        assert_eq!(fmt, crate::dvd::OpticalDiscFormat::DvdVideo);
+        assert_eq!(fmt, crate::domain::entities::disc::OpticalDiscFormat::DvdVideo);
         assert!(!encrypted);
         match rx.try_recv().unwrap() {
             ProgressEvent::DiscFormatDetected {
@@ -1139,7 +804,7 @@ mod tests {
                 is_encrypted,
                 ..
             } => {
-                assert_eq!(format, crate::dvd::OpticalDiscFormat::DvdVideo);
+                assert_eq!(format, crate::domain::entities::disc::OpticalDiscFormat::DvdVideo);
                 assert!(!is_encrypted);
             }
             other => panic!("Unexpected event: {:?}", other),
@@ -1152,7 +817,7 @@ mod tests {
         let (tx2, rx2) = std::sync::mpsc::channel();
         let (fmt2, encrypted2, _) =
             probe_and_emit_disc_format(&tx2, &container, bd_dir.path(), false);
-        assert_eq!(fmt2, crate::dvd::OpticalDiscFormat::BluRay);
+        assert_eq!(fmt2, crate::domain::entities::disc::OpticalDiscFormat::BluRay);
         assert!(encrypted2);
         match rx2.try_recv().unwrap() {
             ProgressEvent::DiscFormatDetected {
@@ -1160,7 +825,7 @@ mod tests {
                 is_encrypted,
                 ..
             } => {
-                assert_eq!(format, crate::dvd::OpticalDiscFormat::BluRay);
+                assert_eq!(format, crate::domain::entities::disc::OpticalDiscFormat::BluRay);
                 assert!(is_encrypted);
             }
             other => panic!("Unexpected event: {:?}", other),

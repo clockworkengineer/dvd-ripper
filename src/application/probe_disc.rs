@@ -9,6 +9,7 @@ use crate::domain::heuristics::{
 };
 use crate::domain::ports::metadata::{DiscFingerprintRepository, MetadataProvider};
 use crate::domain::ports::optical_drive::OpticalDrive;
+use crate::infrastructure::system::sync::MutexExt;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -39,24 +40,17 @@ impl SessionDiscCache {
 
     /// Retrieves a cached probe result by disc fingerprint if present.
     pub fn get(&self, fingerprint: &str) -> Option<DiscProbeResult> {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(fingerprint)
-            .cloned()
+        self.cache.lock_recovered().get(fingerprint).cloned()
     }
 
     /// Stores a probe result in the session cache.
     pub fn insert(&self, fingerprint: String, result: DiscProbeResult) {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(fingerprint, result);
+        self.cache.lock_recovered().insert(fingerprint, result);
     }
 
     /// Clears all entries from the session cache.
     pub fn clear(&self) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.cache.lock_recovered().clear();
     }
 }
 
@@ -147,14 +141,14 @@ impl ProbeDiscUseCase {
         let cached_meta = if let Some(ref fp_repo) = self.fingerprint_repo {
             fp_repo.lookup_fingerprint(&fingerprint)
         } else {
-            crate::imdb::lookup_fingerprint_cache(&fingerprint)
+            crate::infrastructure::metadata::DiskFingerprintCache::new().lookup(&fingerprint)
         };
 
         // 2. Fall back to online metadata provider lookup if not in cache
         let metadata = cached_meta.or_else(|| {
             if let Some(ref provider) = self.metadata_provider {
                 if let Some(ref label) = volume_label {
-                    let clean_title = crate::utils::normalize_volume_label_title(label);
+                    let clean_title = crate::domain::naming::normalize_volume_label_title(label);
                     let fetched = provider
                         .get_details_by_title_and_year(&clean_title, None)
                         .ok()
@@ -223,28 +217,40 @@ impl ProbeDiscUseCase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::entities::disc::{DiscCopyProtectionReport, DvdTitleInfo};
+    use crate::domain::entities::disc::DvdTitleInfo;
     use crate::domain::heuristics::LongestTrackStrategy;
-    use crate::domain::ports::optical_drive::{
-        DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber, TrayOperator,
-    };
-    use std::path::Path;
 
-    struct DummyDrive;
-    impl DriveIdentity for DummyDrive {
-        fn get_path(&self) -> &Path {
-            Path::new("D:\\")
+    #[test]
+    fn test_probe_disc_use_case_with_custom_strategies() {
+        use crate::domain::ports::testing::VirtualOpticalDrive;
+
+        struct CustomEpisodeStrategy;
+        impl EpisodeDetectionStrategy for CustomEpisodeStrategy {
+            fn detect_episodes(
+                &self,
+                titles: &[DvdTitleInfo],
+                cfg: &TvDetectionConfig,
+            ) -> Vec<TvEpisodeInfo> {
+                titles
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, t)| TvEpisodeInfo {
+                        title_num: t.title_num,
+                        episode_num: cfg.start_episode + idx as u32,
+                        duration_secs: t.duration_secs,
+                        formatted_name: format!("{} - S01E{:02}", cfg.show_name, idx + 1),
+                    })
+                    .collect()
+            }
         }
-        fn read_volume_label(&self) -> Option<String> {
-            Some("TEST_DISC".to_string())
-        }
-        fn compute_fingerprint(&self) -> String {
-            "FP_12345".to_string()
-        }
-    }
-    impl TitleProber for DummyDrive {
-        fn probe_titles(&self) -> Vec<DvdTitleInfo> {
-            vec![
+
+        let uc = ProbeDiscUseCase::new(None)
+            .with_ranking_strategy(Arc::new(LongestTrackStrategy))
+            .with_episode_strategy(Arc::new(CustomEpisodeStrategy));
+        let drive = VirtualOpticalDrive::new("D:\\")
+            .with_label("TEST_DISC")
+            .with_fingerprint("FP_12345")
+            .with_titles(vec![
                 DvdTitleInfo {
                     title_num: 1,
                     duration_secs: 2500.0,
@@ -253,47 +259,7 @@ mod tests {
                     title_num: 2,
                     duration_secs: 7200.0,
                 },
-            ]
-        }
-    }
-    impl ProtectionInspector for DummyDrive {
-        fn inspect_protection(&self) -> DiscCopyProtectionReport {
-            DiscCopyProtectionReport::default()
-        }
-    }
-    impl TrayOperator for DummyDrive {
-        fn eject(&self) -> Result<()> {
-            Ok(())
-        }
-    }
-    impl OpticalDrive for DummyDrive {}
-
-    struct CustomEpisodeStrategy;
-    impl EpisodeDetectionStrategy for CustomEpisodeStrategy {
-        fn detect_episodes(
-            &self,
-            titles: &[DvdTitleInfo],
-            cfg: &TvDetectionConfig,
-        ) -> Vec<TvEpisodeInfo> {
-            titles
-                .iter()
-                .enumerate()
-                .map(|(idx, t)| TvEpisodeInfo {
-                    title_num: t.title_num,
-                    episode_num: cfg.start_episode + idx as u32,
-                    duration_secs: t.duration_secs,
-                    formatted_name: format!("{} - S01E{:02}", cfg.show_name, idx + 1),
-                })
-                .collect()
-        }
-    }
-
-    #[test]
-    fn test_probe_disc_use_case_with_custom_strategies() {
-        let uc = ProbeDiscUseCase::new(None)
-            .with_ranking_strategy(Arc::new(LongestTrackStrategy))
-            .with_episode_strategy(Arc::new(CustomEpisodeStrategy));
-        let drive = DummyDrive;
+            ]);
         let res = uc.execute(&drive).unwrap();
         assert_eq!(res.primary_title_num, 2);
         assert_eq!(res.primary_duration_secs, Some(7200.0));

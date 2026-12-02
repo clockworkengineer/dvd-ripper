@@ -11,8 +11,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+const LINUX_SYSTEMD_SERVICE_PATH: &str = "/etc/systemd/system/dvd-ripper.service";
+#[cfg(target_os = "linux")]
+const LINUX_UDEV_RULES_PATH: &str = "/etc/udev/rules.d/99-dvd-ripper.rules";
+
 /// Standalone Cross-Platform Installer for DVD Ripper.
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Default)]
 #[command(
     name = "dvd-ripper-installer",
     version,
@@ -44,16 +49,29 @@ pub struct InstallerArgs {
     yes: bool,
 }
 
-/// Dependency Inversion (DIP/SOLID): High-level trait abstraction for installer environment operations.
-pub trait InstallerEnvironment {
-    fn resolve_target_dir(&self, args: &InstallerArgs) -> Result<PathBuf>;
+fn map_install_io_err(action: &str, path: &Path, is_system: bool, err: io::Error) -> anyhow::Error {
+    if err.kind() == io::ErrorKind::PermissionDenied && is_system {
+        anyhow!(
+            "Access denied {} '{}'.\n\n\
+             System-wide installation requires Administrator/root privileges.\n\
+             Please run PowerShell or Terminal as Administrator, or install for the current user:\n\
+               .\\target\\release\\dvd-ripper-installer.exe --user\n",
+            action,
+            path.display()
+        )
+    } else {
+        anyhow!("Failed while {} '{}': {}", action, path.display(), err)
+    }
 }
 
-pub struct SystemInstallerEnvironment;
-impl InstallerEnvironment for SystemInstallerEnvironment {
-    fn resolve_target_dir(&self, args: &InstallerArgs) -> Result<PathBuf> {
-        resolve_target_dir(args)
+#[cfg(windows)]
+fn run_powershell(script: &str, envs: &[(&str, &std::ffi::OsStr)]) -> io::Result<std::process::Output> {
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
+    cmd.output()
 }
 
 fn main() -> Result<()> {
@@ -104,23 +122,8 @@ fn run_install(args: &InstallerArgs, source_binary: &Path) -> Result<()> {
     // 4. Copy executable binary
     println!("\n[1/4] Copying binary executable...");
     if let Some(parent) = target_binary.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied && args.system {
-                anyhow!(
-                    "Access denied creating directory '{}'.\n\n\
-                     System-wide installation requires Administrator/root privileges.\n\
-                     Please run PowerShell or Terminal as Administrator, or install for the current user:\n\
-                       .\\target\\release\\dvd-ripper-installer.exe --user\n",
-                    parent.display()
-                )
-            } else {
-                anyhow!(
-                    "Failed to create destination directory {}: {}",
-                    parent.display(),
-                    e
-                )
-            }
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|e| map_install_io_err("creating directory", parent, args.system, e))?;
     }
 
     // If overwriting an existing running binary, handle file locks gracefully
@@ -132,31 +135,15 @@ fn run_install(args: &InstallerArgs, source_binary: &Path) -> Result<()> {
             // On Windows, if the file is locked by a running instance, terminate it before updating
             println!("      [*] Existing binary is running. Terminating previous process...");
             let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "dvd-ripper.exe"])
+                .args(["/F", "/IM", target_binary_name()])
                 .output();
             std::thread::sleep(std::time::Duration::from_millis(500));
             let _ = fs::remove_file(&target_binary);
         }
     }
 
-    fs::copy(source_binary, &target_binary).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied && args.system {
-            anyhow!(
-                "Access denied writing to '{}'.\n\n\
-                 System-wide installation requires Administrator/root privileges.\n\
-                 Please run PowerShell or Terminal as Administrator, or install for the current user:\n\
-                   .\\target\\release\\dvd-ripper-installer.exe --user\n",
-                target_binary.display()
-            )
-        } else {
-            anyhow!(
-                "Failed to copy binary from {} to {}: {}",
-                source_binary.display(),
-                target_binary.display(),
-                e
-            )
-        }
-    })?;
+    fs::copy(source_binary, &target_binary)
+        .map_err(|e| map_install_io_err("writing binary to", &target_binary, args.system, e))?;
 
     #[cfg(unix)]
     {
@@ -229,11 +216,7 @@ fn audit_ffmpeg() -> Result<()> {
 
 /// Resolves source binary executable location.
 fn find_source_binary() -> Result<PathBuf> {
-    let binary_name = if cfg!(windows) {
-        "dvd-ripper.exe"
-    } else {
-        "dvd-ripper"
-    };
+    let binary_name = target_binary_name();
     let current_exe = env::current_exe().unwrap_or_default();
     let current_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -303,11 +286,13 @@ fn configure_path(target_dir: &Path, _system: bool) -> Result<()> {
                 Write-Host 'PATH updated successfully.'; \
             } else { Write-Host 'Directory already present in PATH.'; }";
 
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd])
-            .env("DVD_RIPPER_SCOPE", scope)
-            .env("DVD_RIPPER_TARGET", &target_str)
-            .output();
+        let output = run_powershell(
+            ps_cmd,
+            &[
+                ("DVD_RIPPER_SCOPE", std::ffi::OsStr::new(scope)),
+                ("DVD_RIPPER_TARGET", std::ffi::OsStr::new(&target_str)),
+            ],
+        );
 
         if let Ok(out) = output {
             let msg = String::from_utf8_lossy(&out.stdout);
@@ -348,12 +333,13 @@ fn configure_path(target_dir: &Path, _system: bool) -> Result<()> {
 
 /// Configures Linux systemd unit & udev rules if installing system-wide.
 fn configure_system_services(args: &InstallerArgs) -> Result<()> {
-    if cfg!(target_os = "linux") && (args.system || args.service) {
+    #[cfg(target_os = "linux")]
+    if args.system || args.service {
         let service_src = Path::new("contrib/dvd-ripper.service");
         let rules_src = Path::new("contrib/99-dvd-ripper.rules");
 
         if service_src.exists() {
-            let service_dst = Path::new("/etc/systemd/system/dvd-ripper.service");
+            let service_dst = Path::new(LINUX_SYSTEMD_SERVICE_PATH);
             if fs::copy(service_src, service_dst).is_ok() {
                 println!(
                     "      [+] Installed systemd unit: {}",
@@ -364,7 +350,7 @@ fn configure_system_services(args: &InstallerArgs) -> Result<()> {
         }
 
         if rules_src.exists() {
-            let rules_dst = Path::new("/etc/udev/rules.d/99-dvd-ripper.rules");
+            let rules_dst = Path::new(LINUX_UDEV_RULES_PATH);
             if fs::copy(rules_src, rules_dst).is_ok() {
                 println!("      [+] Installed udev rules: {}", rules_dst.display());
                 let _ = Command::new("udevadm")
@@ -372,9 +358,10 @@ fn configure_system_services(args: &InstallerArgs) -> Result<()> {
                     .status();
             }
         }
-    } else {
-        println!("      [+] User installation mode active (systemd/udev setup skipped).");
+        return Ok(());
     }
+    let _ = args;
+    println!("      [+] User installation mode active (systemd/udev setup skipped).");
     Ok(())
 }
 
@@ -393,9 +380,10 @@ fn run_uninstall(args: &InstallerArgs) -> Result<()> {
         println!("[!] Executable not found at: {}", target_binary.display());
     }
 
-    if cfg!(target_os = "linux") && args.system {
-        let service_dst = Path::new("/etc/systemd/system/dvd-ripper.service");
-        let rules_dst = Path::new("/etc/udev/rules.d/99-dvd-ripper.rules");
+    #[cfg(target_os = "linux")]
+    if args.system {
+        let service_dst = Path::new(LINUX_SYSTEMD_SERVICE_PATH);
+        let rules_dst = Path::new(LINUX_UDEV_RULES_PATH);
 
         if service_dst.exists() {
             let _ = Command::new("systemctl")
@@ -435,40 +423,32 @@ fn create_shortcuts(target_exe: &Path) -> Result<()> {
             $target = $env:DVD_RIPPER_TARGET_EXE; \
             $workdir = $env:DVD_RIPPER_WORKDIR; \
             $ws = New-Object -ComObject WScript.Shell; \
-            $programs = [Environment]::GetFolderPath('Programs'); \
-            if ($programs -and (Test-Path $programs)) { \
-                $s1 = $ws.CreateShortcut(\"$programs\\DVD Ripper.lnk\"); \
-                $s1.TargetPath = $target; \
-                $s1.WorkingDirectory = $workdir; \
-                $s1.Description = 'Fast, automated DVD & TV Series backup tool'; \
-                $s1.IconLocation = \"$target,0\"; \
-                $s1.Save(); \
-                Write-Output 'StartMenu:OK'; \
-            } \
-            $desktop = [Environment]::GetFolderPath('Desktop'); \
-            if ($desktop -and (Test-Path $desktop)) { \
-                $s2 = $ws.CreateShortcut(\"$desktop\\DVD Ripper.lnk\"); \
-                $s2.TargetPath = $target; \
-                $s2.WorkingDirectory = $workdir; \
-                $s2.Description = 'Fast, automated DVD & TV Series backup tool'; \
-                $s2.IconLocation = \"$target,0\"; \
-                $s2.Save(); \
-                Write-Output 'Desktop:OK'; \
+            foreach ($folder in @('Programs', 'Desktop')) { \
+                $dir = [Environment]::GetFolderPath($folder); \
+                if ($dir -and (Test-Path $dir)) { \
+                    $s = $ws.CreateShortcut(\"$dir\\DVD Ripper.lnk\"); \
+                    $s.TargetPath = $target; \
+                    $s.WorkingDirectory = $workdir; \
+                    $s.Description = 'Fast, automated DVD & TV Series backup tool'; \
+                    $s.IconLocation = \"$target,0\"; \
+                    $s.Save(); \
+                    Write-Output \"${folder}:OK\"; \
+                } \
             }";
 
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("DVD_RIPPER_TARGET_EXE", target_exe)
-            .env(
-                "DVD_RIPPER_WORKDIR",
-                target_exe.parent().unwrap_or(Path::new("")),
-            )
-            .output();
+        let workdir = target_exe.parent().unwrap_or(Path::new(""));
+        let output = run_powershell(
+            script,
+            &[
+                ("DVD_RIPPER_TARGET_EXE", target_exe.as_os_str()),
+                ("DVD_RIPPER_WORKDIR", workdir.as_os_str()),
+            ],
+        );
 
         match output {
             Ok(out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
-                if stdout.contains("StartMenu:OK") {
+                if stdout.contains("Programs:OK") {
                     println!("      [+] Registered Start Menu shortcut ('DVD Ripper')");
                 }
                 if stdout.contains("Desktop:OK") {
@@ -524,19 +504,14 @@ fn remove_shortcuts() {
     #[cfg(windows)]
     {
         let script = "\
-            $programs = [Environment]::GetFolderPath('Programs'); \
-            if ($programs) { \
-                $lnk1 = \"$programs\\DVD Ripper.lnk\"; \
-                if (Test-Path $lnk1) { Remove-Item -Force $lnk1 } \
-            } \
-            $desktop = [Environment]::GetFolderPath('Desktop'); \
-            if ($desktop) { \
-                $lnk2 = \"$desktop\\DVD Ripper.lnk\"; \
-                if (Test-Path $lnk2) { Remove-Item -Force $lnk2 } \
+            foreach ($folder in @('Programs', 'Desktop')) { \
+                $dir = [Environment]::GetFolderPath($folder); \
+                if ($dir) { \
+                    $lnk = \"$dir\\DVD Ripper.lnk\"; \
+                    if (Test-Path $lnk) { Remove-Item -Force $lnk } \
+                } \
             }";
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .output();
+        let _ = run_powershell(script, &[]);
         println!("[+] Removed application shortcuts from Start Menu and Desktop.");
     }
 
@@ -568,12 +543,9 @@ mod tests {
     #[test]
     fn test_resolve_target_dir_user() {
         let args = InstallerArgs {
-            system: false,
             user: true,
-            dir: None,
-            uninstall: false,
-            service: false,
             yes: true,
+            ..Default::default()
         };
         let dir = resolve_target_dir(&args).unwrap();
         assert!(
@@ -586,12 +558,10 @@ mod tests {
     fn test_resolve_target_dir_custom() {
         let custom = PathBuf::from("/custom/install/dir");
         let args = InstallerArgs {
-            system: false,
             user: true,
             dir: Some(custom.clone()),
-            uninstall: false,
-            service: false,
             yes: true,
+            ..Default::default()
         };
         let dir = resolve_target_dir(&args).unwrap();
         assert_eq!(dir, custom);
@@ -601,11 +571,8 @@ mod tests {
     fn test_resolve_target_dir_system() {
         let args = InstallerArgs {
             system: true,
-            user: false,
-            dir: None,
-            uninstall: false,
-            service: false,
             yes: true,
+            ..Default::default()
         };
         let dir = resolve_target_dir(&args).unwrap();
         assert!(
@@ -621,16 +588,12 @@ mod tests {
         let name = target_binary_name();
         assert!(name.contains("dvd-ripper"));
 
-        let env_sys = SystemInstallerEnvironment;
         let args = InstallerArgs {
-            system: false,
             user: true,
-            dir: None,
-            uninstall: false,
-            service: false,
             yes: true,
+            ..Default::default()
         };
-        assert!(env_sys.resolve_target_dir(&args).is_ok());
+        assert!(resolve_target_dir(&args).is_ok());
 
         let temp = std::env::temp_dir();
         assert!(configure_path(&temp, false).is_ok());
@@ -643,24 +606,19 @@ mod tests {
         remove_shortcuts();
 
         let install_args = InstallerArgs {
-            system: false,
-            user: false,
             dir: Some(temp.clone()),
-            uninstall: false,
-            service: false,
             yes: true,
+            ..Default::default()
         };
         let _ = run_install(&install_args, &dummy_exe);
 
         let _ = find_source_binary();
 
         let uninstall_args = InstallerArgs {
-            system: false,
-            user: false,
             dir: Some(temp.clone()),
             uninstall: true,
-            service: false,
             yes: true,
+            ..Default::default()
         };
         let _ = run_uninstall(&uninstall_args);
     }

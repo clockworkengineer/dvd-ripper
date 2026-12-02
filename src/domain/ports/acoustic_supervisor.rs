@@ -38,6 +38,27 @@ impl DriveAcousticProfile {
             Self::Turbo => "Turbo (Maximum Speed)",
         }
     }
+
+    /// Parses an acoustic profile identifier, falling back to [`Self::Balanced`] on unknown input.
+    pub fn parse_lossy(s: &str) -> Self {
+        s.parse().unwrap_or(Self::Balanced)
+    }
+}
+
+impl std::str::FromStr for DriveAcousticProfile {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "silent" | "quiet" | "4x" => Ok(Self::Silent),
+            "balanced" | "standard" | "normal" | "8x" => Ok(Self::Balanced),
+            "turbo" | "max" | "fast" | "16x" => Ok(Self::Turbo),
+            other => Err(anyhow::anyhow!(
+                "Unknown acoustic profile '{}'; expected silent, balanced, or turbo",
+                other
+            )),
+        }
+    }
 }
 
 /// Port for negotiating optical drive spindle speed and managing laser thermal rest intervals.

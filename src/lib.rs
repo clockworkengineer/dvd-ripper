@@ -46,7 +46,6 @@
 //! ```
 
 #![allow(clippy::field_reassign_with_default)]
-#![allow(deprecated)]
 
 // Clean Architecture Core Layers
 pub mod application;
@@ -61,61 +60,6 @@ pub mod api;
 pub mod cli;
 #[cfg(feature = "gui")]
 pub mod gui;
-
-// Legacy Monolith Modules (Scheduled for complete deconstruction in v0.5.0)
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude or dvd_ripper::infrastructure::optical instead."
-)]
-pub mod dvd;
-
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude or dvd_ripper::infrastructure::ffmpeg instead."
-)]
-pub mod ffmpeg;
-
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude or dvd_ripper::infrastructure::storage instead."
-)]
-pub mod history;
-
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude or dvd_ripper::infrastructure::metadata instead."
-)]
-pub mod imdb;
-
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude or dvd_ripper::infrastructure::optical instead."
-)]
-pub mod iso;
-
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude or dvd_ripper::infrastructure::notifications instead."
-)]
-pub mod mqtt;
-
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude or dvd_ripper::infrastructure::ocr instead."
-)]
-pub mod ocr;
-
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude instead."
-)]
-pub mod queue;
-
-#[deprecated(
-    since = "0.5.0",
-    note = "Legacy module scheduled for removal. Use dvd_ripper::prelude or dvd_ripper::infrastructure instead."
-)]
-pub mod utils;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -137,7 +81,9 @@ use crate::domain::ports::queue::{BoxSetRepository, JobQueueRepository};
 use crate::domain::ports::rosetta::RosettaStoneRegistry;
 use crate::domain::ports::storage::{DiskSpaceGuard, HistoryRepository};
 use crate::domain::ports::transcoder::Transcoder;
-use crate::dvd::normalize_dvd_path;
+use crate::infrastructure::optical::{
+    detect_disc_format_and_encryption, normalize_dvd_path,
+};
 
 /// Single Responsibility (SRP/SOLID): Encapsulates application startup and configuration bootstrapping.
 ///
@@ -259,19 +205,17 @@ impl AppContainer {
             iso_archiver: Arc::new(crate::infrastructure::optical::SystemIsoArchiver::new()),
             ocr_processor: Arc::new(crate::infrastructure::ocr::TesseractOcrService::default()),
             notifier: Arc::new(
-                crate::infrastructure::notifications::CompositeNotifier::new(vec![Box::new(
-                    crate::infrastructure::notifications::MediaServerNotifier::new(),
-                )]),
+                crate::infrastructure::notifications::CompositeNotifier::new(Vec::new()),
             ),
             post_processor,
             history_repo: Arc::new(crate::infrastructure::storage::JsonHistoryRepository::new()),
-            job_queue_repo: Arc::new(crate::queue::FileJobQueueRepository),
-            boxset_repo: Arc::new(crate::queue::FileBoxSetEpisodeTracker),
+            job_queue_repo: Arc::new(crate::infrastructure::storage::FileJobQueueRepository),
+            boxset_repo: Arc::new(crate::infrastructure::storage::FileBoxSetEpisodeTracker),
             disk_guard: Arc::new(crate::infrastructure::storage::SystemDiskSpaceGuard::new()),
             dialog_service: Arc::new(crate::infrastructure::system::NativeFileDialogService::new()),
             rosetta_registry: Arc::new(
                 crate::infrastructure::metadata::LocalRosettaRegistry::with_storage(
-                    crate::utils::get_app_data_dir().join("rosetta_registry.json"),
+                    crate::infrastructure::storage::get_app_data_dir().join("rosetta_registry.json"),
                 ),
             ),
         }
@@ -303,26 +247,8 @@ impl AppContainer {
             ));
         }
 
-        notifiers.push(Box::new(
-            crate::infrastructure::notifications::MediaServerNotifier::new(),
-        ));
-
         let notifier =
             Arc::new(crate::infrastructure::notifications::CompositeNotifier::new(notifiers));
-
-        let tray_controller: Arc<dyn TrayController> =
-            Arc::new(crate::infrastructure::optical::SystemTrayController::new());
-        let post_processor = Arc::new(
-            crate::infrastructure::post_processors::PostProcessingPipeline::build_production(Some(
-                tray_controller.clone(),
-            )),
-        );
-
-        let ocr_processor: Arc<dyn OcrProcessor> =
-            Arc::new(crate::infrastructure::ocr::TesseractOcrService::default());
-        let media_prober = Arc::new(crate::infrastructure::ffmpeg::FfmpegMediaProber::new(
-            &args.ffmpeg,
-        ));
 
         let trans_options: crate::domain::ports::TranscodeOptions = args.into();
         let engine_cfg = crate::infrastructure::engines::EngineConfig::new(
@@ -331,9 +257,8 @@ impl AppContainer {
             &args.handbrake,
         );
         let registry = crate::infrastructure::engines::TranscoderRegistry::default();
-        let disc_path = crate::dvd::normalize_dvd_path(&args.input);
-        let disc_format = crate::dvd::detect_optical_disc_format(&disc_path);
-        let is_encrypted = disc_format.is_bluray() && crate::dvd::detect_bluray_aacs(&disc_path);
+        let disc_path = normalize_dvd_path(&args.input);
+        let (disc_format, is_encrypted) = detect_disc_format_and_encryption(&disc_path);
 
         let transcoder: Arc<dyn Transcoder> = registry
             .build_transcoder_for_disc(
@@ -353,42 +278,10 @@ impl AppContainer {
                 )
             });
 
-        Self {
-            transcoder,
-            metadata_provider: Arc::new(
-                crate::infrastructure::metadata::OmdbMetadataProvider::new(None),
-            ),
-            tv_metadata_provider: Arc::new(
-                crate::infrastructure::metadata::TvmazeMetadataProvider::new(),
-            ),
-            fingerprint_repo: Arc::new(crate::infrastructure::metadata::DiskFingerprintCache::new()),
-            drive_detector: Arc::new(crate::infrastructure::optical::SystemDriveDetector::new()),
-            disc_inspector: Arc::new(crate::infrastructure::optical::SystemDiscInspector::new()),
-            tray_controller,
-            acoustic_supervisor: Arc::new(
-                crate::infrastructure::optical::ScsiSpeedController::new(),
-            ),
-            drive_benchmark: Arc::new(
-                crate::infrastructure::optical::FfmpegDriveBenchmarkService::new(&args.ffmpeg),
-            ),
-            thumbnail_extractor: media_prober.clone(),
-            stream_prober: media_prober.clone(),
-            video_analyzer: media_prober,
-            iso_archiver: Arc::new(crate::infrastructure::optical::SystemIsoArchiver::new()),
-            ocr_processor,
-            notifier,
-            post_processor,
-            history_repo: Arc::new(crate::infrastructure::storage::JsonHistoryRepository::new()),
-            job_queue_repo: Arc::new(crate::queue::FileJobQueueRepository),
-            boxset_repo: Arc::new(crate::queue::FileBoxSetEpisodeTracker),
-            disk_guard: Arc::new(crate::infrastructure::storage::SystemDiskSpaceGuard::new()),
-            dialog_service: Arc::new(crate::infrastructure::system::NativeFileDialogService::new()),
-            rosetta_registry: Arc::new(
-                crate::infrastructure::metadata::LocalRosettaRegistry::with_storage(
-                    crate::utils::get_app_data_dir().join("rosetta_registry.json"),
-                ),
-            ),
-        }
+        Self::builder(&args.ffmpeg)
+            .with_transcoder(transcoder)
+            .with_notifier(notifier)
+            .build()
     }
 
     /// Creates a new [`RipSingleTitleUseCase`](application::rip_single_title::RipSingleTitleUseCase)
@@ -443,9 +336,9 @@ impl AppContainer {
     pub fn dual_output_rip_use_case(&self) -> application::dual_output_rip::DualOutputRipUseCase {
         application::dual_output_rip::DualOutputRipUseCase::new(
             self.transcoder.clone(),
-            self.history_repo.clone(),
             self.notifier.clone(),
             self.disk_guard.clone(),
+            self.history_repo.clone(),
         )
     }
 
@@ -566,7 +459,6 @@ impl AppContainerBuilder {
 }
 
 /// Dependency Inversion (DIP/SOLID): High-level trait abstraction for DVD path normalization.
-#[allow(dead_code)]
 pub trait PathResolver {
     /// Normalizes a raw path string into a canonical filesystem `PathBuf`.
     fn resolve_path(&self, raw_path: &str) -> PathBuf;

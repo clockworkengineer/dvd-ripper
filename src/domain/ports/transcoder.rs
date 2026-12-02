@@ -12,6 +12,25 @@ pub struct TranscodeJob<'a> {
     pub expected_duration_secs: Option<f64>,
 }
 
+impl<'a> TranscodeJob<'a> {
+    /// Creates a new [`TranscodeJob`] with the given source, title, output path, display title, and optional expected duration.
+    pub const fn new(
+        source_dvd: &'a Path,
+        title_number: u32,
+        output_path: &'a Path,
+        display_title: &'a str,
+        expected_duration_secs: Option<f64>,
+    ) -> Self {
+        Self {
+            source_dvd,
+            title_number,
+            output_path,
+            display_title,
+            expected_duration_secs,
+        }
+    }
+}
+
 /// Observer interface for decoupled transcode progress notifications.
 pub trait ProgressObserver: Send + Sync {
     fn on_progress(&self, percent: f64, fps: &str, speed: &str);
@@ -206,14 +225,17 @@ pub struct TranscodeOptions {
 
 impl Default for TranscodeOptions {
     fn default() -> Self {
+        use crate::domain::defaults::{
+            DEFAULT_CODEC, DEFAULT_HWACCEL, DEFAULT_PRESET, DEFAULT_PROFILE,
+        };
         Self {
             transcode: true,
             mkv: false,
-            codec: "h264".to_string(),
-            profile: "standard".to_string(),
-            preset: "slow".to_string(),
-            hwaccel: "none".to_string(),
-            hwaccel_fallback: true,
+            codec: DEFAULT_CODEC.to_string(),
+            profile: DEFAULT_PROFILE.to_string(),
+            preset: DEFAULT_PRESET.to_string(),
+            hwaccel: DEFAULT_HWACCEL.to_string(),
+            hwaccel_fallback: false,
             deinterlace: false,
             deinterlace_algo: None,
             denoise: false,

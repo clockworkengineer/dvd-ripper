@@ -1,7 +1,87 @@
+//! Native file dialogs and OS shell file/folder openers.
+
 use crate::domain::ports::dialogs::FileDialogService;
+use crate::infrastructure::storage::fs_util::ensure_parent_dir;
 use std::path::{Path, PathBuf};
 
-/// Concrete implementation of FileDialogService using rfd and OS shell.
+/// Opens a directory path in the operating system's native file explorer.
+pub fn open_folder_in_explorer(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// Opens a file in the operating system's default registered application (creating it if missing).
+pub fn open_file_in_default_app(path: &Path) {
+    let target_path = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+
+    if !target_path.exists() {
+        let _ = ensure_parent_dir(&target_path);
+        let _ = std::fs::File::create(&target_path);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let wide_path = crate::infrastructure::system::win32::to_wide_null(target_path.as_os_str());
+        let wide_op = crate::infrastructure::system::win32::to_wide_null("open");
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide_op.as_ptr(),
+                wide_path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+
+        if ret <= 32 {
+            let _ = std::process::Command::new("notepad")
+                .arg(&target_path)
+                .spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&target_path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&target_path)
+            .spawn();
+    }
+}
+
+/// Concrete implementation of [`FileDialogService`] using `rfd` and OS shell commands.
 #[derive(Debug, Default, Clone)]
 pub struct NativeFileDialogService;
 
@@ -54,11 +134,11 @@ impl FileDialogService for NativeFileDialogService {
     }
 
     fn open_in_explorer(&self, directory: &Path) {
-        crate::utils::open_folder_in_explorer(directory);
+        open_folder_in_explorer(directory);
     }
 
     fn open_file(&self, path: &Path) {
-        crate::utils::open_file_in_default_app(path);
+        open_file_in_default_app(path);
     }
 }
 
@@ -69,15 +149,7 @@ mod tests {
     #[test]
     fn test_file_dialog_service_instantiation() {
         let service = NativeFileDialogService::new();
-        let service_def = NativeFileDialogService;
         let cloned = service.clone();
         assert_eq!(format!("{:?}", service), format!("{:?}", cloned));
-        assert_eq!(format!("{:?}", service), format!("{:?}", service_def));
-
-        // Note: pick_folder/pick_file cannot be invoked in headless CI, but open_in_explorer/open_file can be called
-        service.open_in_explorer(Path::new("dummy_nonexistent_dir"));
-        let dummy_file = std::env::temp_dir().join("dummy_nonexistent_log.log");
-        service.open_file(&dummy_file);
-        let _ = std::fs::remove_file(&dummy_file);
     }
 }

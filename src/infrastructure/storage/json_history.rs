@@ -27,7 +27,7 @@ impl JsonHistoryRepository {
             if local.exists() {
                 local
             } else {
-                crate::utils::get_app_file_path(HISTORY_FILE)
+                crate::infrastructure::storage::get_app_file_path(HISTORY_FILE)
             }
         }
     }
@@ -36,19 +36,19 @@ impl JsonHistoryRepository {
 impl HistoryRepository for JsonHistoryRepository {
     fn load_history(&self, custom_path: Option<&Path>) -> Vec<RipRecord> {
         let path = self.resolve_path(custom_path);
-        crate::utils::load_json_file(&path).unwrap_or_default()
+        crate::infrastructure::storage::load_json_file(&path).unwrap_or_default()
     }
 
     fn append_record(&self, record: &RipRecord, custom_path: Option<&Path>) -> Result<()> {
         let mut history = self.load_history(custom_path);
         history.insert(0, record.clone());
         let path = self.resolve_path(custom_path);
-        crate::utils::save_json_file(&path, &history)
+        crate::infrastructure::storage::save_json_file(&path, &history)
     }
 
     fn save_history(&self, records: &[RipRecord], custom_path: Option<&Path>) -> Result<()> {
         let path = self.resolve_path(custom_path);
-        crate::utils::save_json_file(&path, &records)
+        crate::infrastructure::storage::save_json_file(&path, &records)
     }
 
     fn clear_history(&self, custom_path: Option<&Path>) -> Result<()> {
@@ -58,6 +58,65 @@ impl HistoryRepository for JsonHistoryRepository {
         }
         Ok(())
     }
+}
+
+/// Loads history records from disk using [`JsonHistoryRepository`].
+pub fn load_history(path: Option<&Path>) -> Vec<RipRecord> {
+    JsonHistoryRepository::new().load_history(path)
+}
+
+/// Saves history records atomically to disk using [`JsonHistoryRepository`].
+pub fn save_history(records: &[RipRecord], path: Option<&Path>) -> Result<()> {
+    JsonHistoryRepository::new().save_history(records, path)
+}
+
+/// Clears the history file on disk using [`JsonHistoryRepository`].
+pub fn clear_history(path: Option<&Path>) -> Result<()> {
+    JsonHistoryRepository::new().clear_history(path)
+}
+
+/// Prepends a new [`RipRecord`] to the default history file.
+pub fn record_rip_event(
+    title: &str,
+    media_type: &str,
+    output_path: &str,
+    status: &str,
+) -> Result<()> {
+    JsonHistoryRepository::new().append_record(
+        &RipRecord::new(title, media_type, output_path, status),
+        None,
+    )
+}
+
+/// Purges history records older than `max_days` retention limit.
+pub fn purge_expired_rip_records(max_days: u64, path: Option<&Path>) -> Result<usize> {
+    if max_days == 0 {
+        return Ok(0);
+    }
+    let repo = JsonHistoryRepository::new();
+    let mut history = repo.load_history(path);
+    let original_len = history.len();
+    let cutoff_sec = max_days * 86400;
+    let now = chrono::Utc::now().timestamp() as u64;
+
+    history.retain(|r| {
+        if let Ok(ts) = chrono::NaiveDateTime::parse_from_str(&r.timestamp, "%Y-%m-%d %H:%M:%S") {
+            let record_time = ts.and_utc().timestamp() as u64;
+            now.saturating_sub(record_time) <= cutoff_sec
+        } else {
+            true
+        }
+    });
+
+    let removed = original_len.saturating_sub(history.len());
+    if removed > 0 {
+        repo.save_history(&history, path)?;
+        println!(
+            "[Auto-Cleanup] Purged {} expired rip history records older than {} days.",
+            removed, max_days
+        );
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

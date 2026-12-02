@@ -2,12 +2,13 @@
 
 use crate::domain::entities::error::DvdError;
 use crate::domain::entities::job::RipRecord;
+use crate::domain::entities::media::FilmMetadata;
 use crate::domain::ports::notification::{NotificationEvent, Notifier};
-use crate::domain::ports::storage::HistoryRepository;
+use crate::domain::ports::storage::{DiskSpaceGuard, HistoryRepository};
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// Context parameter object for recording rip or dump outcomes.
 #[derive(Debug, Clone)]
@@ -20,6 +21,118 @@ pub struct RipOutcomeContext<'a> {
     pub duration_secs: f64,
     pub bytes_written: Option<u64>,
     pub codec: Option<String>,
+}
+
+/// Lifecycle specification passed to [`RipLifecycleExecutor::execute`].
+pub struct RipLifecycleSpec<'a> {
+    pub source_dvd: &'a Path,
+    pub output_path: &'a Path,
+    pub extra_space_check_paths: &'a [&'a Path],
+    pub min_free_gb: u64,
+    pub display_title: &'a str,
+    pub media_type: &'a str,
+    pub volume_label: Option<String>,
+    pub metadata: Option<&'a FilmMetadata>,
+    pub codec: Option<String>,
+}
+
+/// Shared application lifecycle executor coordinating disk space guards, start notifications,
+/// timing, optional NFO sidecar generation, history recording, and outcome notifications (DRY).
+#[derive(Clone)]
+pub struct RipLifecycleExecutor {
+    pub notifier: Arc<dyn Notifier>,
+    pub disk_guard: Arc<dyn DiskSpaceGuard>,
+    pub history_repo: Arc<dyn HistoryRepository>,
+}
+
+impl RipLifecycleExecutor {
+    pub fn new(
+        notifier: Arc<dyn Notifier>,
+        disk_guard: Arc<dyn DiskSpaceGuard>,
+        history_repo: Arc<dyn HistoryRepository>,
+    ) -> Self {
+        Self {
+            notifier,
+            disk_guard,
+            history_repo,
+        }
+    }
+
+    /// Executes `run_fn` wrapped in the canonical rip/dump lifecycle:
+    /// 1. Verifies free space on primary output parent + any extra target directories.
+    /// 2. Emits `NotificationEvent::RipStarted`.
+    /// 3. Measures execution duration of `run_fn`.
+    /// 4. On success, optionally writes an `.nfo` sidecar when `spec.metadata` is set.
+    /// 5. Records history and dispatches `RipSuccess` / `RipCancelled` / `RipFailed`.
+    pub fn execute<T, F, B>(
+        &self,
+        spec: &RipLifecycleSpec<'_>,
+        cancel_flag: Option<&Arc<AtomicBool>>,
+        bytes_extractor: B,
+        run_fn: F,
+    ) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+        B: FnOnce(&T) -> Option<u64>,
+    {
+        let primary_parent = spec
+            .output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(spec.output_path);
+        self.disk_guard
+            .check_free_space(primary_parent, spec.min_free_gb)?;
+
+        for extra_path in spec.extra_space_check_paths {
+            let parent = extra_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(extra_path);
+            self.disk_guard.check_free_space(parent, spec.min_free_gb)?;
+        }
+
+        let drive_str = spec.source_dvd.to_string_lossy();
+        let _ = self.notifier.send(&NotificationEvent::RipStarted {
+            title: spec.display_title,
+            drive: &drive_str,
+        });
+
+        let start_time = std::time::Instant::now();
+        let result = run_fn();
+        let duration_secs = start_time.elapsed().as_secs_f64();
+
+        let bytes_written = if let Ok(ref val) = result {
+            if let Some(meta) = spec.metadata {
+                let _ = crate::infrastructure::storage::nfo_writer::generate_nfo_file(
+                    spec.output_path,
+                    meta,
+                    if meta.is_series { "tvshow" } else { "movie" },
+                );
+            }
+            bytes_extractor(val)
+        } else {
+            None
+        };
+
+        let outcome_ctx = RipOutcomeContext {
+            display_title: spec.display_title,
+            media_type: spec.media_type,
+            output_path: spec.output_path,
+            volume_label: spec.volume_label.clone(),
+            year: spec.metadata.and_then(|m| m.year),
+            duration_secs,
+            bytes_written,
+            codec: spec.codec.clone(),
+        };
+
+        record_and_notify_outcome(
+            result,
+            outcome_ctx,
+            self.history_repo.as_ref(),
+            self.notifier.as_ref(),
+            cancel_flag,
+        )
+    }
 }
 
 /// Records history and dispatches notifications for use cases upon completion or failure.
@@ -58,10 +171,7 @@ pub fn record_and_notify_outcome<T>(
             Ok(val)
         }
         Err(e) => {
-            let is_cancelled = cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst))
-                || e.to_string().to_lowercase().contains("cancel");
-
-            if is_cancelled {
+            if DvdError::is_cancelled(&e, cancel_flag) {
                 let record =
                     RipRecord::new(ctx.display_title, ctx.media_type, &out_str, "Cancelled");
                 let _ = history_repo.append_record(&record, None);

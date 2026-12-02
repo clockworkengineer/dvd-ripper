@@ -7,6 +7,10 @@ pub const FEATURE_CLUSTER_TOLERANCE: f64 = 0.97;
 /// Minimum duration (in seconds) to be considered a feature film candidate.
 pub const MIN_FEATURE_DURATION_SECS: f64 = 300.0;
 
+fn max_duration_secs(durations: impl Iterator<Item = f64>) -> f64 {
+    durations.fold(0.0f64, f64::max)
+}
+
 /// Ranks the best title track from a slice of probed DVD titles.
 ///
 /// Heuristic Rules:
@@ -54,10 +58,7 @@ pub fn rank_best_title_from_slice(
         }
         (best_title, best_duration)
     } else {
-        let max_duration = feature_titles
-            .iter()
-            .map(|t| t.duration_secs)
-            .fold(0.0f64, f64::max);
+        let max_duration = max_duration_secs(feature_titles.iter().map(|t| t.duration_secs));
         let threshold = max_duration * FEATURE_CLUSTER_TOLERANCE;
         let mut cluster: Vec<&DvdTitleInfo> = feature_titles
             .into_iter()
@@ -151,10 +152,7 @@ pub fn select_authentic_main_title(
         return None;
     }
 
-    let max_dur = topologies
-        .iter()
-        .map(|t| t.duration_secs)
-        .fold(0.0f64, f64::max);
+    let max_dur = max_duration_secs(topologies.iter().map(|t| t.duration_secs));
 
     let mut best_title: Option<u32> = None;
     let mut best_score = -1.0_f64;

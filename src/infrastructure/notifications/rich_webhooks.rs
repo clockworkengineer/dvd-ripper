@@ -5,6 +5,17 @@
 
 use serde_json::json;
 
+/// Maps a status string to its canonical `(embed_color, status_icon)` pair.
+fn status_visuals(status: &str) -> (u32, &'static str) {
+    match status.to_lowercase().as_str() {
+        "success" | "completed" => (0x2ecc71, "✅"),
+        "started" | "running" => (0x3498db, "⏳"),
+        "failed" | "error" => (0xe74c3c, "❌"),
+        "cancelled" => (0x95a5a6, "🛑"),
+        _ => (0x9b59b6, "📀"),
+    }
+}
+
 /// Formats a Discord-specific Webhook payload with a colored rich embed card.
 #[must_use]
 pub fn build_discord_rich_embed(
@@ -16,13 +27,7 @@ pub fn build_discord_rich_embed(
     file_size_str: Option<&str>,
     codec: Option<&str>,
 ) -> String {
-    let (color, status_icon) = match status.to_lowercase().as_str() {
-        "success" | "completed" => (0x2ecc71, "✅"), // Green
-        "started" | "running" => (0x3498db, "⏳"),   // Blue
-        "failed" | "error" => (0xe74c3c, "❌"),      // Red
-        "cancelled" => (0x95a5a6, "🛑"),             // Gray
-        _ => (0x9b59b6, "📀"),                       // Purple
-    };
+    let (color, status_icon) = status_visuals(status);
 
     let mut fields = vec![json!({
         "name": "Status",
@@ -62,7 +67,7 @@ pub fn build_discord_rich_embed(
         "footer": {
             "text": "DVD Ripper Homelab Appliance"
         },
-        "timestamp": crate::utils::now_timestamp_str()
+        "timestamp": crate::domain::naming::now_timestamp_str()
     });
 
     if let Some(poster) = poster_url
@@ -89,12 +94,7 @@ pub fn build_telegram_html_payload(
     message: &str,
     duration_str: Option<&str>,
 ) -> String {
-    let status_icon = match status.to_lowercase().as_str() {
-        "success" | "completed" => "✅",
-        "started" | "running" => "⏳",
-        "failed" | "error" => "❌",
-        _ => "📀",
-    };
+    let (_, status_icon) = status_visuals(status);
 
     let mut text = format!(
         "<b>{} DVD Ripper</b>\n<b>Title:</b> <code>{}</code>\n<b>Status:</b> {}\n<b>Message:</b> {}",

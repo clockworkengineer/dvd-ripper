@@ -15,21 +15,66 @@ mod tests {
         RecordingNotifier, RecordingProgressObserver, TestTempDir, VirtualOpticalDrive,
     };
 
+    struct TestRipHarness {
+        transcoder: Arc<MockTranscoder>,
+        notifier: Arc<RecordingNotifier>,
+        disk_guard: Arc<FixedDiskSpaceGuard>,
+        history: Arc<InMemoryHistoryRepository>,
+    }
+
+    impl TestRipHarness {
+        fn new() -> Self {
+            Self {
+                transcoder: Arc::new(MockTranscoder::new()),
+                notifier: Arc::new(RecordingNotifier::new()),
+                disk_guard: Arc::new(FixedDiskSpaceGuard::default()),
+                history: Arc::new(InMemoryHistoryRepository::new()),
+            }
+        }
+
+        fn with_transcoder(mut self, transcoder: MockTranscoder) -> Self {
+            self.transcoder = Arc::new(transcoder);
+            self
+        }
+
+        fn with_available_gb(mut self, gb: u64) -> Self {
+            self.disk_guard = Arc::new(FixedDiskSpaceGuard::new(gb));
+            self
+        }
+
+        fn single_title(&self) -> RipSingleTitleUseCase {
+            RipSingleTitleUseCase::new(
+                self.transcoder.clone(),
+                self.notifier.clone(),
+                self.disk_guard.clone(),
+                self.history.clone(),
+            )
+        }
+
+        fn tv_batch(&self) -> RipTvBatchUseCase {
+            RipTvBatchUseCase::new(
+                self.transcoder.clone(),
+                self.notifier.clone(),
+                self.disk_guard.clone(),
+                self.history.clone(),
+            )
+        }
+
+        fn dump_iso(&self) -> crate::application::dump_iso::DumpIsoUseCase {
+            crate::application::dump_iso::DumpIsoUseCase::new(
+                self.notifier.clone(),
+                self.disk_guard.clone(),
+                self.history.clone(),
+            )
+        }
+    }
+
     // --- TESTS ---
 
     #[test]
     fn test_rip_single_title_happy_path() {
-        let transcoder = Arc::new(MockTranscoder::with_sample_progress());
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let use_case = RipSingleTitleUseCase::new(
-            transcoder.clone(),
-            notifier.clone(),
-            disk_guard,
-            history.clone(),
-        );
+        let h = TestRipHarness::new().with_transcoder(MockTranscoder::with_sample_progress());
+        let use_case = h.single_title();
 
         let observer = RecordingProgressObserver::new();
 
@@ -51,7 +96,7 @@ mod tests {
         assert!(res.is_ok());
 
         // Verifications
-        assert_eq!(transcoder.calls(), vec!["Test Movie (2024)".to_string()]);
+        assert_eq!(h.transcoder.calls(), vec!["Test Movie (2024)".to_string()]);
         let progresses: Vec<f64> = observer
             .progress_updates()
             .into_iter()
@@ -60,7 +105,7 @@ mod tests {
         assert_eq!(progresses, vec![50.0, 100.0]);
         assert_eq!(observer.logs(), vec!["Mock transcode step".to_string()]);
 
-        let events = notifier.events();
+        let events = h.notifier.events();
         assert!(
             events
                 .iter()
@@ -72,7 +117,7 @@ mod tests {
                 .any(|e| e.kind == "RipSuccess" && e.title == "Test Movie (2024)")
         );
 
-        let recs = history.records();
+        let recs = h.history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].title, "Test Movie (2024)");
         assert_eq!(recs[0].status, "Completed");
@@ -80,17 +125,8 @@ mod tests {
 
     #[test]
     fn test_rip_single_title_insufficient_disk_space() {
-        let transcoder = Arc::new(MockTranscoder::new());
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::new(0));
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let use_case = RipSingleTitleUseCase::new(
-            transcoder.clone(),
-            notifier.clone(),
-            disk_guard,
-            history.clone(),
-        );
+        let h = TestRipHarness::new().with_available_gb(0);
+        let use_case = h.single_title();
 
         let req = RipSingleTitleRequest {
             source_dvd: PathBuf::from("D:\\"),
@@ -111,19 +147,14 @@ mod tests {
         );
 
         // Transcoder must never have been called
-        assert!(transcoder.calls().is_empty());
-        assert!(history.records().is_empty());
+        assert!(h.transcoder.calls().is_empty());
+        assert!(h.history.records().is_empty());
     }
 
     #[test]
     fn test_rip_single_title_transcode_failure_handling() {
-        let transcoder = Arc::new(MockTranscoder::failing());
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let use_case =
-            RipSingleTitleUseCase::new(transcoder, notifier.clone(), disk_guard, history.clone());
+        let h = TestRipHarness::new().with_transcoder(MockTranscoder::failing());
+        let use_case = h.single_title();
 
         let req = RipSingleTitleRequest {
             source_dvd: PathBuf::from("D:\\"),
@@ -138,27 +169,22 @@ mod tests {
         let res = use_case.execute(&req, None, None);
         assert!(res.is_err());
 
-        let events = notifier.events();
+        let events = h.notifier.events();
         assert!(
             events
                 .iter()
                 .any(|e| e.kind == "RipFailed" && e.title == "Failing Movie")
         );
 
-        let recs = history.records();
+        let recs = h.history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].status, "Failed");
     }
 
     #[test]
     fn test_rip_single_title_cancellation_handling() {
-        let transcoder = Arc::new(MockTranscoder::new());
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let use_case =
-            RipSingleTitleUseCase::new(transcoder, notifier.clone(), disk_guard, history.clone());
+        let h = TestRipHarness::new();
+        let use_case = h.single_title();
 
         let cancel_flag = Arc::new(AtomicBool::new(true)); // Pre-cancelled
 
@@ -175,27 +201,23 @@ mod tests {
         let res = use_case.execute(&req, None, Some(cancel_flag));
         assert!(res.is_err());
 
-        let events = notifier.events();
+        let events = h.notifier.events();
         assert!(
             events
                 .iter()
                 .any(|e| e.kind == "RipCancelled" && e.title == "Cancelled Movie")
         );
 
-        let recs = history.records();
+        let recs = h.history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].status, "Cancelled");
     }
 
     #[test]
     fn test_rip_tv_batch_sequential_episodes() {
-        let transcoder = Arc::new(MockTranscoder::new());
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let batch_use_case =
-            RipTvBatchUseCase::new(transcoder.clone(), notifier, disk_guard, history.clone());
+        let h = TestRipHarness::new();
+        let batch_use_case = h.tv_batch();
+        let temp = TestTempDir::new("tv_batch_test");
 
         let episodes = vec![
             TvEpisodeInfo {
@@ -218,7 +240,7 @@ mod tests {
             season_number: 1,
             start_episode: 1,
             end_episode: None,
-            output_dir: std::env::temp_dir().join("tv_batch_test"),
+            output_dir: temp.path().to_path_buf(),
             episodes,
             metadata: Some(FilmMetadata {
                 title: "Firefly".to_string(),
@@ -235,12 +257,12 @@ mod tests {
         let res = batch_use_case.execute(&req, None, None);
         assert_eq!(res.unwrap(), 2);
 
-        let calls = transcoder.calls();
+        let calls = h.transcoder.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], "Firefly - S01E01");
         assert_eq!(calls[1], "Firefly - S01E02");
 
-        let recs = history.records();
+        let recs = h.history.records();
         assert_eq!(recs.len(), 2);
         assert!(
             recs[0].output_path.contains("TV")
@@ -256,13 +278,8 @@ mod tests {
 
     #[test]
     fn test_rip_tv_batch_end_episode_filtering() {
-        let transcoder = Arc::new(MockTranscoder::new());
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let batch_use_case =
-            RipTvBatchUseCase::new(transcoder.clone(), notifier.clone(), disk_guard, history);
+        let h = TestRipHarness::new();
+        let batch_use_case = h.tv_batch();
 
         let episodes = vec![
             TvEpisodeInfo {
@@ -297,7 +314,7 @@ mod tests {
         let res = batch_use_case.execute(&req, None, None);
         assert_eq!(res.unwrap(), 2);
 
-        let calls = transcoder.calls();
+        let calls = h.transcoder.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], "Firefly - S01E01");
         assert_eq!(calls[1], "Firefly - S01E02");
@@ -305,13 +322,8 @@ mod tests {
 
     #[test]
     fn test_rip_tv_batch_cooperative_cancellation() {
-        let transcoder = Arc::new(MockTranscoder::new());
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let batch_use_case =
-            RipTvBatchUseCase::new(transcoder, notifier.clone(), disk_guard, history);
+        let h = TestRipHarness::new();
+        let batch_use_case = h.tv_batch();
 
         let episodes = vec![TvEpisodeInfo {
             title_num: 1,
@@ -342,7 +354,7 @@ mod tests {
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("cancelled by user"));
 
-        let events = notifier.events();
+        let events = h.notifier.events();
         assert!(
             events
                 .iter()
@@ -439,13 +451,10 @@ mod tests {
 
     #[test]
     fn test_dump_iso_use_case_insufficient_space() {
-        use crate::application::dump_iso::{DumpIsoRequest, DumpIsoUseCase};
+        use crate::application::dump_iso::DumpIsoRequest;
 
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::new(0));
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let use_case = DumpIsoUseCase::new(notifier, disk_guard, history);
+        let h = TestRipHarness::new().with_available_gb(0);
+        let use_case = h.dump_iso();
 
         let req = DumpIsoRequest {
             source_dvd: PathBuf::from("D:\\"),
@@ -461,17 +470,14 @@ mod tests {
 
     #[test]
     fn test_dump_iso_use_case_cancellation() {
-        use crate::application::dump_iso::{DumpIsoRequest, DumpIsoUseCase};
+        use crate::application::dump_iso::DumpIsoRequest;
 
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let use_case = DumpIsoUseCase::new(notifier.clone(), disk_guard, history.clone());
+        let h = TestRipHarness::new();
+        let use_case = h.dump_iso();
         let cancel_flag = Arc::new(AtomicBool::new(true));
 
         let temp_dir = TestTempDir::new("iso_cancel");
-        let out_file = temp_dir.path().join("test_cancelled.iso");
+        let out_file = temp_dir.file("test_cancelled.iso");
 
         let req = DumpIsoRequest {
             source_dvd: PathBuf::from("Z:\\DefinitelyNonExistent"),
@@ -484,14 +490,14 @@ mod tests {
         let res = use_case.execute(&req, None, Some(cancel_flag));
         assert!(res.is_err());
 
-        let events = notifier.events();
+        let events = h.notifier.events();
         assert!(
             events
                 .iter()
                 .any(|e| e.kind == "RipCancelled" && e.title == "Cancelled Disc")
         );
 
-        let recs = history.records();
+        let recs = h.history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].status, "Cancelled");
     }
@@ -583,13 +589,10 @@ mod tests {
 
     #[test]
     fn test_dump_iso_use_case_failure_handling() {
-        use crate::application::dump_iso::{DumpIsoRequest, DumpIsoUseCase};
+        use crate::application::dump_iso::DumpIsoRequest;
 
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let use_case = DumpIsoUseCase::new(notifier.clone(), disk_guard, history.clone());
+        let h = TestRipHarness::new();
+        let use_case = h.dump_iso();
 
         let req = DumpIsoRequest {
             source_dvd: PathBuf::from("Z:\\DefinitelyNonExistent123"),
@@ -602,27 +605,22 @@ mod tests {
         let res = use_case.execute(&req, None, None);
         assert!(res.is_err());
 
-        let events = notifier.events();
+        let events = h.notifier.events();
         assert!(
             events
                 .iter()
                 .any(|e| e.kind == "RipFailed" && e.title == "Failing ISO")
         );
 
-        let recs = history.records();
+        let recs = h.history.records();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].status, "Failed");
     }
 
     #[test]
     fn test_rip_tv_batch_use_case_transcode_failure() {
-        let transcoder = Arc::new(MockTranscoder::failing());
-        let notifier = Arc::new(RecordingNotifier::new());
-        let disk_guard = Arc::new(FixedDiskSpaceGuard::default());
-        let history = Arc::new(InMemoryHistoryRepository::new());
-
-        let batch_use_case =
-            RipTvBatchUseCase::new(transcoder, notifier.clone(), disk_guard, history);
+        let h = TestRipHarness::new().with_transcoder(MockTranscoder::failing());
+        let batch_use_case = h.tv_batch();
 
         let episodes = vec![TvEpisodeInfo {
             title_num: 1,

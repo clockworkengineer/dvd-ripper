@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use super::lifecycle::{RipLifecycleExecutor, RipLifecycleSpec};
 use crate::domain::entities::media::FilmMetadata;
-use crate::domain::ports::notification::{NotificationEvent, Notifier};
+use crate::domain::ports::notification::Notifier;
 use crate::domain::ports::storage::{DiskSpaceGuard, HistoryRepository};
 use crate::domain::ports::transcoder::{ProgressObserver, TranscodeJob, Transcoder};
 
@@ -132,9 +133,7 @@ impl RipSingleTitleRequestBuilder {
 /// 6. Dispatches RipSuccess, RipCancelled, or RipFailed notification.
 pub struct RipSingleTitleUseCase {
     transcoder: Arc<dyn Transcoder>,
-    notifier: Arc<dyn Notifier>,
-    disk_guard: Arc<dyn DiskSpaceGuard>,
-    history_repo: Arc<dyn HistoryRepository>,
+    lifecycle: RipLifecycleExecutor,
 }
 
 impl RipSingleTitleUseCase {
@@ -146,9 +145,7 @@ impl RipSingleTitleUseCase {
     ) -> Self {
         Self {
             transcoder,
-            notifier,
-            disk_guard,
-            history_repo,
+            lifecycle: RipLifecycleExecutor::new(notifier, disk_guard, history_repo),
         }
     }
 
@@ -183,81 +180,48 @@ impl RipSingleTitleUseCase {
         observer: Option<&dyn ProgressObserver>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
-        let parent_dir = request.output_path.parent().unwrap_or(&request.output_path);
-
-        // 1. Check disk space guard
-        self.disk_guard
-            .check_free_space(parent_dir, request.min_free_gb)?;
-
-        // 2. Notify start
-        let drive_str = request.source_dvd.to_string_lossy();
-        let _ = self.notifier.send(&NotificationEvent::RipStarted {
-            title: &request.display_title,
-            drive: &drive_str,
-        });
-
-        // 3. Assemble transcode job
-        let job = TranscodeJob {
-            source_dvd: &request.source_dvd,
-            title_number: request.title_number,
-            output_path: &request.output_path,
-            display_title: &request.display_title,
-            expected_duration_secs: request.expected_duration_secs,
-        };
-
-        // 4. Execute transcoding
-        let start_time = std::time::Instant::now();
-        let transcode_res = if chapter_range.is_some() {
-            self.transcoder.transcode_chapter_range(
-                &job,
-                chapter_range,
-                observer,
-                cancel_flag.clone(),
-            )
-        } else {
-            self.transcoder
-                .transcode(&job, observer, cancel_flag.clone())
-        };
-
         let media_type = if request.metadata.as_ref().is_some_and(|m| m.is_series) {
             "tv"
         } else {
             "movie"
         };
-        let duration_secs = start_time.elapsed().as_secs_f64();
 
-        if transcode_res.is_ok() {
-            // Generate NFO sidecar if metadata exists
-            if let Some(ref meta) = request.metadata {
-                let _ = crate::infrastructure::storage::nfo_writer::generate_nfo_file(
-                    &request.output_path,
-                    meta,
-                    if meta.is_series { "tvshow" } else { "movie" },
-                );
-            }
-
-            if let Some(obs) = observer {
-                obs.on_title_complete(request.title_number, &request.output_path);
-            }
-        }
-
-        let outcome_ctx = super::lifecycle::RipOutcomeContext {
+        let spec = RipLifecycleSpec {
+            source_dvd: &request.source_dvd,
+            output_path: &request.output_path,
+            extra_space_check_paths: &[],
+            min_free_gb: request.min_free_gb,
             display_title: &request.display_title,
             media_type,
-            output_path: &request.output_path,
             volume_label: None,
-            year: request.metadata.as_ref().and_then(|m| m.year),
-            duration_secs,
-            bytes_written: None,
+            metadata: request.metadata.as_ref(),
             codec: None,
         };
 
-        super::lifecycle::record_and_notify_outcome(
-            transcode_res,
-            outcome_ctx,
-            self.history_repo.as_ref(),
-            self.notifier.as_ref(),
-            cancel_flag.as_ref(),
-        )
+        self.lifecycle
+            .execute(&spec, cancel_flag.as_ref(), |_| None, || {
+                let job = TranscodeJob {
+                    source_dvd: &request.source_dvd,
+                    title_number: request.title_number,
+                    output_path: &request.output_path,
+                    display_title: &request.display_title,
+                    expected_duration_secs: request.expected_duration_secs,
+                };
+                if chapter_range.is_some() {
+                    self.transcoder.transcode_chapter_range(
+                        &job,
+                        chapter_range,
+                        observer,
+                        cancel_flag.clone(),
+                    )?;
+                } else {
+                    self.transcoder
+                        .transcode(&job, observer, cancel_flag.clone())?;
+                }
+                if let Some(obs) = observer {
+                    obs.on_title_complete(request.title_number, &request.output_path);
+                }
+                Ok(())
+            })
     }
 }

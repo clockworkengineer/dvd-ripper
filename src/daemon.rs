@@ -7,7 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use crate::cli::Args;
-use crate::dvd::{detect_dvd_drives, get_volume_label, normalize_dvd_path};
+use crate::domain::entities::disc::OpticalDiscFormat;
+use crate::infrastructure::optical::{detect_dvd_drives, get_volume_label, normalize_dvd_path};
 
 /// Single Responsibility (SRP/SOLID): Encapsulates optical drive state change polling.
 pub struct DaemonDriveWatcher {
@@ -81,7 +82,7 @@ pub fn process_detected_disc(
     container: &crate::AppContainer,
 ) {
     let disc_path = normalize_dvd_path(drive_path_str);
-    let disc_format = crate::dvd::detect_optical_disc_format(&disc_path);
+    let disc_format = crate::infrastructure::optical::detect_optical_disc_format(&disc_path);
     println!(
         "[Daemon Drive '{}'] New {:?} Disc Detected: {}",
         drive_path_str, disc_format, label
@@ -89,8 +90,8 @@ pub fn process_detected_disc(
     crate::api::set_drive_disc_detected(drive_path_str, label);
 
     match disc_format {
-        crate::dvd::OpticalDiscFormat::BluRay => {
-            let playlists = crate::dvd::probe_bluray_playlists(&disc_path);
+        OpticalDiscFormat::BluRay => {
+            let playlists = crate::infrastructure::optical::probe_bluray_playlists(&disc_path);
             if let Some(main_pl) = playlists.first() {
                 println!(
                     "[Daemon Drive '{}'] Blu-ray Main Playlist {} ({:.1} MB, {:.0}s)",
@@ -101,8 +102,8 @@ pub fn process_detected_disc(
                 );
             }
         }
-        crate::dvd::OpticalDiscFormat::AudioCd => {
-            let tracks = crate::dvd::probe_audio_cd_tracks(&disc_path, "Unknown Artist", label);
+        OpticalDiscFormat::AudioCd => {
+            let tracks = crate::infrastructure::optical::probe_audio_cd_tracks(&disc_path, "Unknown Artist", label);
             println!(
                 "[Daemon Drive '{}'] Audio CD detected with {} RedBook tracks.",
                 drive_path_str,
@@ -112,22 +113,12 @@ pub fn process_detected_disc(
         _ => {}
     }
 
-    if let Some(ref broker) = args.mqtt_broker {
-        let _ = crate::mqtt::publish_mqtt_status(broker, label, "Detected - Search Required", 0.0);
-    }
-    if let Some(ref webhook) = args.webhook_url {
-        let msg = format!(
-            "New DVD disc inserted into drive {}. Awaiting movie search & selection.",
-            drive_path_str
-        );
-        let _ = crate::mqtt::send_webhook_notification(
-            webhook,
+    let _ = container
+        .notifier
+        .send(&crate::domain::ports::notification::NotificationEvent::DiscDetected {
             label,
-            "Detected",
-            &msg,
-            args.webhook_secret.as_deref(),
-        );
-    }
+            drive: drive_path_str,
+        });
 
     if args.auto_rip {
         println!(
@@ -144,9 +135,9 @@ pub fn process_detected_disc(
         {
             (Some(meta.title.clone()), meta.is_series, meta.year)
         } else {
-            let cleaned = crate::dvd::clean_volume_label(label);
-            let query = crate::utils::normalize_volume_label_title(&cleaned);
-            let candidates = crate::imdb::fetch_search_candidates(&query);
+            let cleaned = crate::infrastructure::optical::clean_volume_label(label);
+            let query = crate::domain::naming::normalize_volume_label_title(&cleaned);
+            let candidates = crate::infrastructure::metadata::fetch_search_candidates(&query);
             if let Some(cand) = candidates.first() {
                 (
                     Some(cand.title.clone()),
@@ -195,7 +186,6 @@ pub fn process_detected_disc(
 }
 
 /// Launches the headless multi-drive appliance daemon loop polling optical drives for inserted DVDs.
-#[allow(dead_code)]
 pub fn run_daemon(args: Args, poll_interval_secs: u64) -> Result<()> {
     let container = std::sync::Arc::new(crate::AppContainer::build_from_args(&args));
     run_daemon_with_container(args, poll_interval_secs, container)
@@ -205,7 +195,7 @@ pub fn run_daemon(args: Args, poll_interval_secs: u64) -> Result<()> {
 pub fn resolve_daemon_drives(args: &Args) -> Vec<String> {
     let detected = detect_dvd_drives();
     if let Some(ref pool) = args.drive_pool {
-        crate::dvd::resolve_drive_pool_handles(Some(pool))
+        crate::infrastructure::optical::resolve_drive_pool_handles(Some(pool))
     } else if args.input == "auto" && !detected.is_empty() {
         detected
     } else {
@@ -266,26 +256,7 @@ pub fn run_daemon_with_container(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    struct MockInspector {
-        label: Option<String>,
-    }
-
-    impl crate::domain::ports::optical_drive::DiscInspector for MockInspector {
-        fn read_volume_label(&self, _drive_path: &Path) -> Option<String> {
-            self.label.clone()
-        }
-        fn compute_fingerprint(&self, _drive_path: &Path) -> String {
-            "mock_fp".to_string()
-        }
-        fn inspect_protection(
-            &self,
-            _drive_path: &Path,
-        ) -> crate::domain::entities::disc::DiscCopyProtectionReport {
-            Default::default()
-        }
-    }
+    use crate::domain::ports::testing::MockDiscInspector;
 
     #[test]
     fn test_daemon_drive_watcher_nonexistent_drive() {
@@ -303,9 +274,7 @@ mod tests {
         let path_str = temp_dir.to_string_lossy().to_string();
         let mut watcher = DaemonDriveWatcher::new(path_str);
 
-        let inspector = MockInspector {
-            label: Some("ALIENS_DISC".to_string()),
-        };
+        let inspector = MockDiscInspector::with_label("ALIENS_DISC");
 
         // First poll: detects new disc
         let res1 = watcher.poll_drive_state_with_inspector(Some(&inspector));
@@ -317,16 +286,12 @@ mod tests {
         assert_eq!(res2, None);
 
         // Third poll with empty label: returns None
-        let empty_inspector = MockInspector {
-            label: Some("".to_string()),
-        };
+        let empty_inspector = MockDiscInspector::with_label("");
         let res3 = watcher.poll_drive_state_with_inspector(Some(&empty_inspector));
         assert_eq!(res3, None);
 
         // Fourth poll with new disc label: returns Some("MATRIX_DISC")
-        let new_inspector = MockInspector {
-            label: Some("MATRIX_DISC".to_string()),
-        };
+        let new_inspector = MockDiscInspector::with_label("MATRIX_DISC");
         let res4 = watcher.poll_drive_state_with_inspector(Some(&new_inspector));
         assert_eq!(res4, Some("MATRIX_DISC".to_string()));
         assert_eq!(watcher.last_processed_label, "MATRIX_DISC");

@@ -1,5 +1,65 @@
+//! HTTP JSON Webhook notification sender (Discord, Slack, Ntfy, Telegram, Gotify).
+
 use crate::domain::ports::notification::{NotificationEvent, Notifier};
+use crate::infrastructure::notifications::rich_webhooks::build_discord_rich_embed;
+use crate::infrastructure::system::http::{shared_http_client, validate_safe_http_url};
 use anyhow::Result;
+
+/// Builds a unified JSON webhook payload compatible with Discord, Slack, Ntfy, Telegram, and Gotify.
+pub fn build_webhook_payload(disc_name: &str, status: &str, message: &str) -> String {
+    let text_message = format!("📀 DVD Ripper [{}] - {}: {}", disc_name, status, message);
+    serde_json::json!({
+        "appliance": "dvd-ripper",
+        "status": status,
+        "disc": disc_name,
+        "message": message,
+        "content": text_message,
+        "text": text_message,
+        "title": "DVD Ripper Alert",
+        "timestamp": crate::domain::naming::now_timestamp_str()
+    })
+    .to_string()
+}
+
+/// Sends an HTTP POST JSON webhook notification with optional Bearer / `X-Webhook-Secret` header.
+pub fn send_webhook_notification(
+    webhook_url: &str,
+    disc_name: &str,
+    status: &str,
+    message: &str,
+    webhook_secret: Option<&str>,
+) -> Result<()> {
+    let safe_url = validate_safe_http_url(webhook_url)?;
+    let lower_url = safe_url.to_ascii_lowercase();
+    let payload = if lower_url.contains("discord.com/api/webhooks/")
+        || lower_url.contains("discordapp.com/api/webhooks/")
+    {
+        build_discord_rich_embed(disc_name, status, message, None, None, None, None)
+    } else {
+        build_webhook_payload(disc_name, status, message)
+    };
+
+    let mut req = shared_http_client()
+        .post(safe_url)
+        .header("Content-Type", "application/json");
+
+    if let Some(secret) = webhook_secret
+        && !secret.trim().is_empty()
+    {
+        let clean = secret.trim();
+        req = req
+            .header("Authorization", format!("Bearer {}", clean))
+            .header("X-Webhook-Secret", clean);
+    }
+
+    let resp = req.body(payload).send()?;
+    println!(
+        "[Webhook Telemetry] Sent notification to {} (HTTP {})",
+        webhook_url,
+        resp.status()
+    );
+    Ok(())
+}
 
 /// Dispatches JSON notifications via HTTP webhook (Discord, Slack, Ntfy, generic POST).
 #[derive(Debug, Clone)]
@@ -49,9 +109,17 @@ impl Notifier for WebhookNotifier {
                 "Cancelled",
                 "Rip job was cancelled by user".to_string(),
             ),
+            NotificationEvent::DiscDetected { label, drive } => (
+                *label,
+                "Detected",
+                format!(
+                    "New DVD disc inserted into drive {}. Awaiting movie search & selection.",
+                    drive
+                ),
+            ),
         };
 
-        crate::mqtt::send_webhook_notification(
+        send_webhook_notification(
             &self.webhook_url,
             title,
             status,
@@ -67,6 +135,13 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn test_build_webhook_payload() {
+        let payload = build_webhook_payload("ALIENS", "Success", "Completed rip");
+        assert!(payload.contains("\"appliance\":\"dvd-ripper\""));
+        assert!(payload.contains("\"disc\":\"ALIENS\""));
+    }
 
     #[test]
     fn test_webhook_notifier_all_events() {
@@ -111,8 +186,7 @@ mod tests {
         ];
 
         for ev in &events {
-            let res = notifier.send(ev);
-            assert!(res.is_ok());
+            assert!(notifier.send(ev).is_ok());
         }
 
         let _ = handle.join();

@@ -1,7 +1,20 @@
+//! Tesseract-backed [`OcrProcessor`] adapter.
+
 use crate::domain::ports::ocr::OcrProcessor;
-use crate::ocr::is_tesseract_available;
-use anyhow::Result;
+use crate::infrastructure::system::process::configure_silent_command;
+use anyhow::{Context, Result, anyhow};
 use std::path::Path;
+use std::process::Command;
+
+/// Checks whether the Tesseract OCR CLI executable is available at `tesseract_bin`.
+pub fn is_tesseract_available(tesseract_bin: &str) -> bool {
+    let mut cmd = Command::new(tesseract_bin);
+    configure_silent_command(&mut cmd);
+    cmd.arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
 
 /// Tesseract-backed OCR processor implementing domain character recognition.
 #[derive(Debug, Clone)]
@@ -29,8 +42,26 @@ impl OcrProcessor for TesseractOcrService {
     }
 
     fn recognize_text(&self, image_path: &Path, lang: &str) -> Result<String> {
-        let processor = crate::ocr::TesseractOcrProcessor::new(&self.binary_path);
-        processor.recognize_text(image_path, lang)
+        let mut cmd = Command::new(&self.binary_path);
+        configure_silent_command(&mut cmd);
+        let output = cmd
+            .arg(image_path)
+            .arg("stdout")
+            .arg("-l")
+            .arg(lang)
+            .arg("--psm")
+            .arg("6")
+            .output()
+            .with_context(|| {
+                format!("Failed to execute Tesseract binary '{}'", self.binary_path)
+            })?;
+
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr);
+            Err(anyhow!("Tesseract OCR failed: {}", err.trim()))
+        }
     }
 }
 

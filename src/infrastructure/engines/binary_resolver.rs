@@ -27,7 +27,7 @@ impl<'a> ExternalBinarySpec<'a> {
     /// Probes whether the binary at `path` can be executed and exits with an accepted status code.
     pub fn check_binary(&self, path: &str) -> bool {
         let mut cmd = Command::new(path);
-        crate::utils::configure_silent_command(&mut cmd);
+        crate::infrastructure::system::configure_silent_command(&mut cmd);
         cmd.args(self.probe_args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())

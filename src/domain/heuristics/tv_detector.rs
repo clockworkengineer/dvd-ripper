@@ -78,7 +78,7 @@ pub fn detect_tv_episodes_from_titles(
     let mut episodes = Vec::with_capacity(filtered_titles.len());
 
     for (current_ep, title) in (start_ep..).zip(filtered_titles) {
-        let formatted_name = format!("{} - S{:02}E{:02}", show_name, season, current_ep);
+        let formatted_name = crate::domain::naming::format_episode_name(show_name, season, current_ep);
         episodes.push(TvEpisodeInfo {
             title_num: title.title_num,
             episode_num: current_ep,
@@ -108,7 +108,8 @@ pub fn detect_tv_episodes_from_chapters(
     }
 
     let target_secs = target_ep_duration_secs.unwrap_or(DEFAULT_CHAPTER_EPISODE_TARGET_SECS);
-    let min_ep_secs = (target_secs * 0.65).max(DEFAULT_MIN_TV_EPISODE_SECS);
+    let min_ep_secs =
+        (target_secs * BONUS_FEATURE_THRESHOLD_MULTIPLIER).max(DEFAULT_MIN_TV_EPISODE_SECS);
 
     let mut groups: Vec<(u32, u32, f64)> = Vec::new();
     let mut cur_start = chapters[0].index.max(1);
@@ -160,7 +161,8 @@ pub fn detect_tv_episodes_from_chapters(
         .enumerate()
         .map(|(idx, (s_ch, e_ch, dur))| {
             let ep_num = start_ep + idx as u32;
-            let formatted_name = format!("{} - S{:02}E{:02}", show_name, season, ep_num);
+            let formatted_name =
+                crate::domain::naming::format_episode_name(show_name, season, ep_num);
             ChapterEpisodeSpan {
                 episode: TvEpisodeInfo {
                     title_num,

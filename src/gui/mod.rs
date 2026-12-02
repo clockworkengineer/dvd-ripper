@@ -27,7 +27,7 @@ impl DvdRipperApp {
     pub fn render_ui(&mut self, ctx: &egui::Context) {
         self.poll_events(ctx);
 
-        if self.is_ripping || self.detecting {
+        if self.is_busy() {
             ctx.request_repaint();
         }
 
@@ -55,7 +55,7 @@ impl DvdRipperApp {
                 if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::O) {
                     let p = Path::new(&self.out_dir);
                     if p.exists() {
-                        crate::utils::open_folder_in_explorer(p);
+                        self.controller.open_folder(p);
                     }
                 }
                 if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F) {
@@ -64,31 +64,26 @@ impl DvdRipperApp {
                 if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::B) {
                     self.pick_output_dir();
                 }
-                if ((i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::R))
-                    || (i.key_pressed(egui::Key::Enter) && !self.detecting)
-                {
-                    let preflight = components::disk_guard::validate_preflight_checks(
+                if (((i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::R))
+                    || (i.key_pressed(egui::Key::Enter) && !self.detecting))
+                    && components::disk_guard::validate_rip_preflight(
                         &self.input_drive,
                         self.iso_mode,
                         self.is_tv_mode,
                         &self.film_name,
                         &self.out_dir,
-                    );
-                    let engine_ok = components::disk_guard::validate_engine_for_disc(
                         &self.engine,
-                        self.iso_mode,
                         self.detected_disc_format,
                         self.disc_is_encrypted,
                     )
-                    .is_ok();
-                    if preflight.is_ok() && engine_ok {
-                        self.start_ripping();
-                    }
+                    .is_ok()
+                {
+                    self.start_ripping();
                 }
             }
         });
 
-        let is_busy = self.is_ripping || self.detecting;
+        let is_busy = self.is_busy();
 
         // Drive status state
         let drive_state = if self.is_ripping {
@@ -106,13 +101,8 @@ impl DvdRipperApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             // Header Bar
             ui.horizontal(|ui| {
-                let app_heading = match self.detected_disc_format {
-                    crate::dvd::OpticalDiscFormat::BluRay => "💠 DVD & Blu-ray Ripper",
-                    crate::dvd::OpticalDiscFormat::DvdVideo => "📀 DVD & Blu-ray Ripper",
-                    crate::dvd::OpticalDiscFormat::AudioCd => "🎵 DVD & Blu-ray Ripper",
-                    crate::dvd::OpticalDiscFormat::Unknown => "💿 DVD & Blu-ray Ripper",
-                };
-                ui.heading(app_heading);
+                let fmt_style = theme::style_for_disc_format(self.detected_disc_format);
+                ui.heading(format!("{} DVD & Blu-ray Ripper", fmt_style.header_icon));
                 components::status_banner::render_drive_status_pill(ui, drive_state);
                 components::status_banner::render_disc_format_pill(
                     ui,
@@ -146,13 +136,7 @@ impl DvdRipperApp {
             // Active Tab Content
             match self.active_tab {
                 ActiveTab::Rip => {
-                    let mut start_requested = false;
-                    let mut cancel_requested = false;
-                    let mut detect_requested = false;
-                    let mut search_requested = false;
-                    let mut browse_requested = false;
-                    let mut thumb_requested = None;
-
+                    let prev_engine = self.engine.clone();
                     let disc_ctx = components::DiscViewContext::new(
                         self.detected_disc_format,
                         self.detected_volume_label.as_deref(),
@@ -160,278 +144,118 @@ impl DvdRipperApp {
                         self.disc_is_encrypted,
                         self.engine_switch_notice.as_deref(),
                     );
-                    let prev_engine = self.engine.clone();
-                    tabs::rip_tab::render_rip_tab(
-                        ui,
-                        &mut self.simple_mode,
-                        &mut self.input_drive,
-                        &disc_ctx,
-                        &mut self.engine,
-                        &mut self.film_name,
-                        &mut self.film_year,
-                        &mut self.out_dir,
-                        &self.recent_out_dirs,
-                        &self.films_dir,
-                        &self.tv_dir,
-                        &mut self.title_number,
-                        &mut self.iso_mode,
-                        &mut self.mkv,
-                        &mut self.transcode,
-                        &mut self.profile,
-                        &mut self.codec,
-                        &mut self.preset,
-                        &mut self.deinterlace,
-                        &mut self.deinterlace_algo,
-                        &mut self.denoise,
-                        &mut self.hwaccel_fallback,
-                        &mut self.all_audio,
-                        &mut self.normalize_audio,
-                        &mut self.norm_target,
-                        &mut self.dual_audio,
-                        &mut self.audio_lang,
-                        &mut self.subtitles,
-                        &mut self.sub_lang,
-                        &mut self.sub_format,
-                        &mut self.sub_forced_only,
-                        &mut self.sub_external_srt,
-                        &mut self.ocr,
-                        &mut self.ocr_lang,
-                        self.poster_texture.as_ref(),
-                        &self.rating,
-                        &self.genre,
-                        &self.plot,
-                        &self.director,
-                        &self.actors,
-                        &self.title_thumbnails,
-                        is_busy,
-                        || detect_requested = true,
-                        || search_requested = true,
-                        || browse_requested = true,
-                        |t| thumb_requested = Some(t),
-                        || start_requested = true,
-                        || cancel_requested = true,
-                    );
+                    let mut state = tabs::rip_tab::RipTabState {
+                        simple_mode: &mut self.simple_mode,
+                        input_drive: &mut self.input_drive,
+                        detected_drives: &self.cached_drives,
+                        cached_free_disk_gb: self.cached_free_disk_gb,
+                        engine: &mut self.engine,
+                        film_name: &mut self.film_name,
+                        film_year: &mut self.film_year,
+                        out_dir: &mut self.out_dir,
+                        recent_out_dirs: &self.recent_out_dirs,
+                        films_dir: &self.films_dir,
+                        tv_dir: &self.tv_dir,
+                        title_number: &mut self.title_number,
+                        iso_mode: &mut self.iso_mode,
+                        mkv: &mut self.mkv,
+                        transcode: &mut self.transcode,
+                        profile: &mut self.profile,
+                        codec: &mut self.codec,
+                        preset: &mut self.preset,
+                        deinterlace: &mut self.deinterlace,
+                        deinterlace_algo: &mut self.deinterlace_algo,
+                        denoise: &mut self.denoise,
+                        hwaccel_fallback: &mut self.hwaccel_fallback,
+                        all_audio: &mut self.all_audio,
+                        normalize_audio: &mut self.normalize_audio,
+                        norm_target: &mut self.norm_target,
+                        dual_audio: &mut self.dual_audio,
+                        audio_lang: &mut self.audio_lang,
+                        subtitles: &mut self.subtitles,
+                        sub_lang: &mut self.sub_lang,
+                        sub_format: &mut self.sub_format,
+                        sub_forced_only: &mut self.sub_forced_only,
+                        sub_external_srt: &mut self.sub_external_srt,
+                        ocr: &mut self.ocr,
+                        ocr_lang: &mut self.ocr_lang,
+                        auto_crop: &mut self.auto_crop,
+                        detelecine: &mut self.detelecine,
+                        split_chapters: &mut self.split_chapters,
+                        start_chapter: &mut self.start_chapter,
+                        end_chapter: &mut self.end_chapter,
+                        angle: &mut self.angle,
+                        custom_crf: &mut self.custom_crf,
+                        probed_stream_details: self.probed_stream_details.as_ref(),
+                        poster_texture: self.poster_texture.as_ref(),
+                        rating: &self.rating,
+                        genre: &self.genre,
+                        plot: &self.plot,
+                        director: &self.director,
+                        actors: &self.actors,
+                        title_thumbnails: &self.title_thumbnails,
+                    };
+                    let action = tabs::rip_tab::render_rip_tab(ui, &disc_ctx, &mut state, is_busy);
 
                     if self.engine != prev_engine {
                         self.engine_switch_notice = None;
-                        self.save_engine_preferences();
+                        self.save_persisted_preferences();
                     }
 
-                    if detect_requested {
-                        self.trigger_detection();
-                    }
-                    if search_requested {
-                        self.trigger_custom_search();
-                    }
-                    if browse_requested {
-                        self.pick_output_dir();
-                    }
-                    if let Some(t) = thumb_requested {
-                        self.trigger_thumbnail_preview(t);
-                    }
-                    if start_requested {
-                        self.start_ripping();
-                    }
-                    if cancel_requested {
-                        self.show_confirm_cancel = true;
-                    }
-
-                    if !self.simple_mode && !self.iso_mode {
-                        let mut preview_requested = false;
-                        let mut queue_requested = false;
-                        let mut auto_crf_requested = false;
-                        ui.add_space(4.0);
-                        ui.add_enabled_ui(!is_busy, |ui| {
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("🔬 Pro Video Pipeline, Chapters & Live Preview")
-                                            .strong(),
-                                    );
-                                    if let Some(ref details) = self.probed_stream_details {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "• {} Chapters | {} Audio | {} Subtitles | {} Angle(s)",
-                                                details.chapters.len(),
-                                                details.audio_streams.len(),
-                                                details.subtitle_streams.len(),
-                                                details.angles
-                                            ))
-                                            .small()
-                                            .color(theme::ACCENT_COLOR),
-                                        );
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut self.auto_crop, "✂ Auto-Crop Black Bars")
-                                        .on_hover_text("Automatically detect and crop letterbox/pillarbox borders (-vf cropdetect)");
-                                    ui.checkbox(&mut self.detelecine, "🎞 Inverse Telecine (IVTC)")
-                                        .on_hover_text("Restore 29.97fps telecined NTSC film to 23.976fps progressive (-vf fieldmatch,yadif,decimate)");
-                                    ui.checkbox(&mut self.split_chapters, "🔪 Split by Chapters")
-                                        .on_hover_text("Split Play-All / Concert / Anthology titles by chapter markers");
-
-                                    ui.separator();
-                                    let mut ch_start = self.start_chapter.unwrap_or(0);
-                                    ui.label("Ch Start:");
-                                    if ui
-                                        .add(egui::DragValue::new(&mut ch_start).range(0..=99))
-                                        .on_hover_text("0 = Start from Chapter 1")
-                                        .changed()
-                                    {
-                                        self.start_chapter = if ch_start == 0 { None } else { Some(ch_start) };
-                                    }
-                                    let mut ch_end = self.end_chapter.unwrap_or(0);
-                                    ui.label("End:");
-                                    if ui
-                                        .add(egui::DragValue::new(&mut ch_end).range(0..=99))
-                                        .on_hover_text("0 = Rip through final chapter")
-                                        .changed()
-                                    {
-                                        self.end_chapter = if ch_end == 0 { None } else { Some(ch_end) };
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    let mut angle_val = self.angle.unwrap_or(1);
-                                    ui.label("Angle:");
-                                    if ui
-                                        .add(egui::DragValue::new(&mut angle_val).range(1..=9))
-                                        .on_hover_text("Select multi-angle camera track (1..9)")
-                                        .changed()
-                                    {
-                                        self.angle = if angle_val <= 1 { None } else { Some(angle_val) };
-                                    }
-
-                                    ui.separator();
-                                    let mut crf_val = self.custom_crf.unwrap_or(0);
-                                    ui.label("CRF:");
-                                    if ui
-                                        .add(egui::DragValue::new(&mut crf_val).range(0..=40))
-                                        .on_hover_text("0 = Use profile default; 16-24 = custom Constant Rate Factor")
-                                        .changed()
-                                    {
-                                        self.custom_crf = if crf_val == 0 { None } else { Some(crf_val) };
-                                    }
-                                    let is_bluray = self.detected_disc_format.is_bluray();
-                                    let auto_crf_resp = ui.add_enabled(
-                                        !is_bluray,
-                                        egui::Button::new("🎯 Auto-CRF (SSIM)"),
-                                    );
-                                    if is_bluray {
-                                        auto_crf_resp.on_disabled_hover_text(
-                                            "DVD-Video only: Auto-CRF probing uses FFmpeg's dvdvideo demuxer.",
-                                        );
-                                    } else if auto_crf_resp
-                                        .on_hover_text("Probe video complexity to calculate optimal CRF for 98% SSIM perceptual quality")
-                                        .clicked()
-                                    {
-                                        auto_crf_requested = true;
-                                    }
-
-                                    ui.separator();
-                                    let preview_resp = ui.add_enabled(
-                                        !is_bluray,
-                                        egui::Button::new("🎬 Preview 10s Sample"),
-                                    );
-                                    if is_bluray {
-                                        preview_resp.on_disabled_hover_text(
-                                            "DVD-Video only: live 10s preview uses FFmpeg's dvdvideo demuxer.",
-                                        );
-                                    } else if preview_resp
-                                        .on_hover_text("Encode a 10-second sample clip with active filters to verify quality before ripping")
-                                        .clicked()
-                                    {
-                                        preview_requested = true;
-                                    }
-                                    if ui
-                                        .button("➕ Add to Queue")
-                                        .on_hover_text("Add this disc to the batch job queue")
-                                        .clicked()
-                                    {
-                                        queue_requested = true;
-                                    }
-                                });
-                            });
-                        });
-                        if auto_crf_requested {
-                            self.trigger_auto_crf();
-                        }
-                        if preview_requested {
-                            self.trigger_preview_clip();
-                        }
-                        if queue_requested {
-                            self.enqueue_current_disc();
+                    if let Some(act) = action {
+                        use tabs::rip_tab::RipTabAction;
+                        match act {
+                            RipTabAction::DetectDrive => self.trigger_detection(),
+                            RipTabAction::SearchMetadata => self.trigger_custom_search(),
+                            RipTabAction::BrowseOutDir => self.pick_output_dir(),
+                            RipTabAction::OpenOutDir => {
+                                let p = Path::new(&self.out_dir);
+                                if p.exists() {
+                                    self.controller.open_folder(p);
+                                }
+                            }
+                            RipTabAction::PreviewThumb(t) => self.trigger_thumbnail_preview(t),
+                            RipTabAction::AutoCrf => self.trigger_auto_crf(),
+                            RipTabAction::PreviewClip => self.trigger_preview_clip(),
+                            RipTabAction::EnqueueCurrent => self.enqueue_current_disc(),
+                            RipTabAction::StartRip => self.start_ripping(),
+                            RipTabAction::CancelRip => self.show_confirm_cancel = true,
                         }
                     }
                 }
                 ActiveTab::Queue => {
-                    let mut enqueue_req = false;
-                    let mut move_up_id = None;
-                    let mut move_down_id = None;
-                    let mut remove_id = None;
-                    let mut clear_req = false;
-                    let mut process_next_req = false;
-
-                    tabs::queue_tab::render_queue_tab(
+                    if let Some(act) = tabs::queue_tab::render_queue_tab(
                         ui,
                         &self.queued_jobs,
                         &mut self.spool_mode,
                         is_busy,
-                        || enqueue_req = true,
-                        |id| move_up_id = Some(id.to_string()),
-                        |id| move_down_id = Some(id.to_string()),
-                        |id| remove_id = Some(id.to_string()),
-                        || clear_req = true,
-                    );
-
-                    if !self.queued_jobs.is_empty() {
-                        ui.add_space(4.0);
-                        ui.add_enabled_ui(!is_busy, |ui| {
-                            if ui
-                                .button(
-                                    egui::RichText::new("▶ Process Next Queued / Spooled Job")
-                                        .strong()
-                                        .color(theme::ACCENT_COLOR),
-                                )
-                                .on_hover_text("Pop the highest-priority spooled or queued disc job and start encoding")
-                                .clicked()
-                            {
-                                process_next_req = true;
+                    ) {
+                        use tabs::queue_tab::QueueTabAction;
+                        let queue_repo = self.controller.container().job_queue_repo.clone();
+                        match act {
+                            QueueTabAction::EnqueueCurrent => self.enqueue_current_disc(),
+                            QueueTabAction::ProcessNext => self.start_next_queued_job(),
+                            QueueTabAction::MoveUp(id) => {
+                                queue_repo.move_job_up(&id);
+                                self.queued_jobs = queue_repo.list_jobs();
                             }
-                        });
-                    }
-
-                    if process_next_req {
-                        self.start_next_queued_job();
-                    }
-
-                    if enqueue_req {
-                        self.enqueue_current_disc();
-                    }
-                    let queue_repo = self.controller.container().job_queue_repo.clone();
-                    if let Some(id) = move_up_id {
-                        queue_repo.move_job_up(&id);
-                        self.queued_jobs = queue_repo.list_jobs();
-                    }
-                    if let Some(id) = move_down_id {
-                        queue_repo.move_job_down(&id);
-                        self.queued_jobs = queue_repo.list_jobs();
-                    }
-                    if let Some(id) = remove_id {
-                        queue_repo.remove_job(&id);
-                        self.queued_jobs = queue_repo.list_jobs();
-                    }
-                    if clear_req {
-                        queue_repo.clear_queue();
-                        self.queued_jobs.clear();
+                            QueueTabAction::MoveDown(id) => {
+                                queue_repo.move_job_down(&id);
+                                self.queued_jobs = queue_repo.list_jobs();
+                            }
+                            QueueTabAction::RemoveJob(id) => {
+                                queue_repo.remove_job(&id);
+                                self.queued_jobs = queue_repo.list_jobs();
+                            }
+                            QueueTabAction::ClearQueue => {
+                                queue_repo.clear_queue();
+                                self.queued_jobs.clear();
+                            }
+                        }
                     }
                 }
                 ActiveTab::TvSeries => {
-                    let mut scan_requested = false;
-                    let mut start_batch = false;
-                    let mut cancel_batch = false;
-                    let mut thumb_req = None;
-                    let mut range_changed = false;
-
+                    let prev_engine = self.engine.clone();
                     let disc_ctx = components::DiscViewContext::new(
                         self.detected_disc_format,
                         self.detected_volume_label.as_deref(),
@@ -439,53 +263,44 @@ impl DvdRipperApp {
                         self.disc_is_encrypted,
                         self.engine_switch_notice.as_deref(),
                     );
-                    let prev_engine = self.engine.clone();
-                    tabs::tv_tab::render_tv_tab(
-                        ui,
-                        &disc_ctx,
-                        &mut self.engine,
-                        &mut self.film_name,
-                        &mut self.season_number,
-                        &mut self.start_episode,
-                        &mut self.end_episode,
-                        &mut self.auto_boxset,
-                        &mut self.all_episodes,
-                        &self.detected_episodes,
-                        &self.completed_episodes,
-                        self.current_ripping_title,
-                        &self.title_thumbnails,
-                        is_busy,
-                        || range_changed = true,
-                        || scan_requested = true,
-                        |t| thumb_req = Some(t),
-                        || start_batch = true,
-                        || cancel_batch = true,
-                    );
+                    let mut state = tabs::tv_tab::TvTabState {
+                        engine: &mut self.engine,
+                        show_name: &mut self.film_name,
+                        season_number: &mut self.season_number,
+                        start_episode: &mut self.start_episode,
+                        end_episode: &mut self.end_episode,
+                        auto_boxset: &mut self.auto_boxset,
+                        all_episodes: &mut self.all_episodes,
+                        detected_episodes: &self.detected_episodes,
+                        completed_episodes: &self.completed_episodes,
+                        current_ripping_title: self.current_ripping_title,
+                        title_thumbnails: &self.title_thumbnails,
+                    };
+                    let outcome = tabs::tv_tab::render_tv_tab(ui, &disc_ctx, &mut state, is_busy);
 
                     if self.engine != prev_engine {
                         self.engine_switch_notice = None;
-                        self.save_engine_preferences();
+                        self.save_persisted_preferences();
                     }
-                    if range_changed {
+                    if outcome.range_changed {
                         self.update_detected_episode_names();
                     }
-                    if scan_requested {
+                    if outcome.scan_disc {
                         self.trigger_tv_scan();
                     }
-                    if let Some(t) = thumb_req {
+                    if let Some(t) = outcome.preview_thumb {
                         self.trigger_thumbnail_preview(t);
                     }
-                    if start_batch {
+                    if outcome.start_batch_rip {
                         self.all_episodes = true;
                         self.is_tv_mode = true;
                         self.start_ripping();
                     }
-                    if cancel_batch {
+                    if outcome.cancel_rip {
                         self.show_confirm_cancel = true;
                     }
                 }
                 ActiveTab::Benchmark => {
-                    let mut bench_requested = false;
                     let disc_ctx = components::DiscViewContext::new(
                         self.detected_disc_format,
                         self.detected_volume_label.as_deref(),
@@ -493,42 +308,41 @@ impl DvdRipperApp {
                         self.disc_is_encrypted,
                         self.engine_switch_notice.as_deref(),
                     );
-                    ui.add_enabled_ui(!is_busy, |ui| {
-                        tabs::benchmark_tab::render_benchmark_tab(
-                            ui,
-                            &mut self.input_drive,
-                            &disc_ctx,
-                            self.benchmark_report.as_ref(),
-                            is_busy,
-                            || bench_requested = true,
-                        );
-                    });
+                    let bench_requested = ui
+                        .add_enabled_ui(!is_busy, |ui| {
+                            tabs::benchmark_tab::render_benchmark_tab(
+                                ui,
+                                &mut self.input_drive,
+                                &self.cached_drives,
+                                &disc_ctx,
+                                self.benchmark_report.as_ref(),
+                                is_busy,
+                            )
+                        })
+                        .inner;
                     if bench_requested {
                         self.trigger_benchmark();
                     }
                 }
                 ActiveTab::History => {
-                    let mut clear_requested = false;
-                    ui.add_enabled_ui(!is_busy, |ui| {
-                        tabs::history_tab::render_history_tab(
-                            ui,
-                            &self.history,
-                            &mut self.history_filter,
-                            || clear_requested = true,
-                        );
-                    });
-                    if clear_requested {
-                        self.show_confirm_clear = true;
+                    let action = ui
+                        .add_enabled_ui(!is_busy, |ui| {
+                            tabs::history_tab::render_history_tab(
+                                ui,
+                                &self.history,
+                                &mut self.history_filter,
+                            )
+                        })
+                        .inner;
+                    if let Some(act) = action {
+                        use tabs::history_tab::HistoryTabAction;
+                        match act {
+                            HistoryTabAction::RequestClear => self.show_confirm_clear = true,
+                            HistoryTabAction::OpenFolder(path) => self.controller.open_folder(&path),
+                        }
                     }
                 }
                 ActiveTab::Settings => {
-                    let mut browse_req = false;
-                    let mut browse_handbrake_req = false;
-                    let mut browse_makemkv_req = false;
-                    let mut browse_log_req = false;
-                    let mut open_log_req = false;
-                    let mut reset_req = false;
-
                     let prev_engine = self.engine.clone();
                     let prev_handbrake = self.handbrake_path.clone();
                     let prev_makemkv = self.makemkv_path.clone();
@@ -542,72 +356,58 @@ impl DvdRipperApp {
                         self.disc_is_encrypted,
                         self.engine_switch_notice.as_deref(),
                     );
-                    ui.add_enabled_ui(!is_busy, |ui| {
-                        tabs::settings_tab::render_settings_tab(
-                            ui,
-                            &disc_ctx,
-                            &mut self.out_dir,
-                            &mut self.films_dir,
-                            &mut self.tv_dir,
-                            &mut self.codec,
-                            &mut self.profile,
-                            &mut self.preset,
-                            &mut self.engine,
-                            &mut self.handbrake_path,
-                            &mut self.makemkv_path,
-                            &mut self.normalize_audio,
-                            &mut self.norm_target,
-                            &mut self.hwaccel_fallback,
-                            &mut self.min_free_gb,
-                            &mut self.webhook_url,
-                            &mut self.no_eject,
-                            &mut self.checksum,
-                            &mut self.nfo,
-                            &mut self.file_log_enabled,
-                            &mut self.log_file,
-                            || browse_req = true,
-                            || browse_handbrake_req = true,
-                            || browse_makemkv_req = true,
-                            || browse_log_req = true,
-                            || open_log_req = true,
-                            || reset_req = true,
-                        );
-                    });
+                    let action = ui
+                        .add_enabled_ui(!is_busy, |ui| {
+                            let mut state = tabs::settings_tab::SettingsTabState {
+                                out_dir: &mut self.out_dir,
+                                films_dir: &mut self.films_dir,
+                                tv_dir: &mut self.tv_dir,
+                                codec: &mut self.codec,
+                                profile: &mut self.profile,
+                                preset: &mut self.preset,
+                                engine: &mut self.engine,
+                                handbrake_path: &mut self.handbrake_path,
+                                makemkv_path: &mut self.makemkv_path,
+                                normalize_audio: &mut self.normalize_audio,
+                                norm_target: &mut self.norm_target,
+                                hwaccel_fallback: &mut self.hwaccel_fallback,
+                                min_free_gb: &mut self.min_free_gb,
+                                webhook_url: &mut self.webhook_url,
+                                no_eject: &mut self.no_eject,
+                                checksum: &mut self.checksum,
+                                nfo: &mut self.nfo,
+                                file_log_enabled: &mut self.file_log_enabled,
+                                log_file: &mut self.log_file,
+                            };
+                            tabs::settings_tab::render_settings_tab(ui, &disc_ctx, &mut state)
+                        })
+                        .inner;
 
                     if self.engine != prev_engine
                         || self.handbrake_path != prev_handbrake
                         || self.makemkv_path != prev_makemkv
+                        || self.file_log_enabled != prev_log_enabled
+                        || self.log_file != prev_log_file
                     {
                         if self.engine != prev_engine {
                             self.engine_switch_notice = None;
                         }
-                        self.save_engine_preferences();
+                        self.save_persisted_preferences();
                     }
 
-                    if self.file_log_enabled != prev_log_enabled || self.log_file != prev_log_file {
-                        self.save_logging_preference();
-                    }
-
-                    if browse_req {
-                        self.pick_output_dir();
-                    }
-                    if browse_handbrake_req {
-                        self.pick_handbrake_binary();
-                    }
-                    if browse_makemkv_req {
-                        self.pick_makemkv_binary();
-                    }
-                    if browse_log_req {
-                        self.pick_log_file();
-                    }
-                    if open_log_req {
-                        self.open_log_file();
-                    }
-                    if reset_req {
-                        self.reset_to_defaults();
-                        self.save_current_output_dir_preference();
-                        self.save_engine_preferences();
-                        self.save_logging_preference();
+                    if let Some(act) = action {
+                        use tabs::settings_tab::SettingsTabAction;
+                        match act {
+                            SettingsTabAction::BrowseOutDir => self.pick_output_dir(),
+                            SettingsTabAction::BrowseHandBrake => self.pick_handbrake_binary(),
+                            SettingsTabAction::BrowseMakeMkv => self.pick_makemkv_binary(),
+                            SettingsTabAction::BrowseLogFile => self.pick_log_file(),
+                            SettingsTabAction::OpenLogFile => self.open_log_file(),
+                            SettingsTabAction::ResetDefaults => {
+                                self.reset_to_defaults();
+                                self.save_persisted_preferences();
+                            }
+                        }
                     }
                 }
             }
@@ -669,7 +469,7 @@ impl DvdRipperApp {
         );
         if do_clear_history {
             self.history.clear();
-            let _ = crate::history::clear_history(None);
+            let _ = self.controller.clear_history(None);
         }
 
         // Synchronize and persist main window and subwindow position & size
@@ -869,15 +669,8 @@ mod tests {
     #[test]
     fn test_render_ui_across_all_tabs_and_modals() {
         let ctx = egui::Context::default();
-        let tabs = [
-            ActiveTab::Rip,
-            ActiveTab::TvSeries,
-            ActiveTab::Benchmark,
-            ActiveTab::History,
-            ActiveTab::Settings,
-        ];
 
-        for tab in tabs {
+        for tab in ActiveTab::ALL {
             let mut app = DvdRipperApp::default();
             app.active_tab = tab;
             app.is_ripping = false;
@@ -886,7 +679,7 @@ mod tests {
             app.show_help_modal = true;
             app.show_confirm_cancel = true;
             app.show_confirm_clear = true;
-            app.history = vec![crate::history::RipRecord::new(
+            app.history = vec![crate::domain::entities::RipRecord::new(
                 "Test", "Movie", "out.mp4", "Success",
             )];
 
@@ -914,15 +707,8 @@ mod tests {
     #[test]
     fn test_render_ui_cancel_button_and_disabled_state_when_ripping() {
         let ctx = egui::Context::default();
-        let tabs = [
-            ActiveTab::Rip,
-            ActiveTab::TvSeries,
-            ActiveTab::Benchmark,
-            ActiveTab::History,
-            ActiveTab::Settings,
-        ];
 
-        for tab in tabs {
+        for tab in ActiveTab::ALL {
             let mut app = DvdRipperApp::default();
             app.active_tab = tab;
             app.is_ripping = true;
@@ -972,7 +758,7 @@ mod tests {
 
         // Inserting a Blu-ray with AACS must auto-switch away from DVD-only ffmpeg
         let _ = app.event_tx.send(ProgressEvent::DiscFormatDetected {
-            format: crate::dvd::OpticalDiscFormat::BluRay,
+            format: crate::domain::entities::disc::OpticalDiscFormat::BluRay,
             volume_label: Some("DUNE_PART_TWO".to_string()),
             drive_path: "D:\\".to_string(),
             is_encrypted: true,
@@ -981,7 +767,7 @@ mod tests {
 
         assert_eq!(
             app.detected_disc_format,
-            crate::dvd::OpticalDiscFormat::BluRay
+            crate::domain::entities::disc::OpticalDiscFormat::BluRay
         );
         assert!(app.disc_is_encrypted);
         assert_eq!(app.detected_volume_label.as_deref(), Some("DUNE_PART_TWO"));
@@ -991,7 +777,7 @@ mod tests {
         // Switching to native on unencrypted Blu-ray also auto-switches to auto
         app.engine = "native".to_string();
         app.apply_detected_disc_format(
-            crate::dvd::OpticalDiscFormat::BluRay,
+            crate::domain::entities::disc::OpticalDiscFormat::BluRay,
             Some("HOME_BD".to_string()),
             "D:\\".to_string(),
             false,
@@ -1002,7 +788,7 @@ mod tests {
         app.engine = "makemkv+ffmpeg".to_string();
         app.engine_switch_notice = None;
         app.apply_detected_disc_format(
-            crate::dvd::OpticalDiscFormat::BluRay,
+            crate::domain::entities::disc::OpticalDiscFormat::BluRay,
             Some("DUNE_PART_TWO".to_string()),
             "D:\\".to_string(),
             true,
@@ -1013,14 +799,14 @@ mod tests {
         // Inserting a DVD-Video preserves DVD engines such as native and ffmpeg
         app.engine = "native".to_string();
         app.apply_detected_disc_format(
-            crate::dvd::OpticalDiscFormat::DvdVideo,
+            crate::domain::entities::disc::OpticalDiscFormat::DvdVideo,
             Some("THE_MATRIX".to_string()),
             "D:\\".to_string(),
             false,
         );
         assert_eq!(
             app.detected_disc_format,
-            crate::dvd::OpticalDiscFormat::DvdVideo
+            crate::domain::entities::disc::OpticalDiscFormat::DvdVideo
         );
         assert_eq!(app.engine, "native");
     }
@@ -1030,22 +816,22 @@ mod tests {
         let ctx = egui::Context::default();
         for (format, encrypted, label) in [
             (
-                crate::dvd::OpticalDiscFormat::DvdVideo,
+                crate::domain::entities::disc::OpticalDiscFormat::DvdVideo,
                 false,
                 Some("ALIENS_DVD"),
             ),
             (
-                crate::dvd::OpticalDiscFormat::BluRay,
+                crate::domain::entities::disc::OpticalDiscFormat::BluRay,
                 false,
                 Some("HOME_BDMV"),
             ),
             (
-                crate::dvd::OpticalDiscFormat::BluRay,
+                crate::domain::entities::disc::OpticalDiscFormat::BluRay,
                 true,
                 Some("BLADE_RUNNER_BD"),
             ),
             (
-                crate::dvd::OpticalDiscFormat::AudioCd,
+                crate::domain::entities::disc::OpticalDiscFormat::AudioCd,
                 false,
                 Some("AUDIO_CD"),
             ),

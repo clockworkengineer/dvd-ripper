@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 /// Queries available free disk space on the specified directory in bytes.
 #[cfg(target_os = "windows")]
 pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
     // 1. Attempt to create destination directory so it exists
@@ -38,15 +37,9 @@ pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
     }
 
     // 4. Windows API requires root paths to have a trailing backslash (e.g. "C:\\")
-    let target_str = target.to_string_lossy();
-    let normalized = if target_str.len() == 2 && target_str.ends_with(':') {
-        format!("{}\\", target_str)
-    } else {
-        target_str.to_string()
-    };
-
-    let mut path_wide: Vec<u16> = std::ffi::OsStr::new(&normalized).encode_wide().collect();
-    path_wide.push(0);
+    let normalized =
+        crate::infrastructure::optical::disc_analysis::normalize_dvd_path(&target.to_string_lossy());
+    let path_wide = crate::infrastructure::system::win32::to_wide_null(normalized.as_os_str());
 
     let mut free_bytes_available: u64 = 0;
     let mut total_number_of_bytes: u64 = 0;

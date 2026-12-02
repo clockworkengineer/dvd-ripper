@@ -78,14 +78,13 @@ impl Transcoder for AutoFallbackTranscoder {
             {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    let err_str = err.to_string();
-                    if err_str.contains("cancelled by user") {
+                    if crate::domain::entities::DvdError::is_cancelled(&err, cancel_flag.as_ref()) {
                         return Err(err);
                     }
                     if let Some(obs) = observer {
                         obs.on_log(&format!(
                             "[Auto Engine Fallback] Engine '{}' failed: {}",
-                            name, err_str
+                            name, err
                         ));
                     }
                     last_error = Some(err);
@@ -100,39 +99,17 @@ impl Transcoder for AutoFallbackTranscoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ports::testing::RecordingProgressObserver;
+    use crate::domain::ports::testing::{MockTranscoder, RecordingProgressObserver};
     use std::path::Path;
 
-    struct DummyEngine {
-        fail: bool,
-        cancel: bool,
-    }
-
-    impl Transcoder for DummyEngine {
-        fn transcode(
-            &self,
-            _job: &TranscodeJob,
-            _observer: Option<&dyn ProgressObserver>,
-            _cancel_flag: Option<Arc<AtomicBool>>,
-        ) -> Result<()> {
-            if self.cancel {
-                return Err(anyhow!("operation cancelled by user"));
-            }
-            if self.fail {
-                return Err(anyhow!("demux error: bad sector"));
-            }
-            Ok(())
-        }
-    }
-
     fn sample_job() -> TranscodeJob<'static> {
-        TranscodeJob {
-            source_dvd: Path::new("D:\\"),
-            output_path: Path::new("out.mkv"),
-            title_number: 1,
-            display_title: "Title 1",
-            expected_duration_secs: Some(3600.0),
-        }
+        TranscodeJob::new(
+            Path::new("D:\\"),
+            1,
+            Path::new("out.mkv"),
+            "Title 1",
+            Some(3600.0),
+        )
     }
 
     #[test]
@@ -150,14 +127,8 @@ mod tests {
 
     #[test]
     fn test_fallback_first_succeeds() {
-        let e1 = Arc::new(DummyEngine {
-            fail: false,
-            cancel: false,
-        });
-        let e2 = Arc::new(DummyEngine {
-            fail: true,
-            cancel: false,
-        });
+        let e1 = Arc::new(MockTranscoder::new());
+        let e2 = Arc::new(MockTranscoder::failing_with("demux error: bad sector"));
         let fallback = AutoFallbackTranscoder::new(vec![("engine1", e1), ("engine2", e2)]);
 
         let job = sample_job();
@@ -168,14 +139,8 @@ mod tests {
 
     #[test]
     fn test_fallback_first_fails_second_succeeds() {
-        let e1 = Arc::new(DummyEngine {
-            fail: true,
-            cancel: false,
-        });
-        let e2 = Arc::new(DummyEngine {
-            fail: false,
-            cancel: false,
-        });
+        let e1 = Arc::new(MockTranscoder::failing_with("demux error: bad sector"));
+        let e2 = Arc::new(MockTranscoder::new());
         let fallback = AutoFallbackTranscoder::new(vec![("engine1", e1), ("engine2", e2)]);
 
         let job = sample_job();
@@ -189,14 +154,8 @@ mod tests {
 
     #[test]
     fn test_fallback_all_fail() {
-        let e1 = Arc::new(DummyEngine {
-            fail: true,
-            cancel: false,
-        });
-        let e2 = Arc::new(DummyEngine {
-            fail: true,
-            cancel: false,
-        });
+        let e1 = Arc::new(MockTranscoder::failing_with("demux error: bad sector"));
+        let e2 = Arc::new(MockTranscoder::failing_with("demux error: bad sector"));
         let fallback = AutoFallbackTranscoder::new(vec![("engine1", e1), ("engine2", e2)]);
 
         let job = sample_job();
@@ -208,10 +167,7 @@ mod tests {
 
     #[test]
     fn test_fallback_cancellation_pre_flag() {
-        let e1 = Arc::new(DummyEngine {
-            fail: false,
-            cancel: false,
-        });
+        let e1 = Arc::new(MockTranscoder::new());
         let fallback = AutoFallbackTranscoder::new(vec![("engine1", e1)]);
 
         let job = sample_job();
@@ -223,14 +179,8 @@ mod tests {
 
     #[test]
     fn test_fallback_cancellation_from_sub_engine_aborts_fallback() {
-        let e1 = Arc::new(DummyEngine {
-            fail: false,
-            cancel: true,
-        });
-        let e2 = Arc::new(DummyEngine {
-            fail: false,
-            cancel: false,
-        });
+        let e1 = Arc::new(MockTranscoder::cancelled());
+        let e2 = Arc::new(MockTranscoder::new());
         let fallback = AutoFallbackTranscoder::new(vec![("engine1", e1), ("engine2", e2)]);
 
         let job = sample_job();

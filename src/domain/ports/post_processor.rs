@@ -55,15 +55,11 @@ impl PostProcessContext {
         dvd_path: PathBuf,
         poster_bytes: Option<Vec<u8>>,
     ) -> Self {
-        Self {
-            output_file,
-            title: title.to_string(),
-            year,
-            media_type: media_type.to_string(),
-            poster_bytes,
-            dvd_path,
-            ..Default::default()
-        }
+        let mut ctx = Self::new(output_file, title, dvd_path)
+            .with_year(year)
+            .with_poster_bytes(poster_bytes);
+        ctx.media_type = media_type.to_string();
+        ctx
     }
 
     pub fn with_year(mut self, year: Option<u32>) -> Self {
@@ -124,30 +120,19 @@ pub trait PostProcessor: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct MockPostProcessor {
-        called: std::sync::atomic::AtomicBool,
-    }
-
-    impl PostProcessor for MockPostProcessor {
-        fn process(&self, _ctx: &PostProcessContext) -> Result<()> {
-            self.called.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }
-    }
+    use crate::domain::ports::testing::RecordingPostProcessor;
 
     #[test]
     fn test_mock_post_processor() {
-        let proc = MockPostProcessor {
-            called: std::sync::atomic::AtomicBool::new(false),
-        };
+        let proc = RecordingPostProcessor::new();
         let ctx = PostProcessContext::new(
             Some(PathBuf::from("test.mp4")),
             "Inception",
             PathBuf::from("D:\\"),
         );
         proc.process(&ctx).unwrap();
-        assert!(proc.called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(proc.was_called());
+        assert_eq!(proc.recorded_titles(), vec!["Inception".to_string()]);
     }
 
     #[test]

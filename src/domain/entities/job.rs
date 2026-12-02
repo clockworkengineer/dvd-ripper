@@ -50,21 +50,19 @@ pub struct RipRecord {
 
 impl RipRecord {
     pub fn new(title: &str, media_type: &str, output_path: &str, status: &str) -> Self {
-        let now = chrono::Local::now();
-        Self {
-            title: title.to_string(),
-            media_type: media_type.to_string(),
-            output_path: output_path.to_string(),
-            timestamp: now.format("%Y-%m-%d %H:%M:%S").to_string(),
-            status: status.to_string(),
-            disc_label: None,
-            year: None,
-            duration_secs: None,
-            file_size_bytes: None,
-            video_codec: None,
-            audio_lang: None,
-            subtitles_enabled: None,
-        }
+        Self::with_details(
+            title,
+            media_type,
+            output_path,
+            status,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -149,6 +147,12 @@ pub enum ProgressEvent {
         output_path: PathBuf,
     },
     BenchmarkFinished(DriveBenchmarkReport),
+    BenchmarkFailed(String),
+    DetectionFailed(String),
+    AutoCrfReady {
+        crf: u8,
+        mean_ssim: f64,
+    },
     DetectedTitle {
         title_num: u32,
         duration_secs: f64,

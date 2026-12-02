@@ -2,22 +2,30 @@
 //! Allows users to enqueue multiple optical discs, spool discs to NVMe/SSD so the tray frees up in minutes,
 //! and reorder or manage background transcoding jobs.
 
-use crate::queue::JobItem;
+use super::super::theme;
+use crate::domain::entities::JobItem;
 use eframe::egui;
 
-/// Renders the batch job queue management tab.
-#[allow(clippy::too_many_arguments)]
+/// Typed user action emitted by the Batch Job Queue tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueTabAction {
+    EnqueueCurrent,
+    MoveUp(String),
+    MoveDown(String),
+    RemoveJob(String),
+    ClearQueue,
+    ProcessNext,
+}
+
+/// Renders the batch job queue management tab and returns any triggered [`QueueTabAction`].
 pub fn render_queue_tab(
     ui: &mut egui::Ui,
     jobs: &[JobItem],
     spool_mode: &mut bool,
     is_busy: bool,
-    on_enqueue_current: impl FnOnce(),
-    mut on_move_up: impl FnMut(&str),
-    mut on_move_down: impl FnMut(&str),
-    mut on_remove_job: impl FnMut(&str),
-    on_clear_queue: impl FnOnce(),
-) {
+) -> Option<QueueTabAction> {
+    let mut action = None;
+
     ui.add_enabled_ui(!is_busy, |ui| {
         ui.group(|ui| {
             ui.horizontal(|ui| {
@@ -25,14 +33,11 @@ pub fn render_queue_tab(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !jobs.is_empty()
                         && ui
-                            .button(
-                                egui::RichText::new("🗑 Clear Queue")
-                                    .color(super::super::theme::DANGER_COLOR),
-                            )
+                            .button(egui::RichText::new("🗑 Clear Queue").color(theme::DANGER_COLOR))
                             .on_hover_text("Remove all queued jobs")
                             .clicked()
                     {
-                        on_clear_queue();
+                        action = Some(QueueTabAction::ClearQueue);
                     }
                 });
             });
@@ -53,7 +58,7 @@ pub fn render_queue_tab(
                     .on_hover_text("Enqueue the currently configured Movie or TV Series disc")
                     .clicked()
                 {
-                    on_enqueue_current();
+                    action = Some(QueueTabAction::EnqueueCurrent);
                 }
 
                 ui.separator();
@@ -92,7 +97,7 @@ pub fn render_queue_tab(
                                 );
                                 ui.label(
                                     egui::RichText::new(format!("[{}]", job.media_type))
-                                        .color(super::super::theme::ACCENT_COLOR)
+                                        .color(theme::ACCENT_COLOR)
                                         .small(),
                                 );
                                 ui.label(egui::RichText::new(&job.title).strong());
@@ -103,7 +108,7 @@ pub fn render_queue_tab(
                                 );
                                 ui.label(
                                     egui::RichText::new(&job.status)
-                                        .color(egui::Color32::from_rgb(0, 200, 120))
+                                        .color(theme::SUCCESS_COLOR)
                                         .small(),
                                 );
 
@@ -115,21 +120,24 @@ pub fn render_queue_tab(
                                             .on_hover_text("Remove job from queue")
                                             .clicked()
                                         {
-                                            on_remove_job(&job.id);
+                                            action = Some(QueueTabAction::RemoveJob(job.id.clone()));
                                         }
                                         if ui
-                                            .add_enabled(idx + 1 < jobs.len(), egui::Button::new("⬇").small())
+                                            .add_enabled(
+                                                idx + 1 < jobs.len(),
+                                                egui::Button::new("⬇").small(),
+                                            )
                                             .on_hover_text("Move Down in priority")
                                             .clicked()
                                         {
-                                            on_move_down(&job.id);
+                                            action = Some(QueueTabAction::MoveDown(job.id.clone()));
                                         }
                                         if ui
                                             .add_enabled(idx > 0, egui::Button::new("⬆").small())
                                             .on_hover_text("Move Up in priority")
                                             .clicked()
                                         {
-                                            on_move_up(&job.id);
+                                            action = Some(QueueTabAction::MoveUp(job.id.clone()));
                                         }
                                     },
                                 );
@@ -139,7 +147,26 @@ pub fn render_queue_tab(
                     });
             }
         });
+
+        if !jobs.is_empty() {
+            ui.add_space(4.0);
+            if ui
+                .button(
+                    egui::RichText::new("▶ Process Next Queued / Spooled Job")
+                        .strong()
+                        .color(theme::ACCENT_COLOR),
+                )
+                .on_hover_text(
+                    "Pop the highest-priority spooled or queued disc job and start encoding",
+                )
+                .clicked()
+            {
+                action = Some(QueueTabAction::ProcessNext);
+            }
+        }
     });
+
+    action
 }
 
 #[cfg(test)]
@@ -185,28 +212,8 @@ mod tests {
 
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_queue_tab(
-                    ui,
-                    &[],
-                    &mut spool,
-                    false,
-                    || {},
-                    |_| {},
-                    |_| {},
-                    |_| {},
-                    || {},
-                );
-                render_queue_tab(
-                    ui,
-                    &jobs,
-                    &mut spool,
-                    false,
-                    || {},
-                    |_| {},
-                    |_| {},
-                    |_| {},
-                    || {},
-                );
+                assert!(render_queue_tab(ui, &[], &mut spool, false).is_none());
+                assert!(render_queue_tab(ui, &jobs, &mut spool, false).is_none());
             });
         });
     }

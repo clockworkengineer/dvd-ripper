@@ -1,43 +1,58 @@
 //! Global settings, preferences, and hardware configuration tab.
 //! Follows Jakob Nielsen's Heuristic #7 (Flexibility & Efficiency of Use) and #10 (Help & Documentation).
 
-use super::super::components::DiscViewContext;
+use super::super::components::{
+    DiscViewContext, render_codec_combo, render_disc_format_pill, render_engine_selector,
+    render_normalize_audio_controls, render_path_browse_row, render_profile_combo,
+    render_speed_preset_combo,
+};
 use eframe::egui;
 
-/// Renders the global settings tab view.
-#[allow(clippy::too_many_arguments)]
+/// Borrowed mutable state slice rendered by the Settings tab.
+pub struct SettingsTabState<'a> {
+    pub out_dir: &'a mut String,
+    pub films_dir: &'a mut String,
+    pub tv_dir: &'a mut String,
+    pub codec: &'a mut String,
+    pub profile: &'a mut String,
+    pub preset: &'a mut String,
+    pub engine: &'a mut String,
+    pub handbrake_path: &'a mut String,
+    pub makemkv_path: &'a mut String,
+    pub normalize_audio: &'a mut bool,
+    pub norm_target: &'a mut f64,
+    pub hwaccel_fallback: &'a mut bool,
+    pub min_free_gb: &'a mut u64,
+    pub webhook_url: &'a mut String,
+    pub no_eject: &'a mut bool,
+    pub checksum: &'a mut bool,
+    pub nfo: &'a mut bool,
+    pub file_log_enabled: &'a mut bool,
+    pub log_file: &'a mut String,
+}
+
+/// Typed user action emitted by the Settings tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTabAction {
+    BrowseOutDir,
+    BrowseHandBrake,
+    BrowseMakeMkv,
+    BrowseLogFile,
+    OpenLogFile,
+    ResetDefaults,
+}
+
+/// Renders the global settings tab view and returns any triggered [`SettingsTabAction`].
 pub fn render_settings_tab(
     ui: &mut egui::Ui,
     disc_ctx: &DiscViewContext<'_>,
-    out_dir: &mut String,
-    films_dir: &mut String,
-    tv_dir: &mut String,
-    codec: &mut String,
-    profile: &mut String,
-    preset: &mut String,
-    engine: &mut String,
-    handbrake_path: &mut String,
-    makemkv_path: &mut String,
-    normalize_audio: &mut bool,
-    norm_target: &mut f64,
-    hwaccel_fallback: &mut bool,
-    min_free_gb: &mut u64,
-    webhook_url: &mut String,
-    no_eject: &mut bool,
-    checksum: &mut bool,
-    nfo: &mut bool,
-    file_log_enabled: &mut bool,
-    log_file: &mut String,
-    on_browse_out_dir: impl FnOnce(),
-    on_browse_handbrake: impl FnOnce(),
-    on_browse_makemkv: impl FnOnce(),
-    on_browse_log_file: impl FnOnce(),
-    on_open_log_file: impl FnOnce(),
-    on_reset_defaults: impl FnOnce(),
-) {
+    state: &mut SettingsTabState<'_>,
+) -> Option<SettingsTabAction> {
+    let mut action = None;
     let disc_format = disc_ctx.format;
     let disc_is_encrypted = disc_ctx.is_encrypted;
     let engine_switch_notice = disc_ctx.engine_switch_notice;
+
     ui.group(|ui| {
         ui.heading("⚙️ Application Settings & Preferences");
         ui.label("Configure persistent transcoding defaults, storage limits, and integration hooks.");
@@ -47,16 +62,12 @@ pub fn render_settings_tab(
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("🚀 Ripping & Transcoding Engine").strong());
-                    super::super::components::status_banner::render_disc_format_pill(
-                        ui,
-                        disc_format,
-                        disc_is_encrypted,
-                    );
+                    render_disc_format_pill(ui, disc_format, disc_is_encrypted);
                 });
 
-                let _ = super::super::components::engine_selector::render_engine_selector(
+                let _ = render_engine_selector(
                     ui,
-                    engine,
+                    state.engine,
                     disc_format,
                     disc_is_encrypted,
                     engine_switch_notice,
@@ -64,52 +75,73 @@ pub fn render_settings_tab(
 
                 ui.add_space(4.0);
 
-                if engine == "handbrake" || engine == "auto" {
-                    ui.horizontal(|ui| {
-                        ui.label("HandBrakeCLI Path:");
-                        ui.add(egui::TextEdit::singleline(handbrake_path).desired_width(260.0));
-                        if ui.button("📂 Browse...").clicked() {
-                            on_browse_handbrake();
-                        }
-                    });
+                if (*state.engine == "handbrake" || *state.engine == "auto")
+                    && render_path_browse_row(
+                        ui,
+                        "HandBrakeCLI Path:",
+                        state.handbrake_path,
+                        260.0,
+                        None,
+                        None,
+                    )
+                {
+                    action = Some(SettingsTabAction::BrowseHandBrake);
                 }
 
-                if engine == "makemkv" || engine == "makemkv+ffmpeg" || engine == "auto" {
-                    ui.horizontal(|ui| {
-                        ui.label("MakeMKV (makemkvcon) Path:");
-                        ui.add(egui::TextEdit::singleline(makemkv_path).desired_width(260.0));
-                        if ui.button("📂 Browse...").clicked() {
-                            on_browse_makemkv();
-                        }
-                    });
+                if (*state.engine == "makemkv"
+                    || *state.engine == "makemkv+ffmpeg"
+                    || *state.engine == "auto")
+                    && render_path_browse_row(
+                        ui,
+                        "MakeMKV (makemkvcon) Path:",
+                        state.makemkv_path,
+                        260.0,
+                        None,
+                        None,
+                    )
+                {
+                    action = Some(SettingsTabAction::BrowseMakeMkv);
                 }
             });
 
             ui.add_space(6.0);
             ui.group(|ui| {
                 ui.label(egui::RichText::new("📁 Storage & Paths").strong());
-                ui.horizontal(|ui| {
-                    ui.label("Default Output Directory:");
-                    ui.add(egui::TextEdit::singleline(out_dir).desired_width(320.0));
-                    if ui.button("📂 Browse...").clicked() {
-                        on_browse_out_dir();
-                    }
-                });
+                if render_path_browse_row(
+                    ui,
+                    "Default Output Directory:",
+                    state.out_dir,
+                    320.0,
+                    None,
+                    None,
+                ) {
+                    action = Some(SettingsTabAction::BrowseOutDir);
+                }
 
                 ui.horizontal(|ui| {
                     ui.label("Films Subfolder Name:");
-                    ui.add(egui::TextEdit::singleline(films_dir).desired_width(120.0))
-                        .on_hover_text("Subfolder name for Movie/Film rips within output directory (default: Films)");
+                    ui.add(egui::TextEdit::singleline(state.films_dir).desired_width(120.0))
+                        .on_hover_text(
+                            "Subfolder name for Movie/Film rips within output directory (default: Films)",
+                        );
 
                     ui.label("TV Subfolder Name:");
-                    ui.add(egui::TextEdit::singleline(tv_dir).desired_width(120.0))
-                        .on_hover_text("Subfolder name for TV Series rips within output directory (default: TV)");
+                    ui.add(egui::TextEdit::singleline(state.tv_dir).desired_width(120.0))
+                        .on_hover_text(
+                            "Subfolder name for TV Series rips within output directory (default: TV)",
+                        );
                 });
 
                 ui.horizontal(|ui| {
                     ui.label("Minimum Free Disk Space Guard:");
-                    ui.add(egui::DragValue::new(min_free_gb).range(1..=500).suffix(" GB"))
-                        .on_hover_text("Aborts transcoding if free storage on target volume falls below this threshold");
+                    ui.add(
+                        egui::DragValue::new(state.min_free_gb)
+                            .range(1..=500)
+                            .suffix(" GB"),
+                    )
+                    .on_hover_text(
+                        "Aborts transcoding if free storage on target volume falls below this threshold",
+                    );
                 });
             });
 
@@ -119,40 +151,23 @@ pub fn render_settings_tab(
                 ui.label(egui::RichText::new("🎞️ Transcoding & Quality Defaults").strong());
                 ui.horizontal(|ui| {
                     ui.label("Default Codec:");
-                    egui::ComboBox::from_id_salt("settings_codec_combo")
-                        .selected_text(codec.as_str())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(codec, "h264".to_string(), "H.264 (AVC)");
-                            ui.selectable_value(codec, "hevc".to_string(), "HEVC (H.265)");
-                            ui.selectable_value(codec, "av1".to_string(), "AV1 (SVT-AV1)");
-                            ui.selectable_value(codec, "copy".to_string(), "Stream Copy (Lossless)");
-                        });
+                    render_codec_combo(ui, "settings_codec_combo", state.codec);
 
                     ui.label("Default Profile:");
-                    egui::ComboBox::from_id_salt("settings_profile_combo")
-                        .selected_text(profile.as_str())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(profile, "standard".to_string(), "Standard");
-                            ui.selectable_value(profile, "archival".to_string(), "Archival Lossless MKV");
-                            ui.selectable_value(profile, "plex".to_string(), "Plex Direct Play");
-                            ui.selectable_value(profile, "mobile".to_string(), "Mobile 720p");
-                        });
+                    render_profile_combo(ui, "settings_profile_combo", state.profile, false);
 
                     ui.label("FFmpeg Speed Preset:");
-                    egui::ComboBox::from_id_salt("settings_preset_combo")
-                        .selected_text(preset.as_str())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(preset, "ultrafast".to_string(), "ultrafast");
-                            ui.selectable_value(preset, "superfast".to_string(), "superfast");
-                            ui.selectable_value(preset, "veryfast".to_string(), "veryfast");
-                            ui.selectable_value(preset, "fast".to_string(), "fast");
-                            ui.selectable_value(preset, "medium".to_string(), "medium");
-                        });
+                    render_speed_preset_combo(ui, "settings_preset_combo", state.preset);
                 });
 
                 ui.horizontal(|ui| {
-                    ui.checkbox(hwaccel_fallback, "⚡ Enable GPU Hardware Acceleration (NVENC/VAAPI/QuickSync)")
-                        .on_hover_text("Automatically falls back to software libx264/libx265 if GPU initialization fails");
+                    ui.checkbox(
+                        state.hwaccel_fallback,
+                        "⚡ Enable GPU Hardware Acceleration (NVENC/VAAPI/QuickSync)",
+                    )
+                    .on_hover_text(
+                        "Automatically falls back to software libx264/libx265 if GPU initialization fails",
+                    );
                 });
             });
 
@@ -161,18 +176,21 @@ pub fn render_settings_tab(
             ui.group(|ui| {
                 ui.label(egui::RichText::new("🔊 Audio & Post-Processing").strong());
                 ui.horizontal(|ui| {
-                    ui.checkbox(normalize_audio, "EBU R128 Loudness Normalization")
-                        .on_hover_text("Ensures balanced audio levels across action sequences and whispered dialogue");
-                    if *normalize_audio {
-                        ui.add(egui::Slider::new(norm_target, -30.0..=-10.0).text("Target LUFS"))
-                            .on_hover_text("Broadcast standard is -23 LUFS; streaming platforms use -14 to -16 LUFS");
-                    }
+                    render_normalize_audio_controls(
+                        ui,
+                        state.normalize_audio,
+                        state.norm_target,
+                        "EBU R128 Loudness Normalization",
+                        "Target LUFS",
+                        Some("Ensures balanced audio levels across action sequences and whispered dialogue"),
+                        Some("Broadcast standard is -23 LUFS; streaming platforms use -14 to -16 LUFS"),
+                    );
                 });
 
                 ui.horizontal(|ui| {
-                    ui.checkbox(nfo, "📄 Generate Kodi / Jellyfin .nfo Metadata Files");
-                    ui.checkbox(checksum, "🔒 Generate SHA-256 Checksums (.sha256)");
-                    ui.checkbox(no_eject, "🚫 Do not eject disc upon completion");
+                    ui.checkbox(state.nfo, "📄 Generate Kodi / Jellyfin .nfo Metadata Files");
+                    ui.checkbox(state.checksum, "🔒 Generate SHA-256 Checksums (.sha256)");
+                    ui.checkbox(state.no_eject, "🚫 Do not eject disc upon completion");
                 });
             });
 
@@ -183,11 +201,13 @@ pub fn render_settings_tab(
                 ui.horizontal(|ui| {
                     ui.label("Webhook URL:");
                     ui.add(
-                        egui::TextEdit::singleline(webhook_url)
+                        egui::TextEdit::singleline(state.webhook_url)
                             .hint_text("https://discord.com/api/webhooks/...")
                             .desired_width(340.0),
                     )
-                    .on_hover_text("Sends an automated HTTP POST notification when ripping starts, completes, or fails");
+                    .on_hover_text(
+                        "Sends an automated HTTP POST notification when ripping starts, completes, or fails",
+                    );
                 });
             });
 
@@ -196,19 +216,31 @@ pub fn render_settings_tab(
             ui.group(|ui| {
                 ui.label(egui::RichText::new("📝 Application Logging").strong());
                 ui.horizontal(|ui| {
-                    ui.checkbox(file_log_enabled, "Enable Logging to File")
-                        .on_hover_text("When enabled, all application console and transcode logs are appended to the configured log file");
+                    ui.checkbox(state.file_log_enabled, "Enable Logging to File")
+                        .on_hover_text(
+                            "When enabled, all application console and transcode logs are appended to the configured log file",
+                        );
                 });
 
                 ui.horizontal(|ui| {
                     ui.label("Log File Path:");
-                    ui.add(egui::TextEdit::singleline(log_file).desired_width(280.0))
-                        .on_hover_text("Path to the plain-text log file where messages are recorded");
-                    if ui.button("📂 Browse...").on_hover_text("Browse or choose destination log file").clicked() {
-                        on_browse_log_file();
+                    ui.add(egui::TextEdit::singleline(state.log_file).desired_width(280.0))
+                        .on_hover_text(
+                            "Path to the plain-text log file where messages are recorded",
+                        );
+                    if ui
+                        .button("📂 Browse...")
+                        .on_hover_text("Browse or choose destination log file")
+                        .clicked()
+                    {
+                        action = Some(SettingsTabAction::BrowseLogFile);
                     }
-                    if ui.button("📄 Open Log File").on_hover_text("Opens the log file with your system default text editor").clicked() {
-                        on_open_log_file();
+                    if ui
+                        .button("📄 Open Log File")
+                        .on_hover_text("Opens the log file with your system default text editor")
+                        .clicked()
+                    {
+                        action = Some(SettingsTabAction::OpenLogFile);
                     }
                 });
             });
@@ -221,11 +253,13 @@ pub fn render_settings_tab(
                     .on_hover_text("Restores all settings and transcoding profiles to standard defaults")
                     .clicked()
                 {
-                    on_reset_defaults();
+                    action = Some(SettingsTabAction::ResetDefaults);
                 }
             });
         });
     });
+
+    action
 }
 
 #[cfg(test)]
@@ -258,41 +292,34 @@ mod tests {
                 let mut log_file = "C:\\test.log".to_string();
 
                 let bd_ctx = DiscViewContext::new(
-                    crate::dvd::OpticalDiscFormat::BluRay,
+                    crate::domain::entities::disc::OpticalDiscFormat::BluRay,
                     None,
                     "D:\\",
                     true,
                     None,
                 );
-                render_settings_tab(
-                    ui,
-                    &bd_ctx,
-                    &mut out_dir,
-                    &mut films_dir,
-                    &mut tv_dir,
-                    &mut codec,
-                    &mut profile,
-                    &mut preset,
-                    &mut engine,
-                    &mut handbrake_path,
-                    &mut makemkv_path,
-                    &mut normalize_audio,
-                    &mut norm_target,
-                    &mut hwaccel_fallback,
-                    &mut min_free_gb,
-                    &mut webhook_url,
-                    &mut no_eject,
-                    &mut checksum,
-                    &mut nfo,
-                    &mut file_log_enabled,
-                    &mut log_file,
-                    || {},
-                    || {},
-                    || {},
-                    || {},
-                    || {},
-                    || {},
-                );
+                let mut state = SettingsTabState {
+                    out_dir: &mut out_dir,
+                    films_dir: &mut films_dir,
+                    tv_dir: &mut tv_dir,
+                    codec: &mut codec,
+                    profile: &mut profile,
+                    preset: &mut preset,
+                    engine: &mut engine,
+                    handbrake_path: &mut handbrake_path,
+                    makemkv_path: &mut makemkv_path,
+                    normalize_audio: &mut normalize_audio,
+                    norm_target: &mut norm_target,
+                    hwaccel_fallback: &mut hwaccel_fallback,
+                    min_free_gb: &mut min_free_gb,
+                    webhook_url: &mut webhook_url,
+                    no_eject: &mut no_eject,
+                    checksum: &mut checksum,
+                    nfo: &mut nfo,
+                    file_log_enabled: &mut file_log_enabled,
+                    log_file: &mut log_file,
+                };
+                assert!(render_settings_tab(ui, &bd_ctx, &mut state).is_none());
             });
         });
     }

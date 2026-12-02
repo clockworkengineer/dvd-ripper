@@ -3,17 +3,16 @@
 //! Spawns `HandBrakeCLI` for advanced DVD and Blu-ray transcoding with native `libdvdnav`
 //! menu navigation, decomb filtering, hardware acceleration, and real-time progress parsing.
 
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 
 use crate::domain::ports::transcoder::{
     ProgressObserver, TranscodeJob, TranscodeOptions, Transcoder,
 };
-use crate::infrastructure::ffmpeg::ChildGuard;
+use crate::infrastructure::engines::process::{OutputPipe, run_supervised_process_lines};
 
 /// Transcoder implementation powered by `HandBrakeCLI`.
 pub struct HandBrakeTranscoder {
@@ -63,7 +62,7 @@ impl HandBrakeTranscoder {
     /// Builds the `Command` for executing HandBrakeCLI based on job and options.
     pub fn build_command(&self, job: &TranscodeJob, chapter_range: Option<(u32, u32)>) -> Command {
         let mut cmd = Command::new(&self.handbrake_path);
-        crate::utils::configure_silent_command(&mut cmd);
+        crate::infrastructure::system::configure_silent_command(&mut cmd);
 
         cmd.arg("-i").arg(job.source_dvd);
         cmd.arg("-o").arg(job.output_path);
@@ -184,7 +183,7 @@ impl Transcoder for HandBrakeTranscoder {
         observer: Option<&dyn ProgressObserver>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
-        let mut cmd = self.build_command(job, chapter_range);
+        let cmd = self.build_command(job, chapter_range);
 
         if let Some(obs) = observer {
             obs.on_log(&format!(
@@ -198,39 +197,16 @@ impl Transcoder for HandBrakeTranscoder {
             let _ = std::fs::remove_file(job.output_path);
         }
 
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        let raw_child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to spawn HandBrakeCLI ('{}'). Ensure it is installed and in PATH.",
-                self.handbrake_path
-            )
-        })?;
-        let mut child = ChildGuard::new(raw_child);
-
-        let stdout = child
-            .as_mut()
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture HandBrakeCLI stdout"))?;
-        let reader = BufReader::new(stdout);
-
-        for line_res in reader.lines() {
-            if let Some(ref flag) = cancel_flag
-                && flag.load(Ordering::SeqCst)
-            {
-                let _ = child.as_mut().kill();
-                let _ = child.as_mut().wait();
-                if job.output_path.exists() {
-                    let _ = std::fs::remove_file(job.output_path);
-                }
-                return Err(anyhow!("HandBrake transcoding cancelled by user."));
-            }
-
-            if let Ok(line) = line_res {
-                if let Some((pct, fps, speed)) = Self::parse_progress_line(&line) {
+        run_supervised_process_lines(
+            cmd,
+            "HandBrakeCLI",
+            &self.handbrake_path,
+            OutputPipe::Stdout,
+            Some(job.output_path),
+            cancel_flag.as_deref(),
+            true,
+            |line| {
+                if let Some((pct, fps, speed)) = Self::parse_progress_line(line) {
                     if let Some(obs) = observer {
                         obs.on_progress(pct, &fps, &speed);
                     }
@@ -239,21 +215,8 @@ impl Transcoder for HandBrakeTranscoder {
                 {
                     obs.on_log(&format!("[HandBrake] {}", line));
                 }
-            }
-        }
-
-        let status = child
-            .as_mut()
-            .wait()
-            .context("Failed to wait on HandBrakeCLI process")?;
-        child.disarm();
-
-        if !status.success() {
-            return Err(anyhow!(
-                "HandBrakeCLI exited with non-zero status code: {:?}",
-                status.code()
-            ));
-        }
+            },
+        )?;
 
         if let Some(obs) = observer {
             obs.on_progress(100.0, "N/A", "Done");

@@ -76,21 +76,13 @@ impl RipTvBatchRequest {
         episodes: Vec<TvEpisodeInfo>,
         min_free_gb: u64,
     ) -> Self {
-        Self {
-            source_dvd,
-            series_title,
-            season_number,
-            start_episode,
-            end_episode: None,
-            output_dir,
-            episodes,
-            metadata: None,
-            min_free_gb,
-            file_extension: None,
-            lookup_episode_titles: false,
-            track_boxset: false,
-            tv_dir: None,
-        }
+        Self::builder(source_dvd, series_title, output_dir)
+            .season(season_number)
+            .start_episode(start_episode)
+            .episodes(episodes)
+            .min_free_gb(min_free_gb)
+            .build()
+            .expect("RipTvBatchRequestBuilder::build is infallible")
     }
 
     /// Resolves the concrete season output directory for this batch request:
@@ -107,69 +99,9 @@ impl RipTvBatchRequest {
     }
 }
 
-/// Resolves the destination directory for TV series episodes using custom TV subfolder name.
-pub fn resolve_tv_batch_destination_dir_custom(
-    output_dir: &std::path::Path,
-    series_title: &str,
-    season_number: u32,
-    series_year: Option<u32>,
-    tv_dir: &str,
-) -> PathBuf {
-    let clean_show = crate::utils::sanitize_filename(series_title);
-    let effective_show = if clean_show.is_empty() {
-        "TV Show".to_string()
-    } else {
-        clean_show
-    };
-    let show_folder = crate::utils::format_title_folder_name(&effective_show, series_year);
-    let season_folder = format!("Season {:02}", season_number);
-
-    let trimmed = output_dir.as_os_str().to_string_lossy();
-    let trimmed_str = trimmed.trim_end_matches(['/', '\\']);
-    let path = std::path::Path::new(trimmed_str);
-
-    if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
-        if file_name.eq_ignore_ascii_case(&season_folder)
-            || (file_name.to_ascii_lowercase().starts_with("season")
-                && file_name.trim_start_matches(|c: char| !c.is_ascii_digit())
-                    == format!("{}", season_number))
-        {
-            return path.to_path_buf();
-        }
-
-        if file_name.eq_ignore_ascii_case(&show_folder)
-            || file_name.eq_ignore_ascii_case(&effective_show)
-        {
-            return path.join(&season_folder);
-        }
-    }
-
-    let tv_root = crate::domain::naming::resolve_tv_root_custom(trimmed_str, tv_dir);
-    tv_root.join(show_folder).join(season_folder)
-}
-
-/// Resolves the destination directory for TV series episodes using standard "TV" default.
-///
-/// Ensures the folder path adheres to the standard Plex/Jellyfin convention:
-/// `<TV_ROOT>/<Show Name (Year)>/Season <XX>/`
-///
-/// - If `output_dir` already terminates in `Season XX`, it is retained as-is to avoid duplicate folders.
-/// - If `output_dir` terminates in the show folder, `Season <XX>` is appended.
-/// - Otherwise, `resolve_tv_root` is used, and `<Show Name (Year)>/Season <XX>/` is constructed.
-pub fn resolve_tv_batch_destination_dir(
-    output_dir: &std::path::Path,
-    series_title: &str,
-    season_number: u32,
-    series_year: Option<u32>,
-) -> PathBuf {
-    resolve_tv_batch_destination_dir_custom(
-        output_dir,
-        series_title,
-        season_number,
-        series_year,
-        "TV",
-    )
-}
+pub use crate::domain::naming::{
+    resolve_tv_batch_destination_dir, resolve_tv_batch_destination_dir_custom,
+};
 
 /// Fluent builder for constructing [`RipTvBatchRequest`] instances.
 #[derive(Debug, Clone)]
@@ -433,7 +365,7 @@ impl RipTvBatchUseCase {
                 .find(|e| e.season == request.season_number && e.episode_num == ep.episode_num)
                 .map(|e| e.title.clone());
 
-            let display_title = crate::utils::format_episode_name_with_title(
+            let display_title = crate::domain::naming::format_episode_name_with_title(
                 &request.series_title,
                 request.season_number,
                 ep.episode_num,
@@ -469,14 +401,13 @@ impl RipTvBatchUseCase {
                     completed_count += 1;
                 }
                 Err(err) => {
-                    let err_str = err.to_string();
-                    if err_str.contains("cancelled by user") {
+                    if crate::domain::entities::DvdError::is_cancelled(&err, cancel_flag.as_ref()) {
                         return Err(err);
                     }
                     if let Some(obs) = observer {
                         obs.on_log(&format!(
                             "[TV Batch Error] Episode {} failed to rip: {}. Continuing with remaining episodes...",
-                            ep.formatted_name, err_str
+                            ep.formatted_name, err
                         ));
                     }
                     last_error = Some(err);
@@ -491,7 +422,7 @@ impl RipTvBatchUseCase {
         }
 
         if request.track_boxset && completed_count > 0 {
-            let default_boxset = crate::queue::FileBoxSetEpisodeTracker;
+            let default_boxset = crate::infrastructure::storage::FileBoxSetEpisodeTracker;
             let boxset_repo: &dyn BoxSetRepository =
                 self.boxset_repo.as_deref().unwrap_or(&default_boxset);
             boxset_repo.record_episodes_ripped(

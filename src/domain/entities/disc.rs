@@ -92,24 +92,36 @@ pub struct AudioStreamInfo {
     pub title: Option<String>,
 }
 
+/// Normalizes an optional/empty ISO-639 stream language code to uppercase (defaulting to `"UND"`).
+pub fn normalize_lang_code(lang: &str) -> String {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        "UND".to_string()
+    } else {
+        trimmed.to_uppercase()
+    }
+}
+
+/// Formats an audio channel count into a human-readable layout label (`"5.1"`, `"2.0"`, `"1.0"`, etc.).
+pub fn format_channel_layout(channels: u32, verbose: bool) -> String {
+    match (channels, verbose) {
+        (6, _) => "5.1".to_string(),
+        (2, true) => "2.0 Stereo".to_string(),
+        (2, false) => "2.0".to_string(),
+        (1, true) => "1.0 Mono".to_string(),
+        (1, false) => "1.0".to_string(),
+        (n, _) => format!("{}ch", n),
+    }
+}
+
 impl AudioStreamInfo {
-    /// Human-readable summary badge for UI display (e.g., "Track #1: eng (AC3 5.1)").
+    /// Human-readable summary badge for UI display (e.g., "Track #1: ENG (AC3 5.1)").
     pub fn formatted_label(&self) -> String {
-        let lang = if self.language.is_empty() {
-            "und"
-        } else {
-            &self.language
-        };
+        let lang = normalize_lang_code(&self.language);
         let layout = if !self.channel_layout.is_empty() {
             self.channel_layout.clone()
-        } else if self.channels == 6 {
-            "5.1".to_string()
-        } else if self.channels == 2 {
-            "2.0 Stereo".to_string()
-        } else if self.channels == 1 {
-            "1.0 Mono".to_string()
         } else {
-            format!("{}ch", self.channels)
+            format_channel_layout(self.channels, true)
         };
         let extra = self
             .title
@@ -119,7 +131,7 @@ impl AudioStreamInfo {
         format!(
             "Track #{}: {} ({} {}){}",
             self.stream_index + 1,
-            lang.to_uppercase(),
+            lang,
             self.codec.to_uppercase(),
             layout,
             extra
@@ -137,18 +149,14 @@ pub struct SubtitleStreamInfo {
 }
 
 impl SubtitleStreamInfo {
-    /// Human-readable summary badge for UI display (e.g., "Sub #1: ENG (VobSub) [Forced]").
+    /// Human-readable summary badge for UI display (e.g., `Sub #1: ENG (VobSub) [Forced]`).
     pub fn formatted_label(&self) -> String {
-        let lang = if self.language.is_empty() {
-            "und"
-        } else {
-            &self.language
-        };
+        let lang = normalize_lang_code(&self.language);
         let forced_tag = if self.forced { " [Forced]" } else { "" };
         format!(
             "Sub #{}: {} ({}){}",
             self.stream_index + 1,
-            lang.to_uppercase(),
+            lang,
             self.format,
             forced_tag
         )
@@ -232,6 +240,67 @@ impl DriveStatusInfo {
             year: None,
         }
     }
+
+    /// Returns true if the drive is currently executing an active rip/transcode job.
+    pub fn is_active_rip(&self) -> bool {
+        let lower = self.status.to_ascii_lowercase();
+        lower.contains("ripping") || lower.contains("active")
+    }
+
+    /// Resets transient progress counters and clears selection state when transitioning to `"Idle"`.
+    pub fn reset(&mut self, status_name: &str) {
+        self.status = status_name.to_string();
+        self.progress = 0.0;
+        self.fps = "0".to_string();
+        self.speed = "0x".to_string();
+        if status_name == "Idle" {
+            self.disc.clear();
+            self.current_title.clear();
+            self.has_selected_movie = false;
+        }
+    }
+
+    /// Records newly inserted optical media if the disc volume label changed.
+    pub fn set_disc_detected(&mut self, disc_label: &str) {
+        if self.disc != disc_label {
+            self.disc = disc_label.to_string();
+            self.current_title.clear();
+            self.has_selected_movie = false;
+            self.status = "Detected - Search Required".to_string();
+            self.progress = 0.0;
+        }
+    }
+
+    /// Associates a user-selected film or TV series candidate with this drive.
+    pub fn set_selected_metadata(&mut self, title: &str, is_series: bool, year: Option<u32>) {
+        self.current_title = title.to_string();
+        self.is_series = is_series;
+        self.year = year;
+        self.has_selected_movie = true;
+        self.status = format!("Ready (Selected: {})", title);
+    }
+
+    /// Applies an incremental live status/progress update without clearing omitted disc/title labels.
+    pub fn apply_update(
+        &mut self,
+        status: &str,
+        disc: &str,
+        title: &str,
+        progress: f64,
+        fps: &str,
+        speed: &str,
+    ) {
+        self.status = status.to_string();
+        if !disc.is_empty() {
+            self.disc = disc.to_string();
+        }
+        if !title.is_empty() {
+            self.current_title = title.to_string();
+        }
+        self.progress = progress;
+        self.fps = fps.to_string();
+        self.speed = speed.to_string();
+    }
 }
 
 /// Typed, focused configuration options for disc handling and optical drive behavior.
@@ -260,7 +329,7 @@ pub struct DiscOptions {
 impl Default for DiscOptions {
     fn default() -> Self {
         Self {
-            min_free_gb: 10,
+            min_free_gb: crate::domain::defaults::DEFAULT_MIN_FREE_GB,
             no_eject: false,
             eject_autoclose: None,
             spindown: false,
@@ -347,6 +416,17 @@ mod tests {
         assert_eq!(title, de);
     }
 
+    fn assert_clone_and_serde_roundtrip<T>(value: &T)
+    where
+        T: Clone + PartialEq + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let cloned = value.clone();
+        assert_eq!(*value, cloned);
+        let json = serde_json::to_string(value).unwrap();
+        let de: T = serde_json::from_str(&json).unwrap();
+        assert_eq!(*value, de);
+    }
+
     #[test]
     fn test_tv_episode_info() {
         let ep = TvEpisodeInfo {
@@ -355,11 +435,7 @@ mod tests {
             duration_secs: 1800.0,
             formatted_name: "Show S01E01".to_string(),
         };
-        let cloned = ep.clone();
-        assert_eq!(ep, cloned);
-        let json = serde_json::to_string(&ep).unwrap();
-        let de: TvEpisodeInfo = serde_json::from_str(&json).unwrap();
-        assert_eq!(ep, de);
+        assert_clone_and_serde_roundtrip(&ep);
     }
 
     #[test]
@@ -370,12 +446,7 @@ mod tests {
         ch.start_secs = 0.0;
         ch.end_secs = 300.0;
         ch.title = "Intro".to_string();
-
-        let cloned = ch.clone();
-        assert_eq!(ch, cloned);
-        let json = serde_json::to_string(&ch).unwrap();
-        let de: Chapter = serde_json::from_str(&json).unwrap();
-        assert_eq!(ch, de);
+        assert_clone_and_serde_roundtrip(&ch);
     }
 
     #[test]
@@ -388,12 +459,7 @@ mod tests {
         rep.total_bytes = 4_700_000_000;
         rep.diagnostic_notes
             .push("CSS encrypted sectors detected".to_string());
-
-        let cloned = rep.clone();
-        assert_eq!(rep, cloned);
-        let json = serde_json::to_string(&rep).unwrap();
-        let de: DiscCopyProtectionReport = serde_json::from_str(&json).unwrap();
-        assert_eq!(rep, de);
+        assert_clone_and_serde_roundtrip(&rep);
     }
 
     #[test]
@@ -408,11 +474,7 @@ mod tests {
             }],
             protection: DiscCopyProtectionReport::default(),
         };
-        let cloned = disc.clone();
-        assert_eq!(disc, cloned);
-        let json = serde_json::to_string(&disc).unwrap();
-        let de: DiscInfo = serde_json::from_str(&json).unwrap();
-        assert_eq!(disc, de);
+        assert_clone_and_serde_roundtrip(&disc);
     }
 
     #[test]
@@ -426,12 +488,7 @@ mod tests {
         assert!(!status.has_selected_movie);
         assert!(!status.is_series);
         assert_eq!(status.year, None);
-
-        let cloned = status.clone();
-        assert_eq!(status, cloned);
-        let json = serde_json::to_string(&status).unwrap();
-        let de: DriveStatusInfo = serde_json::from_str(&json).unwrap();
-        assert_eq!(status, de);
+        assert_clone_and_serde_roundtrip(&status);
     }
 
     #[test]
@@ -448,11 +505,7 @@ mod tests {
             eject_autoclose: Some(30),
             spindown: true,
         };
-        let cloned = custom.clone();
-        assert_eq!(custom, cloned);
-        let json = serde_json::to_string(&custom).unwrap();
-        let de: DiscOptions = serde_json::from_str(&json).unwrap();
-        assert_eq!(custom, de);
+        assert_clone_and_serde_roundtrip(&custom);
     }
 
     #[test]

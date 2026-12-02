@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use super::lifecycle::{RipLifecycleExecutor, RipLifecycleSpec};
 use crate::domain::ports::iso_archiver::IsoArchiver;
-use crate::domain::ports::notification::{NotificationEvent, Notifier};
+use crate::domain::ports::notification::Notifier;
 use crate::domain::ports::storage::{DiskSpaceGuard, HistoryRepository};
 use crate::domain::ports::transcoder::ProgressObserver;
 
@@ -112,9 +113,7 @@ impl DumpIsoRequestBuilder {
 /// 5. Dispatches RipSuccess, RipCancelled, or RipFailed notifications.
 pub struct DumpIsoUseCase {
     iso_archiver: Arc<dyn IsoArchiver>,
-    notifier: Arc<dyn Notifier>,
-    disk_guard: Arc<dyn DiskSpaceGuard>,
-    history_repo: Arc<dyn HistoryRepository>,
+    lifecycle: RipLifecycleExecutor,
 }
 
 impl DumpIsoUseCase {
@@ -123,12 +122,12 @@ impl DumpIsoUseCase {
         disk_guard: Arc<dyn DiskSpaceGuard>,
         history_repo: Arc<dyn HistoryRepository>,
     ) -> Self {
-        Self {
-            iso_archiver: Arc::new(crate::infrastructure::optical::SystemIsoArchiver::new()),
+        Self::with_archiver(
+            Arc::new(crate::infrastructure::optical::SystemIsoArchiver::new()),
             notifier,
             disk_guard,
             history_repo,
-        }
+        )
     }
 
     /// Creates a [`DumpIsoUseCase`] with an explicitly injected [`IsoArchiver`] port (DIP/LSP).
@@ -140,9 +139,7 @@ impl DumpIsoUseCase {
     ) -> Self {
         Self {
             iso_archiver,
-            notifier,
-            disk_guard,
-            history_repo,
+            lifecycle: RipLifecycleExecutor::new(notifier, disk_guard, history_repo),
         }
     }
 
@@ -166,50 +163,31 @@ impl DumpIsoUseCase {
         observer: Option<&dyn ProgressObserver>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<u64> {
-        let parent_dir = request.output_path.parent().unwrap_or(&request.output_path);
-
-        // 1. Check disk space guard
-        self.disk_guard
-            .check_free_space(parent_dir, request.min_free_gb)?;
-
-        // 2. Notify start
-        let drive_str = request.source_dvd.to_string_lossy();
-        let _ = self.notifier.send(&NotificationEvent::RipStarted {
-            title: &request.display_title,
-            drive: &drive_str,
-        });
-
-        let start_time = std::time::Instant::now();
-
-        // 3. Delegate sector imaging to the injected IsoArchiver port
-        let dump_res = self.iso_archiver.dump_disc_to_iso(
-            &request.source_dvd,
-            &request.output_path,
-            request.volume_label.as_deref(),
-            observer,
-            cancel_flag.clone(),
-        );
-
-        let duration_secs = start_time.elapsed().as_secs_f64();
-        let bytes_written = dump_res.as_ref().ok().copied();
-
-        let outcome_ctx = super::lifecycle::RipOutcomeContext {
+        let spec = RipLifecycleSpec {
+            source_dvd: &request.source_dvd,
+            output_path: &request.output_path,
+            extra_space_check_paths: &[],
+            min_free_gb: request.min_free_gb,
             display_title: &request.display_title,
             media_type: "ISO Image",
-            output_path: &request.output_path,
             volume_label: request.volume_label.clone(),
-            year: None,
-            duration_secs,
-            bytes_written,
+            metadata: None,
             codec: Some("copy".to_string()),
         };
 
-        super::lifecycle::record_and_notify_outcome(
-            dump_res,
-            outcome_ctx,
-            self.history_repo.as_ref(),
-            self.notifier.as_ref(),
+        self.lifecycle.execute(
+            &spec,
             cancel_flag.as_ref(),
+            |&bytes| Some(bytes),
+            || {
+                self.iso_archiver.dump_disc_to_iso(
+                    &request.source_dvd,
+                    &request.output_path,
+                    request.volume_label.as_deref(),
+                    observer,
+                    cancel_flag.clone(),
+                )
+            },
         )
     }
 }

@@ -87,8 +87,7 @@ pub fn detect_dvd_drives() -> Vec<String> {
                     end += 1;
                 }
                 let drive_str = String::from_utf16_lossy(&buffer[i..end]);
-                let drive_wide: Vec<u16> =
-                    drive_str.encode_utf16().chain(std::iter::once(0)).collect();
+                let drive_wide = crate::infrastructure::system::win32::to_wide_null(&drive_str);
                 if GetDriveTypeW(PCWSTR::from_raw(drive_wide.as_ptr())) == 5 {
                     drives.push(drive_str);
                 }
@@ -294,12 +293,7 @@ pub fn compute_disc_fingerprint(root_path: &str) -> String {
         hasher_data.extend_from_slice(label.as_bytes());
     }
 
-    // Simple FNV-1a 64-bit hash
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in hasher_data {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::infrastructure::storage::hash::fnv1a_64(&hasher_data);
 
     format!("disc_{:016x}", hash)
 }
@@ -463,6 +457,167 @@ pub fn detect_optical_disc_format(drive_path: &Path) -> OpticalDiscFormat {
     }
 
     OpticalDiscFormat::Unknown
+}
+
+/// Detects both the optical disc format and whether Blu-ray AACS encryption is present.
+pub fn detect_disc_format_and_encryption(drive_path: &Path) -> (OpticalDiscFormat, bool) {
+    let format = detect_optical_disc_format(drive_path);
+    let is_encrypted = format.is_bluray() && detect_bluray_aacs(drive_path);
+    (format, is_encrypted)
+}
+
+/// Resolves optical drive pool handles from a comma-separated list or auto-detection.
+pub fn resolve_drive_pool_handles(pool_csv: Option<&str>) -> Vec<String> {
+    if let Some(csv) = pool_csv {
+        let items: Vec<String> = csv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    detect_dvd_drives()
+}
+
+/// Ejects the optical drive tray via the active platform backend.
+pub fn eject_disc(root_path: &str) -> bool {
+    super::platform::current::eject_tray(Path::new(root_path))
+}
+
+/// Closes the optical drive tray via the active platform backend.
+pub fn close_disc_tray(root_path: &str) -> bool {
+    super::platform::current::close_tray(Path::new(root_path))
+}
+
+/// Issues a drive motor spindown command via the active platform backend.
+pub fn spindown_drive(root_path: &str) -> bool {
+    super::platform::current::spindown(Path::new(root_path))
+}
+
+/// Probed Blu-ray playlist (`BDMV/PLAYLIST/xxxxx.mpls`) metadata.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BluRayPlaylistInfo {
+    pub playlist_id: u32,
+    pub filename: String,
+    pub estimated_duration_secs: f64,
+    pub total_stream_bytes: u64,
+}
+
+/// Inspects a Blu-ray `BDMV` directory structure to discover playlists (`*.mpls`) and estimate runtimes.
+pub fn probe_bluray_playlists(disc_path: &Path) -> Vec<BluRayPlaylistInfo> {
+    let playlist_dirs = [
+        disc_path.join("BDMV").join("PLAYLIST"),
+        disc_path.join("bdmv").join("playlist"),
+    ];
+    let stream_dirs = [
+        disc_path.join("BDMV").join("STREAM"),
+        disc_path.join("bdmv").join("stream"),
+    ];
+
+    let total_stream_bytes: u64 = stream_dirs
+        .iter()
+        .find(|d| d.is_dir())
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                .sum()
+        })
+        .unwrap_or(0);
+
+    let mut playlists = Vec::new();
+    if let Some(pl_dir) = playlist_dirs.into_iter().find(|d| d.is_dir())
+        && let Ok(entries) = std::fs::read_dir(pl_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if crate::infrastructure::storage::has_extension_ci(&path, "mpls") {
+                let playlist_id = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let mpls_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let est_secs = if total_stream_bytes > 0 {
+                    (total_stream_bytes as f64 / 3_500_000.0).max(60.0)
+                } else {
+                    (mpls_len as f64 * 2.5).max(60.0)
+                };
+                playlists.push(BluRayPlaylistInfo {
+                    playlist_id,
+                    filename: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    estimated_duration_secs: est_secs,
+                    total_stream_bytes,
+                });
+            }
+        }
+    }
+    playlists.sort_by_key(|p| p.playlist_id);
+    playlists
+}
+
+/// Probed Audio CD track entry.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioCdTrackInfo {
+    pub track_number: u32,
+    pub filename: String,
+    pub output_flac_name: String,
+}
+
+/// Inspects an Audio CD directory for `.cda` tracks and prepares lossless FLAC output naming.
+pub fn probe_audio_cd_tracks(
+    disc_path: &Path,
+    album_artist: &str,
+    album_title: &str,
+) -> Vec<AudioCdTrackInfo> {
+    let mut tracks = Vec::new();
+    let clean_artist = crate::domain::value_objects::sanitize_filename(
+        if album_artist.trim().is_empty() {
+            "Unknown Artist"
+        } else {
+            album_artist.trim()
+        },
+    );
+    let clean_album = crate::domain::value_objects::sanitize_filename(
+        if album_title.trim().is_empty() {
+            "Audio CD"
+        } else {
+            album_title.trim()
+        },
+    );
+
+    if let Ok(entries) = std::fs::read_dir(disc_path) {
+        let mut cda_files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| crate::infrastructure::storage::has_extension_ci(p, "cda"))
+            .collect();
+        cda_files.sort();
+
+        for (idx, path) in cda_files.into_iter().enumerate() {
+            let track_num = (idx + 1) as u32;
+            let filename = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("Track{:02}.cda", track_num));
+            let output_flac_name = format!(
+                "{} - {} - {:02} - Track {:02}.flac",
+                clean_artist, clean_album, track_num, track_num
+            );
+            tracks.push(AudioCdTrackInfo {
+                track_number: track_num,
+                filename,
+                output_flac_name,
+            });
+        }
+    }
+    tracks
 }
 
 #[cfg(test)]

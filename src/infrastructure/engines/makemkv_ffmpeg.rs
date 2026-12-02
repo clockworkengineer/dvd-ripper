@@ -22,9 +22,9 @@ use crate::domain::ports::transcoder::{
     ProgressObserver, TranscodeJob, TranscodeOptions, Transcoder,
 };
 use crate::infrastructure::engines::MakeMkvTranscoder;
-use crate::infrastructure::ffmpeg::builder::apply_standard_transcode_encoding;
+use crate::infrastructure::engines::process::build_intermediate_ffmpeg_command;
 use crate::infrastructure::ffmpeg::process_runner::stream_ffmpeg_command_with_progress;
-use crate::infrastructure::storage::TempResource;
+use crate::infrastructure::storage::{TempResource, ensure_parent_dir};
 
 /// Two-stage pipeline transcoder: MakeMKV optical decryption -> FFmpeg compression pass.
 pub struct MakeMkvFfmpegTranscoder {
@@ -62,67 +62,13 @@ impl MakeMkvFfmpegTranscoder {
 
     /// Builds the FFmpeg Command configured to transcode the decrypted intermediate MKV file.
     pub fn build_ffmpeg_command(&self, input_file: &Path, output_path: &Path) -> Command {
-        let mut cmd = Command::new(&self.ffmpeg_path);
-        crate::utils::configure_silent_command(&mut cmd);
-        cmd.stdin(std::process::Stdio::null())
-            .arg("-nostdin")
-            .arg("-y")
-            .arg("-fflags")
-            .arg("+genpts+igndts")
-            .arg("-i")
-            .arg(input_file);
-
-        // Video stream mapping (primary video stream)
-        cmd.arg("-map").arg("0:v:0?");
-
-        // Audio stream mapping
-        if self.options.all_audio {
-            cmd.arg("-map").arg("0:a?");
-        } else if let Some(idx) = self.options.audio_track {
-            cmd.arg("-map").arg(format!("0:a:{}?", idx));
-        } else if let Some(ref lang) = self.options.audio_lang {
-            cmd.arg("-map").arg(format!("0:a:m:language:{}?", lang));
-        } else {
-            cmd.arg("-map").arg("0:a:0?");
-        }
-
-        // Subtitle stream mapping
-        let is_mkv = output_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("mkv"))
-            .unwrap_or(false);
-
-        if self.options.subtitles && is_mkv {
-            if let Some(ref lang) = self.options.sub_lang {
-                cmd.arg("-map").arg(format!("0:s:m:language:{}?", lang));
-            } else {
-                cmd.arg("-map").arg("0:s?");
-            }
-            cmd.arg("-c:s").arg("copy");
-        }
-
-        // Video filters (deinterlace, denoise)
-        let mut vf_filters = Vec::new();
-        if self.options.deinterlace {
-            let algo = self.options.deinterlace_algo.as_deref().unwrap_or("yadif");
-            vf_filters.push(algo.to_string());
-        }
-        if self.options.denoise {
-            vf_filters.push("hqdn3d".to_string());
-        }
-        if !vf_filters.is_empty() {
-            cmd.arg("-vf").arg(vf_filters.join(","));
-        }
-
-        // Video & audio encoding options (shared canonical FFmpeg builder helper)
-        apply_standard_transcode_encoding(&mut cmd, &self.options, false);
-
-        // Chapters mapping
-        cmd.arg("-map_chapters").arg("0");
-
-        cmd.arg(output_path);
-        cmd
+        build_intermediate_ffmpeg_command(
+            &self.ffmpeg_path,
+            input_file,
+            output_path,
+            &self.options,
+            false,
+        )
     }
 
     /// Executes Stage 2 FFmpeg transcode with real-time progress parsing and cancellation support.
@@ -160,9 +106,7 @@ impl Transcoder for MakeMkvFfmpegTranscoder {
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
         let out_dir = job.output_path.parent().unwrap_or_else(|| Path::new("."));
-        if !out_dir.exists() {
-            std::fs::create_dir_all(out_dir)?;
-        }
+        ensure_parent_dir(job.output_path)?;
 
         // Intermediate lossless MKV in destination folder for volume locality
         let temp_res = TempResource::in_directory(out_dir, "makemkv_intermediate", "mkv");

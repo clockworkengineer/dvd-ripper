@@ -3,6 +3,7 @@
 //! Designed for deterministic unit and integration testing without filesystem I/O,
 //! network sockets, or external FFmpeg subprocesses.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,18 +15,24 @@ use crate::domain::entities::disc::{
     Chapter, DiscCopyProtectionReport, DvdTitleInfo, TitleStreamDetails,
 };
 use crate::domain::entities::error::DvdError;
-use crate::domain::entities::job::{JobItem, RipRecord};
+use crate::domain::entities::job::{BoxSetRecord, JobItem, RipRecord};
 use crate::domain::entities::media::{FilmMetadata, SearchCandidate, TvEpisodeMetadata};
 use crate::domain::ports::iso_archiver::IsoArchiver;
 use crate::domain::ports::media_probe::StreamProber;
-use crate::domain::ports::metadata::{MetadataProvider, TvSeriesMetadataProvider};
-use crate::domain::ports::optical_drive::{
-    DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber, TrayController, TrayOperator,
+use crate::domain::ports::metadata::{
+    DiscFingerprintRepository, MetadataProvider, TvSeriesMetadataProvider,
 };
+use crate::domain::ports::optical_drive::{
+    DiscInspector, DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber, TrayController,
+    TrayOperator,
+};
+use crate::domain::ports::post_processor::{PostProcessContext, PostProcessor};
+use crate::domain::ports::queue::BoxSetRepository;
 use crate::domain::ports::transcoder::{TranscodeJob, Transcoder};
 use crate::domain::ports::{
     DiskSpaceGuard, HistoryRepository, NotificationEvent, Notifier, ProgressObserver,
 };
+use crate::infrastructure::system::sync::MutexExt;
 
 /// Thread-safe, in-memory [`HistoryRepository`] test double.
 ///
@@ -56,10 +63,7 @@ impl InMemoryHistoryRepository {
 
     /// Returns a snapshot of all recorded [`RipRecord`] entries.
     pub fn records(&self) -> Vec<RipRecord> {
-        self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.records.lock_recovered().clone()
     }
 }
 
@@ -69,18 +73,12 @@ impl HistoryRepository for InMemoryHistoryRepository {
     }
 
     fn append_record(&self, record: &RipRecord, _custom_path: Option<&Path>) -> Result<()> {
-        self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(0, record.clone());
+        self.records.lock_recovered().insert(0, record.clone());
         Ok(())
     }
 
     fn clear_history(&self, _custom_path: Option<&Path>) -> Result<()> {
-        self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.records.lock_recovered().clear();
         Ok(())
     }
 }
@@ -107,10 +105,7 @@ impl RecordingNotifier {
 
     /// Returns a snapshot of all recorded notifications.
     pub fn events(&self) -> Vec<RecordedNotification> {
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.events.lock_recovered().clone()
     }
 }
 
@@ -147,11 +142,13 @@ impl Notifier for RecordingNotifier {
                 title: (*title).to_string(),
                 detail: String::new(),
             },
+            NotificationEvent::DiscDetected { label, drive } => RecordedNotification {
+                kind: "DiscDetected".to_string(),
+                title: (*label).to_string(),
+                detail: (*drive).to_string(),
+            },
         };
-        self.events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(recorded);
+        self.events.lock_recovered().push(recorded);
         Ok(())
     }
 }
@@ -204,31 +201,24 @@ impl RecordingProgressObserver {
 
     /// Returns all `(percent, fps, speed)` progress snapshots recorded so far.
     pub fn progress_updates(&self) -> Vec<(f64, String, String)> {
-        self.progress_updates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.progress_updates.lock_recovered().clone()
     }
 
     /// Returns all log lines recorded so far.
     pub fn logs(&self) -> Vec<String> {
-        self.logs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.logs.lock_recovered().clone()
     }
 }
 
 impl ProgressObserver for RecordingProgressObserver {
     fn on_progress(&self, percent: f64, fps: &str, speed: &str) {
         self.progress_updates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recovered()
             .push((percent, fps.to_string(), speed.to_string()));
     }
 
     fn on_log(&self, line: &str) {
-        self.logs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(line.to_string());
+        self.logs.lock_recovered().push(line.to_string());
     }
 }
 
@@ -262,7 +252,7 @@ impl crate::domain::ports::JobQueueRepository for InMemoryJobQueueRepository {
         season: Option<u32>,
         episode: Option<u32>,
     ) -> String {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = self.jobs.lock_recovered();
         let id = format!("job_{}", jobs.len() + 1);
         jobs.push(JobItem {
             id: id.clone(),
@@ -283,11 +273,11 @@ impl crate::domain::ports::JobQueueRepository for InMemoryJobQueueRepository {
     }
 
     fn list_jobs(&self) -> Vec<JobItem> {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.jobs.lock_recovered().clone()
     }
 
     fn remove_job(&self, id: &str) -> bool {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = self.jobs.lock_recovered();
         if let Some(pos) = jobs.iter().position(|j| j.id == id) {
             jobs.remove(pos);
             true
@@ -297,14 +287,14 @@ impl crate::domain::ports::JobQueueRepository for InMemoryJobQueueRepository {
     }
 
     fn next_ready_job(&self) -> Option<JobItem> {
-        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let jobs = self.jobs.lock_recovered();
         jobs.iter()
             .find(|j| j.status != "Done" && j.status != "Failed")
             .cloned()
     }
 
     fn update_job_status(&self, id: &str, status: &str, progress: f64) -> bool {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = self.jobs.lock_recovered();
         if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
             job.status = status.to_string();
             job.progress = progress;
@@ -315,7 +305,7 @@ impl crate::domain::ports::JobQueueRepository for InMemoryJobQueueRepository {
     }
 
     fn move_job_up(&self, id: &str) -> bool {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = self.jobs.lock_recovered();
         if let Some(idx) = jobs.iter().position(|j| j.id == id)
             && idx > 0
         {
@@ -327,7 +317,7 @@ impl crate::domain::ports::JobQueueRepository for InMemoryJobQueueRepository {
     }
 
     fn move_job_down(&self, id: &str) -> bool {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = self.jobs.lock_recovered();
         if let Some(idx) = jobs.iter().position(|j| j.id == id)
             && idx + 1 < jobs.len()
         {
@@ -339,7 +329,7 @@ impl crate::domain::ports::JobQueueRepository for InMemoryJobQueueRepository {
     }
 
     fn clear_queue(&self) {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.jobs.lock_recovered().clear();
     }
 }
 
@@ -477,6 +467,11 @@ impl TestTempDir {
     pub fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Returns a path to a child file or subdirectory inside this temporary directory.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
 }
 
 impl AsRef<Path> for TestTempDir {
@@ -507,26 +502,17 @@ impl MockTrayController {
 
     /// Returns all drive paths passed to [`TrayController::eject_tray`].
     pub fn ejected_drives(&self) -> Vec<PathBuf> {
-        self.ejected_drives
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.ejected_drives.lock_recovered().clone()
     }
 
     /// Returns all drive paths passed to [`TrayController::close_tray`].
     pub fn closed_drives(&self) -> Vec<PathBuf> {
-        self.closed_drives
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.closed_drives.lock_recovered().clone()
     }
 
     /// Returns all drive paths passed to [`TrayController::spindown`].
     pub fn spindown_drives(&self) -> Vec<PathBuf> {
-        self.spindown_drives
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.spindown_drives.lock_recovered().clone()
     }
 
     /// Returns `true` if `eject_tray` was invoked at least once.
@@ -548,24 +534,21 @@ impl MockTrayController {
 impl TrayController for MockTrayController {
     fn eject_tray(&self, drive_path: &Path) -> Result<()> {
         self.ejected_drives
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recovered()
             .push(drive_path.to_path_buf());
         Ok(())
     }
 
     fn close_tray(&self, drive_path: &Path) -> Result<()> {
         self.closed_drives
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recovered()
             .push(drive_path.to_path_buf());
         Ok(())
     }
 
     fn spindown(&self, drive_path: &Path) -> Result<()> {
         self.spindown_drives
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recovered()
             .push(drive_path.to_path_buf());
         Ok(())
     }
@@ -576,6 +559,7 @@ impl TrayController for MockTrayController {
 pub struct MockTranscoder {
     calls: Mutex<Vec<String>>,
     pub should_fail: bool,
+    pub custom_error: Option<String>,
     pub emit_sample_progress: bool,
 }
 
@@ -601,9 +585,23 @@ impl MockTranscoder {
         }
     }
 
+    /// Creates a [`MockTranscoder`] configured to fail with a custom error message.
+    pub fn failing_with(msg: impl Into<String>) -> Self {
+        Self {
+            should_fail: true,
+            custom_error: Some(msg.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a [`MockTranscoder`] simulating a user cancellation error.
+    pub fn cancelled() -> Self {
+        Self::failing_with("operation cancelled by user")
+    }
+
     /// Returns the recorded `display_title` of each transcode invocation.
     pub fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.calls.lock_recovered().clone()
     }
 }
 
@@ -615,8 +613,7 @@ impl Transcoder for MockTranscoder {
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
         self.calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recovered()
             .push(job.display_title.to_string());
         if self.emit_sample_progress
             && let Some(obs) = observer
@@ -631,7 +628,11 @@ impl Transcoder for MockTranscoder {
             return Err(anyhow!("Operation cancelled"));
         }
         if self.should_fail {
-            Err(anyhow!("Mock transcode simulated failure"))
+            let msg = self
+                .custom_error
+                .as_deref()
+                .unwrap_or("Mock transcode simulated failure");
+            Err(anyhow!("{}", msg))
         } else {
             Ok(())
         }
@@ -725,7 +726,7 @@ impl MockIsoArchiver {
 
     /// Returns all `(source_dvd, output_path, volume_label)` tuples recorded so far.
     pub fn calls(&self) -> Vec<(PathBuf, PathBuf, Option<String>)> {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.calls.lock_recovered().clone()
     }
 }
 
@@ -736,13 +737,18 @@ impl IsoArchiver for MockIsoArchiver {
         output_path: &Path,
         volume_label: Option<&str>,
         observer: Option<&dyn ProgressObserver>,
-        _cancel_flag: Option<Arc<AtomicBool>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<u64> {
-        self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((
+        self.calls.lock_recovered().push((
             source_dvd.to_path_buf(),
             output_path.to_path_buf(),
             volume_label.map(str::to_string),
         ));
+        if let Some(flag) = cancel_flag
+            && flag.load(Ordering::SeqCst)
+        {
+            return Err(DvdError::Cancelled.into());
+        }
         if let Some(obs) = observer {
             obs.on_progress(100.0, "0", "10.0 MB/s");
         }
@@ -788,6 +794,165 @@ impl StreamProber for MockStreamProber {
             chapters: self.chapters.clone(),
             ..Default::default()
         }
+    }
+}
+
+/// Mock [`OcrProcessor`](crate::domain::ports::ocr::OcrProcessor) for offline unit tests.
+#[derive(Debug, Clone, Default)]
+pub struct MockOcrProcessor {
+    pub simulated_text: String,
+}
+
+impl MockOcrProcessor {
+    pub fn new(text: &str) -> Self {
+        Self {
+            simulated_text: text.to_string(),
+        }
+    }
+}
+
+impl crate::domain::ports::ocr::OcrProcessor for MockOcrProcessor {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn recognize_text(&self, _image_path: &Path, _lang: &str) -> Result<String> {
+        Ok(self.simulated_text.clone())
+    }
+}
+
+/// Thread-safe, in-memory [`DiscFingerprintRepository`] test double.
+#[derive(Debug, Default)]
+pub struct InMemoryFingerprintRepository {
+    entries: Mutex<HashMap<String, FilmMetadata>>,
+}
+
+impl InMemoryFingerprintRepository {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl DiscFingerprintRepository for InMemoryFingerprintRepository {
+    fn lookup_fingerprint(&self, hash: &str) -> Option<FilmMetadata> {
+        self.entries.lock_recovered().get(hash).cloned()
+    }
+
+    fn save_fingerprint(&self, hash: &str, metadata: &FilmMetadata) -> Result<()> {
+        self.entries
+            .lock_recovered()
+            .insert(hash.to_string(), metadata.clone());
+        Ok(())
+    }
+}
+
+/// Thread-safe, in-memory [`BoxSetRepository`] test double.
+#[derive(Debug, Default)]
+pub struct InMemoryBoxSetRepository {
+    episodes: Mutex<HashMap<(String, u32), u32>>,
+}
+
+impl InMemoryBoxSetRepository {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl BoxSetRepository for InMemoryBoxSetRepository {
+    fn get_next_episode(&self, show_name: &str, season: u32) -> u32 {
+        *self
+            .episodes
+            .lock_recovered()
+            .get(&(show_name.to_lowercase(), season))
+            .unwrap_or(&0)
+            + 1
+    }
+
+    fn record_episodes_ripped(&self, show_name: &str, season: u32, count: u32) -> u32 {
+        let mut guard = self.episodes.lock_recovered();
+        let entry = guard.entry((show_name.to_lowercase(), season)).or_insert(0);
+        *entry += count;
+        *entry
+    }
+
+    fn reset_tracker(&self, show_name: &str, season: u32) -> bool {
+        self.episodes
+            .lock_recovered()
+            .remove(&(show_name.to_lowercase(), season))
+            .is_some()
+    }
+
+    fn list_boxsets(&self) -> Vec<BoxSetRecord> {
+        self.episodes
+            .lock_recovered()
+            .iter()
+            .map(|((show_name, season), &last_episode)| BoxSetRecord {
+                show_name: show_name.clone(),
+                season: *season,
+                last_episode,
+                total_discs_ripped: 1,
+                updated_at: String::new(),
+            })
+            .collect()
+    }
+}
+
+/// Thread-safe [`PostProcessor`] test double that records invoked titles.
+#[derive(Debug, Default)]
+pub struct RecordingPostProcessor {
+    titles: Mutex<Vec<String>>,
+}
+
+impl RecordingPostProcessor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn was_called(&self) -> bool {
+        !self.titles.lock_recovered().is_empty()
+    }
+
+    pub fn recorded_titles(&self) -> Vec<String> {
+        self.titles.lock_recovered().clone()
+    }
+}
+
+impl PostProcessor for RecordingPostProcessor {
+    fn process(&self, ctx: &PostProcessContext) -> Result<()> {
+        self.titles.lock_recovered().push(ctx.title.clone());
+        Ok(())
+    }
+}
+
+/// Configurable [`DiscInspector`] test double for offline daemon and drive inspection tests.
+#[derive(Debug, Clone, Default)]
+pub struct MockDiscInspector {
+    pub label: Option<String>,
+    pub fingerprint: String,
+    pub protection: DiscCopyProtectionReport,
+}
+
+impl MockDiscInspector {
+    pub fn with_label(label: impl Into<String>) -> Self {
+        Self {
+            label: Some(label.into()),
+            fingerprint: "mock_fp".to_string(),
+            protection: DiscCopyProtectionReport::default(),
+        }
+    }
+}
+
+impl DiscInspector for MockDiscInspector {
+    fn read_volume_label(&self, _drive_path: &Path) -> Option<String> {
+        self.label.clone()
+    }
+
+    fn compute_fingerprint(&self, _drive_path: &Path) -> String {
+        self.fingerprint.clone()
+    }
+
+    fn inspect_protection(&self, _drive_path: &Path) -> DiscCopyProtectionReport {
+        self.protection.clone()
     }
 }
 

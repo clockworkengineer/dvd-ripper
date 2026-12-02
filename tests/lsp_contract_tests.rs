@@ -3,11 +3,9 @@
 //! Validates that all ports, use cases, and infrastructure adapters satisfy behavioral subtyping:
 //! interchangeable components must satisfy identical contracts without side effects or unexpected exceptions.
 
-use anyhow::Result;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 
 use dvd_ripper::AppContainer;
 use dvd_ripper::api::{
@@ -25,12 +23,13 @@ use dvd_ripper::domain::ports::metadata::{
 };
 use dvd_ripper::domain::ports::optical_drive::TrayController;
 use dvd_ripper::domain::ports::post_processor::{PostProcessContext, PostProcessor};
-use dvd_ripper::domain::ports::queue::{BoxSetRecord, BoxSetRepository};
+use dvd_ripper::domain::ports::queue::BoxSetRepository;
 use dvd_ripper::domain::ports::storage::{DiskSpaceGuard, HistoryRepository};
 use dvd_ripper::domain::ports::testing::{
-    FixedDiskSpaceGuard, InMemoryHistoryRepository, MockIsoArchiver, MockMetadataProvider,
-    MockStreamProber, MockTranscoder, MockTrayController, MockTvSeriesMetadataProvider,
-    RecordingNotifier, TestTempDir, VirtualOpticalDrive,
+    FixedDiskSpaceGuard, InMemoryBoxSetRepository, InMemoryFingerprintRepository,
+    InMemoryHistoryRepository, MockIsoArchiver, MockMetadataProvider, MockStreamProber,
+    MockTranscoder, MockTrayController, MockTvSeriesMetadataProvider, RecordingNotifier,
+    TestTempDir, VirtualOpticalDrive,
 };
 use dvd_ripper::domain::ports::transcoder::{TranscodeJob, Transcoder};
 use dvd_ripper::infrastructure::optical::SystemTrayController;
@@ -141,13 +140,7 @@ fn test_lsp_transcoder_cooperative_cancellation_contract() {
 
     let src = PathBuf::from("D:\\");
     let dst = PathBuf::from("C:\\Out\\test.mp4");
-    let job = TranscodeJob {
-        source_dvd: &src,
-        title_number: 1,
-        output_path: &dst,
-        display_title: "Test Movie",
-        expected_duration_secs: None,
-    };
+    let job = TranscodeJob::new(&src, 1, &dst, "Test Movie", None);
 
     let result = transcoder.transcode(&job, None, Some(cancel_flag));
     assert!(result.is_err());
@@ -164,14 +157,9 @@ fn test_lsp_makemkv_ffmpeg_pipeline_contract() {
     );
 
     let src = PathBuf::from("D:\\");
-    let dst = std::env::temp_dir().join(format!("lsp_pipeline_{}.mp4", std::process::id()));
-    let job = TranscodeJob {
-        source_dvd: &src,
-        title_number: 1,
-        output_path: &dst,
-        display_title: "Pipeline Test Movie",
-        expected_duration_secs: Some(3600.0),
-    };
+    let temp = TestTempDir::new("lsp_pipeline");
+    let dst = temp.file("output.mp4");
+    let job = TranscodeJob::new(&src, 1, &dst, "Pipeline Test Movie", Some(3600.0));
 
     // Cooperative cancellation or binary validation test
     let cancel_flag = Arc::new(AtomicBool::new(true));
@@ -191,14 +179,9 @@ fn test_lsp_transcoder_capabilities_and_chapter_range_contract() {
     assert!(makemkv.capabilities().supports_lossless_passthrough);
 
     let src = PathBuf::from("D:\\");
-    let dst = std::env::temp_dir().join("test_lsp_cap.mkv");
-    let job = TranscodeJob {
-        source_dvd: &src,
-        title_number: 1,
-        output_path: &dst,
-        display_title: "Chapter Range Capability Test",
-        expected_duration_secs: Some(120.0),
-    };
+    let temp = TestTempDir::new("lsp_cap");
+    let dst = temp.file("test_lsp_cap.mkv");
+    let job = TranscodeJob::new(&src, 1, &dst, "Chapter Range Capability Test", Some(120.0));
 
     // Attempting chapter range extraction on an engine without chapter support must fail with UnsupportedCapability
     let res = makemkv.transcode_chapter_range(&job, Some((1, 3)), None, None);
@@ -248,20 +231,18 @@ fn test_lsp_post_processing_pipeline_composition() {
     let mock_tray = Arc::new(MockTrayController::default());
     let pipeline = PostProcessingPipeline::build_production(Some(mock_tray.clone()));
 
-    let temp_out = std::env::temp_dir().join(format!("lsp_post_test_{}.mp4", std::process::id()));
-    let _ = std::fs::write(&temp_out, b"mock video stream content");
+    let temp = TestTempDir::new("lsp_post");
+    let temp_out = temp.file("post_test.mp4");
+    std::fs::write(&temp_out, b"mock video stream content").unwrap();
 
     let mut context = PostProcessContext::new(
-        Some(temp_out.clone()),
+        Some(temp_out),
         "LSP Test Title",
         PathBuf::from("D:\\"),
     );
     context.no_eject = true;
 
-    let process_res = pipeline.process(&context);
-    assert!(process_res.is_ok());
-
-    let _ = std::fs::remove_file(&temp_out);
+    assert!(pipeline.process(&context).is_ok());
 }
 
 #[test]
@@ -343,11 +324,12 @@ fn test_lsp_tv_series_metadata_provider_substitutability() {
 
 #[test]
 fn test_lsp_individual_post_processors_contract() {
-    let temp_out = std::env::temp_dir().join(format!("lsp_indiv_test_{}.mp4", std::process::id()));
-    let _ = std::fs::write(&temp_out, b"mock video stream content for hashing and nfo");
+    let temp = TestTempDir::new("lsp_indiv");
+    let temp_out = temp.file("indiv_test.mp4");
+    std::fs::write(&temp_out, b"mock video stream content for hashing and nfo").unwrap();
 
     let context = PostProcessContext::new(
-        Some(temp_out.clone()),
+        Some(temp_out),
         "Individual Processor Test",
         PathBuf::from("D:\\"),
     );
@@ -368,68 +350,11 @@ fn test_lsp_individual_post_processors_contract() {
     let mock_tray = Arc::new(MockTrayController::default());
     let tray_eject = TrayEjectPostProcessor::new(Some(mock_tray.clone()));
     assert!(tray_eject.process(&context).is_ok());
-
-    let _ = std::fs::remove_file(&temp_out);
 }
 
 // -----------------------------------------------------------------------------
 // Additional SOLID / LSP / OCP / DIP Contract Tests
 // -----------------------------------------------------------------------------
-
-#[derive(Default)]
-struct InMemoryFingerprintRepo {
-    entries: Mutex<HashMap<String, FilmMetadata>>,
-}
-
-impl DiscFingerprintRepository for InMemoryFingerprintRepo {
-    fn lookup_fingerprint(&self, hash: &str) -> Option<FilmMetadata> {
-        self.entries.lock().unwrap().get(hash).cloned()
-    }
-
-    fn save_fingerprint(&self, hash: &str, metadata: &FilmMetadata) -> Result<()> {
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(hash.to_string(), metadata.clone());
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct InMemoryBoxSetRepo {
-    episodes: Mutex<HashMap<(String, u32), u32>>,
-}
-
-impl BoxSetRepository for InMemoryBoxSetRepo {
-    fn get_next_episode(&self, show_name: &str, season: u32) -> u32 {
-        *self
-            .episodes
-            .lock()
-            .unwrap()
-            .get(&(show_name.to_lowercase(), season))
-            .unwrap_or(&0)
-            + 1
-    }
-
-    fn record_episodes_ripped(&self, show_name: &str, season: u32, count: u32) -> u32 {
-        let mut guard = self.episodes.lock().unwrap();
-        let entry = guard.entry((show_name.to_lowercase(), season)).or_insert(0);
-        *entry += count;
-        *entry
-    }
-
-    fn reset_tracker(&self, show_name: &str, season: u32) -> bool {
-        self.episodes
-            .lock()
-            .unwrap()
-            .remove(&(show_name.to_lowercase(), season))
-            .is_some()
-    }
-
-    fn list_boxsets(&self) -> Vec<BoxSetRecord> {
-        vec![]
-    }
-}
 
 #[test]
 fn test_lsp_probe_disc_use_case_pure_mock_optical_drive() {
@@ -449,7 +374,7 @@ fn test_lsp_probe_disc_use_case_pure_mock_optical_drive() {
         .with_label("BLADE_RUNNER_1982")
         .with_fingerprint("deadbeef12345678");
 
-    let fp_repo = Arc::new(InMemoryFingerprintRepo::default());
+    let fp_repo = Arc::new(InMemoryFingerprintRepository::new());
     let expected_meta = FilmMetadata {
         title: "Blade Runner".to_string(),
         year: Some(1982),
@@ -527,7 +452,7 @@ fn test_lsp_rip_tv_batch_use_case_port_inversion() {
         },
     ]));
     let stream_prober = Arc::new(MockStreamProber::new());
-    let boxset_repo = Arc::new(InMemoryBoxSetRepo::default());
+    let boxset_repo = Arc::new(InMemoryBoxSetRepository::new());
 
     let use_case = RipTvBatchUseCase::new(transcoder, notifier, guard, history.clone()).with_ports(
         tv_provider,

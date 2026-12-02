@@ -1,32 +1,56 @@
-use std::process::Command;
+use std::process::{Command, Output};
+
+const MAIN_BIN: &str = env!("CARGO_BIN_EXE_dvd-ripper");
+const INSTALLER_BIN: &str = env!("CARGO_BIN_EXE_dvd-ripper-installer");
+
+fn run_bin(bin: &str, args: &[&str]) -> Output {
+    Command::new(bin)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("Failed to execute '{}': {}", bin, e))
+}
+
+fn assert_cli_fails_gracefully(args: &[&str]) {
+    let output = run_bin(MAIN_BIN, args);
+    assert!(
+        !output.status.success(),
+        "Expected failure for args {:?}",
+        args
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("does not exist") || combined.contains("Error"),
+        "Unexpected error output for {:?}: {}",
+        args,
+        combined
+    );
+}
 
 #[test]
 fn test_cli_help_flag() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper");
-    let output = Command::new(bin)
-        .arg("--help")
-        .output()
-        .expect("Failed to execute dvd-ripper binary");
-
+    let output = run_bin(MAIN_BIN, &["--help"]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Usage:"));
-    assert!(stdout.contains("--cli"));
-    assert!(stdout.contains("--daemon"));
-    assert!(stdout.contains("--transcode"));
-    assert!(stdout.contains("--mkv"));
-    assert!(stdout.contains("--iso"));
-    assert!(stdout.contains("--tv"));
+    for expected in [
+        "Usage:",
+        "--cli",
+        "--daemon",
+        "--transcode",
+        "--mkv",
+        "--iso",
+        "--tv",
+    ] {
+        assert!(stdout.contains(expected), "Missing '{}' in --help", expected);
+    }
 }
 
 #[test]
 fn test_cli_version_flag() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper");
-    let output = Command::new(bin)
-        .arg("--version")
-        .output()
-        .expect("Failed to execute dvd-ripper binary");
-
+    let output = run_bin(MAIN_BIN, &["--version"]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("dvd-ripper"));
@@ -34,46 +58,28 @@ fn test_cli_version_flag() {
 }
 
 #[test]
-fn test_cli_nonexistent_drive_fails_gracefully() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper");
-    let output = Command::new(bin)
-        .args(["--cli", "Z:\\DefinitelyNonExistentDrive\\NoDisc"])
-        .output()
-        .expect("Failed to execute dvd-ripper binary");
-
-    // Must not panic, must exit with error status code
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{}{}", stdout, stderr);
-    assert!(combined.contains("does not exist") || combined.contains("Error"));
-}
-
-#[test]
 fn test_installer_help_flag() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper-installer");
-    let output = Command::new(bin)
-        .arg("--help")
-        .output()
-        .expect("Failed to execute dvd-ripper-installer binary");
-
+    let output = run_bin(INSTALLER_BIN, &["--help"]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Cross-Platform Installer for DVD Ripper"));
-    assert!(stdout.contains("--user"));
-    assert!(stdout.contains("--system"));
-    assert!(stdout.contains("--service"));
-    assert!(stdout.contains("--uninstall"));
+    for expected in [
+        "Cross-Platform Installer for DVD Ripper",
+        "--user",
+        "--system",
+        "--service",
+        "--uninstall",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "Missing '{}' in installer --help",
+            expected
+        );
+    }
 }
 
 #[test]
 fn test_installer_version_flag() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper-installer");
-    let output = Command::new(bin)
-        .arg("--version")
-        .output()
-        .expect("Failed to execute dvd-ripper-installer binary");
-
+    let output = run_bin(INSTALLER_BIN, &["--version"]);
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("dvd-ripper-installer"));
@@ -81,61 +87,14 @@ fn test_installer_version_flag() {
 }
 
 #[test]
-fn test_cli_iso_parameter_validation() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper");
-    let output = Command::new(bin)
-        .args(["--cli", "--iso", "Z:\\NonExistentDrive"])
-        .output()
-        .expect("Failed to execute dvd-ripper binary");
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{}{}", stdout, stderr);
-    assert!(combined.contains("does not exist") || combined.contains("Error"));
-}
-
-#[test]
-fn test_cli_auto_boxset_parameter_validation() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper");
-    let output = Command::new(bin)
-        .args(["--cli", "--tv", "--auto-boxset", "Z:\\NonExistentDrive"])
-        .output()
-        .expect("Failed to execute dvd-ripper binary");
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{}{}", stdout, stderr);
-    assert!(combined.contains("does not exist") || combined.contains("Error"));
-}
-
-#[test]
-fn test_cli_check_protection_invocation() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper");
-    let output = Command::new(bin)
-        .args(["--cli", "--check-protection", "Z:\\NonExistentDrive"])
-        .output()
-        .expect("Failed to execute dvd-ripper binary");
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{}{}", stdout, stderr);
-    assert!(combined.contains("does not exist") || combined.contains("Error"));
-}
-
-#[test]
-fn test_cli_benchmark_invocation() {
-    let bin = env!("CARGO_BIN_EXE_dvd-ripper");
-    let output = Command::new(bin)
-        .args(["--cli", "--benchmark", "Z:\\NonExistentDrive"])
-        .output()
-        .expect("Failed to execute dvd-ripper binary");
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{}{}", stdout, stderr);
-    assert!(combined.contains("does not exist") || combined.contains("Error"));
+fn test_cli_nonexistent_drive_modes_fail_gracefully() {
+    for args in [
+        &["--cli", "Z:\\DefinitelyNonExistentDrive\\NoDisc"][..],
+        &["--cli", "--iso", "Z:\\NonExistentDrive"][..],
+        &["--cli", "--tv", "--auto-boxset", "Z:\\NonExistentDrive"][..],
+        &["--cli", "--check-protection", "Z:\\NonExistentDrive"][..],
+        &["--cli", "--benchmark", "Z:\\NonExistentDrive"][..],
+    ] {
+        assert_cli_fails_gracefully(args);
+    }
 }

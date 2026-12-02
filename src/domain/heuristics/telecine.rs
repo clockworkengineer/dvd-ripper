@@ -29,6 +29,16 @@ impl FieldOrder {
             Self::BottomFieldFirst => "bff",
         }
     }
+
+    /// Returns the FFmpeg `bwdif`/`yadif` deinterlace parity argument (`parity=tff`, `parity=bff`, or `parity=auto`).
+    #[must_use]
+    pub fn as_deint_parity(&self) -> &'static str {
+        match self {
+            Self::TopFieldFirst => "parity=tff",
+            Self::BottomFieldFirst => "parity=bff",
+            Self::Progressive | Self::Unknown => "parity=auto",
+        }
+    }
 }
 
 /// Structural cadence classification of a DVD video stream.
@@ -81,24 +91,26 @@ pub struct TelecineMetrics {
 }
 
 impl TelecineMetrics {
-    /// Calculates the ratio of frames utilizing MPEG-2 Repeat First Field flags.
+    /// Calculates the ratio of `count` frames against `total_frames` (returns `0.0` when empty).
     #[must_use]
-    pub fn rff_ratio(&self) -> f64 {
+    pub fn frame_ratio(&self, count: u64) -> f64 {
         if self.total_frames == 0 {
             0.0
         } else {
-            self.rff_frames as f64 / self.total_frames as f64
+            count as f64 / self.total_frames as f64
         }
+    }
+
+    /// Calculates the ratio of frames utilizing MPEG-2 Repeat First Field flags.
+    #[must_use]
+    pub fn rff_ratio(&self) -> f64 {
+        self.frame_ratio(self.rff_frames)
     }
 
     /// Calculates the ratio of analyzed frames exhibiting interlacing comb artifacts.
     #[must_use]
     pub fn combed_ratio(&self) -> f64 {
-        if self.total_frames == 0 {
-            0.0
-        } else {
-            self.combed_frames as f64 / self.total_frames as f64
-        }
+        self.frame_ratio(self.combed_frames)
     }
 }
 
@@ -200,11 +212,7 @@ impl CadenceAnalyzer {
                 }
             }
             VideoCadence::Interlaced { field_order } => {
-                let parity_flag = match field_order {
-                    FieldOrder::TopFieldFirst => "parity=tff",
-                    FieldOrder::BottomFieldFirst => "parity=bff",
-                    _ => "parity=auto",
-                };
+                let parity_flag = field_order.as_deint_parity();
 
                 let filter = match algo.to_lowercase().as_str() {
                     "yadif" => format!("yadif=mode=send_frame:{parity_flag}:deint=all"),

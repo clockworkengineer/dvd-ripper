@@ -7,10 +7,126 @@
 use std::path::{Path, PathBuf};
 
 use crate::domain::entities::disc::{
-    AudioStreamInfo, Chapter, SubtitleStreamInfo, TitleStreamDetails,
+    AudioStreamInfo, Chapter, DvdTitleInfo, SubtitleStreamInfo, TitleStreamDetails,
+    format_channel_layout,
 };
 use crate::domain::heuristics::TitleCellTopology;
-use crate::ffmpeg::DvdTitleInfo;
+
+/// Single title record from `VIDEO_TS.IFO`'s `TT_SRPT` (Video Manager Title Search Pointer Table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmgTitleEntry {
+    pub angle_count: u8,
+    pub num_chapters: u16,
+    pub vtsn: u8,
+    pub vts_ttn: u8,
+}
+
+/// Decodes a 3-byte DVD-Video BCD playback duration `(hours, minutes, seconds)` into seconds.
+pub fn decode_bcd_duration_secs(h_bcd: u8, m_bcd: u8, s_bcd: u8) -> f64 {
+    let h = (((h_bcd >> 4) * 10) + (h_bcd & 0x0F)) as f64;
+    let m = (((m_bcd >> 4) * 10) + (m_bcd & 0x0F)) as f64;
+    let s = (((s_bcd >> 4) * 10) + (s_bcd & 0x0F)) as f64;
+    h * 3600.0 + m * 60.0 + s
+}
+
+/// Parses `VIDEO_TS.IFO` (`TT_SRPT` at `0xC4..0xC8`) into its ordered list of title entries.
+pub fn parse_vmg_title_table(data: &[u8]) -> Option<Vec<VmgTitleEntry>> {
+    if data.len() < 0xC8 {
+        return None;
+    }
+    let sector_offset = u32::from_be_bytes([data[0xC4], data[0xC5], data[0xC6], data[0xC7]]);
+    let byte_offset = (sector_offset as usize) * 2048;
+    if byte_offset + 8 > data.len() {
+        return None;
+    }
+    let nr_titles = u16::from_be_bytes([data[byte_offset], data[byte_offset + 1]]) as usize;
+    if nr_titles == 0 || byte_offset + 8 + nr_titles * 12 > data.len() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(nr_titles);
+    for t in 0..nr_titles {
+        let entry_off = byte_offset + 8 + t * 12;
+        entries.push(VmgTitleEntry {
+            angle_count: data[entry_off + 1].max(1),
+            num_chapters: u16::from_be_bytes([data[entry_off + 2], data[entry_off + 3]]),
+            vtsn: data[entry_off + 6],
+            vts_ttn: data[entry_off + 7],
+        });
+    }
+    Some(entries)
+}
+
+/// Resolves a 1-based VTS title number (`vts_ttn`) to `(pgcn, pgc_byte_offset)` inside `VTS_xx_0.IFO`.
+pub fn resolve_pgc_offset(vts_data: &[u8], vts_ttn: u8) -> Option<(usize, usize)> {
+    if vts_ttn == 0 || vts_data.len() <= 0xCF {
+        return None;
+    }
+    let pgciti_sec = u32::from_be_bytes([
+        vts_data[0xCC],
+        vts_data[0xCD],
+        vts_data[0xCE],
+        vts_data[0xCF],
+    ]);
+    let pgciti_off = (pgciti_sec as usize) * 2048;
+    let pgcn = resolve_vts_ttn_to_pgcn(vts_data, vts_ttn);
+    if pgciti_off + 8 + pgcn * 8 > vts_data.len() {
+        return None;
+    }
+    let pgc_entry_off = pgciti_off + 8 + (pgcn - 1) * 8;
+    let pgc_start_rel = u32::from_be_bytes([
+        vts_data[pgc_entry_off + 4],
+        vts_data[pgc_entry_off + 5],
+        vts_data[pgc_entry_off + 6],
+        vts_data[pgc_entry_off + 7],
+    ]);
+    Some((pgcn, pgciti_off + (pgc_start_rel as usize)))
+}
+
+/// Extracts `(first_sector, last_sector)` spans from a Program Chain's Cell Playback Table (`C_PBIT`).
+pub fn parse_pgc_cells(vts_data: &[u8], pgc_off: usize) -> Option<Vec<(u32, u32)>> {
+    if pgc_off + 0xEC > vts_data.len() {
+        return None;
+    }
+    let nr_cells = vts_data[pgc_off + 3] as usize;
+    let c_pbit_rel =
+        u16::from_be_bytes([vts_data[pgc_off + 0xE8], vts_data[pgc_off + 0xE9]]) as usize;
+    let c_pbit_off = pgc_off + c_pbit_rel;
+    if c_pbit_rel == 0 || nr_cells == 0 || c_pbit_off + nr_cells * 24 > vts_data.len() {
+        return None;
+    }
+    let mut cells = Vec::with_capacity(nr_cells);
+    for c in 0..nr_cells {
+        let c_off = c_pbit_off + c * 24;
+        let first_sec = u32::from_be_bytes([
+            vts_data[c_off + 8],
+            vts_data[c_off + 9],
+            vts_data[c_off + 10],
+            vts_data[c_off + 11],
+        ]);
+        let last_sec = u32::from_be_bytes([
+            vts_data[c_off + 16],
+            vts_data[c_off + 17],
+            vts_data[c_off + 18],
+            vts_data[c_off + 19],
+        ]);
+        cells.push((first_sec, last_sec));
+    }
+    Some(cells)
+}
+
+/// Finds and reads the binary contents of `VTS_xx_0.IFO` (or `.BUP`), checking `preferred_dir` first.
+pub fn find_vts_ifo_data(
+    preferred_dir: Option<&Path>,
+    dvd_path: &Path,
+    vtsn: u8,
+) -> Option<Vec<u8>> {
+    let base_vts = format!("VTS_{:02}_0", vtsn);
+    preferred_dir
+        .and_then(|dir| find_dvd_table_data(dir, &base_vts))
+        .or_else(|| find_dvd_table_data(dvd_path, &base_vts))
+        .map(|(_, data)| data)
+        .filter(|d| d.len() > 0xCF)
+}
 
 /// Resolves a 1-based VTS title number (`vts_ttn`) to its 1-based Program Chain Number (`pgcn`)
 /// via the `VTS_PTT_SRPT` table (sector pointer at `0xC8..0xCC` in `VTS_xx_0.IFO`).
@@ -85,100 +201,47 @@ pub fn find_dvd_table_data(dvd_path: &Path, base_name: &str) -> Option<(PathBuf,
 /// Ultra-fast DVD title probing by directly reading DVD-Video IFO structures (`VIDEO_TS.IFO` and `VTS_xx_0.IFO`).
 /// Returns titles and exact durations in <10ms without launching FFmpeg subprocesses.
 pub fn probe_dvd_titles_ifo(dvd_path: &Path) -> Option<Vec<DvdTitleInfo>> {
-    if let Some((ifo_path, data)) = find_dvd_table_data(dvd_path, "VIDEO_TS") {
-        let sector_offset = u32::from_be_bytes([data[0xc4], data[0xc5], data[0xc6], data[0xc7]]);
-        let byte_offset = (sector_offset as usize) * 2048;
-        if byte_offset + 8 <= data.len() {
-            let nr_titles = u16::from_be_bytes([data[byte_offset], data[byte_offset + 1]]) as usize;
-            if nr_titles > 0 && byte_offset + 8 + nr_titles * 12 <= data.len() {
-                let ifo_dir = ifo_path.parent().unwrap_or(dvd_path);
-                let mut titles = Vec::with_capacity(nr_titles);
+    if let Some((ifo_path, data)) = find_dvd_table_data(dvd_path, "VIDEO_TS")
+        && let Some(entries) = parse_vmg_title_table(&data)
+    {
+        let ifo_dir = ifo_path.parent().unwrap_or(dvd_path);
+        let mut titles = Vec::with_capacity(entries.len());
 
-                for t in 0..nr_titles {
-                    let entry_off = byte_offset + 8 + t * 12;
-                    let vtsn = data[entry_off + 6];
-                    let vts_ttn = data[entry_off + 7];
-
-                    let mut duration_secs = 0.0;
-                    let base_vts = format!("VTS_{:02}_0", vtsn);
-                    if let Some((_, vts_data)) = find_dvd_table_data(ifo_dir, &base_vts)
-                        .or_else(|| find_dvd_table_data(dvd_path, &base_vts))
-                        && vts_data.len() > 0xCC + 4
-                    {
-                        let pgciti_sec = u32::from_be_bytes([
-                            vts_data[0xCC],
-                            vts_data[0xCD],
-                            vts_data[0xCE],
-                            vts_data[0xCF],
-                        ]);
-                        let pgciti_off = (pgciti_sec as usize) * 2048;
-                        let pgcn = resolve_vts_ttn_to_pgcn(&vts_data, vts_ttn);
-                        if vts_ttn > 0 && pgciti_off + 8 + pgcn * 8 <= vts_data.len() {
-                            let pgc_entry_off = pgciti_off + 8 + (pgcn - 1) * 8;
-                            let pgc_start_rel = u32::from_be_bytes([
-                                vts_data[pgc_entry_off + 4],
-                                vts_data[pgc_entry_off + 5],
-                                vts_data[pgc_entry_off + 6],
-                                vts_data[pgc_entry_off + 7],
-                            ]);
-                            let pgc_off = pgciti_off + (pgc_start_rel as usize);
-                            if pgc_off + 8 <= vts_data.len() {
-                                let h_bcd = vts_data[pgc_off + 4];
-                                let m_bcd = vts_data[pgc_off + 5];
-                                let s_bcd = vts_data[pgc_off + 6];
-                                let h = (((h_bcd >> 4) * 10) + (h_bcd & 0x0F)) as f64;
-                                let m = (((m_bcd >> 4) * 10) + (m_bcd & 0x0F)) as f64;
-                                let s = (((s_bcd >> 4) * 10) + (s_bcd & 0x0F)) as f64;
-                                duration_secs = h * 3600.0 + m * 60.0 + s;
-                            }
-                        }
-                    }
-
-                    titles.push(DvdTitleInfo {
-                        title_num: (t + 1) as u32,
-                        duration_secs,
-                    });
-                }
-
-                return Some(titles);
+        for (t, entry) in entries.into_iter().enumerate() {
+            let mut duration_secs = 0.0;
+            if let Some(vts_data) = find_vts_ifo_data(Some(ifo_dir), dvd_path, entry.vtsn)
+                && let Some((_, pgc_off)) = resolve_pgc_offset(&vts_data, entry.vts_ttn)
+                && pgc_off + 8 <= vts_data.len()
+            {
+                duration_secs = decode_bcd_duration_secs(
+                    vts_data[pgc_off + 4],
+                    vts_data[pgc_off + 5],
+                    vts_data[pgc_off + 6],
+                );
             }
+
+            titles.push(DvdTitleInfo {
+                title_num: (t + 1) as u32,
+                duration_secs,
+            });
         }
+
+        return Some(titles);
     }
 
     // Direct VTS scan fallback if VIDEO_TS.IFO/BUP is corrupt (ARccOS / Sony / Disney copy protection):
     let mut titles = Vec::new();
     for vtsn in 1..=99u8 {
-        let base_vts = format!("VTS_{:02}_0", vtsn);
-        if let Some((_, vts_data)) = find_dvd_table_data(dvd_path, &base_vts) {
+        if let Some(vts_data) = find_vts_ifo_data(None, dvd_path, vtsn) {
             let mut duration_secs = 0.0;
-            if vts_data.len() > 0xCC + 4 {
-                let pgciti_sec = u32::from_be_bytes([
-                    vts_data[0xCC],
-                    vts_data[0xCD],
-                    vts_data[0xCE],
-                    vts_data[0xCF],
-                ]);
-                let pgciti_off = (pgciti_sec as usize) * 2048;
-                let pgcn = resolve_vts_ttn_to_pgcn(&vts_data, 1);
-                if pgciti_off + 8 + pgcn * 8 <= vts_data.len() {
-                    let pgc_entry_off = pgciti_off + 8 + (pgcn - 1) * 8;
-                    let pgc_start_rel = u32::from_be_bytes([
-                        vts_data[pgc_entry_off + 4],
-                        vts_data[pgc_entry_off + 5],
-                        vts_data[pgc_entry_off + 6],
-                        vts_data[pgc_entry_off + 7],
-                    ]);
-                    let pgc_off = pgciti_off + (pgc_start_rel as usize);
-                    if pgc_off + 8 <= vts_data.len() {
-                        let h_bcd = vts_data[pgc_off + 4];
-                        let m_bcd = vts_data[pgc_off + 5];
-                        let s_bcd = vts_data[pgc_off + 6];
-                        let h = (((h_bcd >> 4) * 10) + (h_bcd & 0x0F)) as f64;
-                        let m = (((m_bcd >> 4) * 10) + (m_bcd & 0x0F)) as f64;
-                        let s = (((s_bcd >> 4) * 10) + (s_bcd & 0x0F)) as f64;
-                        duration_secs = h * 3600.0 + m * 60.0 + s;
-                    }
-                }
+            if let Some((_, pgc_off)) = resolve_pgc_offset(&vts_data, 1)
+                && pgc_off + 8 <= vts_data.len()
+            {
+                duration_secs = decode_bcd_duration_secs(
+                    vts_data[pgc_off + 4],
+                    vts_data[pgc_off + 5],
+                    vts_data[pgc_off + 6],
+                );
             }
             titles.push(DvdTitleInfo {
                 title_num: vtsn as u32,
@@ -200,87 +263,26 @@ pub fn probe_dvd_titles_ifo(dvd_path: &Path) -> Option<Vec<DvdTitleInfo>> {
 /// [`TitleCellTopology`] entries for structural fake-title de-obfuscation.
 pub fn probe_dvd_cell_topologies_ifo(dvd_path: &Path) -> Option<Vec<TitleCellTopology>> {
     let (ifo_path, data) = find_dvd_table_data(dvd_path, "VIDEO_TS")?;
-
-    let sector_offset = u32::from_be_bytes([data[0xc4], data[0xc5], data[0xc6], data[0xc7]]);
-    let byte_offset = (sector_offset as usize) * 2048;
-    if byte_offset + 8 > data.len() {
-        return None;
-    }
-
-    let nr_titles = u16::from_be_bytes([data[byte_offset], data[byte_offset + 1]]) as usize;
-    if nr_titles == 0 || byte_offset + 8 + nr_titles * 12 > data.len() {
-        return None;
-    }
+    let entries = parse_vmg_title_table(&data)?;
 
     let ifo_dir = ifo_path.parent().unwrap_or(dvd_path);
-    let mut topologies = Vec::with_capacity(nr_titles);
+    let mut topologies = Vec::with_capacity(entries.len());
 
-    for t in 0..nr_titles {
-        let entry_off = byte_offset + 8 + t * 12;
-        let angle_count = data[entry_off + 1].max(1);
-        let vtsn = data[entry_off + 6];
-        let vts_ttn = data[entry_off + 7];
-
+    for (t, entry) in entries.into_iter().enumerate() {
         let mut duration_secs = 0.0;
         let mut cell_sectors = Vec::new();
-        let base_vts = format!("VTS_{:02}_0", vtsn);
 
-        if let Some((_, vts_data)) = find_dvd_table_data(ifo_dir, &base_vts)
-            .or_else(|| find_dvd_table_data(dvd_path, &base_vts))
+        if let Some(vts_data) = find_vts_ifo_data(Some(ifo_dir), dvd_path, entry.vtsn)
+            && let Some((_, pgc_off)) = resolve_pgc_offset(&vts_data, entry.vts_ttn)
+            && pgc_off + 0xEC <= vts_data.len()
         {
-            let pgciti_sec = u32::from_be_bytes([
-                vts_data[0xCC],
-                vts_data[0xCD],
-                vts_data[0xCE],
-                vts_data[0xCF],
-            ]);
-            let pgciti_off = (pgciti_sec as usize) * 2048;
-            let pgcn = resolve_vts_ttn_to_pgcn(&vts_data, vts_ttn);
-            if vts_ttn > 0 && pgciti_off + 8 + pgcn * 8 <= vts_data.len() {
-                let pgc_entry_off = pgciti_off + 8 + (pgcn - 1) * 8;
-                let pgc_start_rel = u32::from_be_bytes([
-                    vts_data[pgc_entry_off + 4],
-                    vts_data[pgc_entry_off + 5],
-                    vts_data[pgc_entry_off + 6],
-                    vts_data[pgc_entry_off + 7],
-                ]);
-                let pgc_off = pgciti_off + (pgc_start_rel as usize);
-                if pgc_off + 0xEC <= vts_data.len() {
-                    let nr_cells = vts_data[pgc_off + 3] as usize;
-                    let h_bcd = vts_data[pgc_off + 4];
-                    let m_bcd = vts_data[pgc_off + 5];
-                    let s_bcd = vts_data[pgc_off + 6];
-                    let h = (((h_bcd >> 4) * 10) + (h_bcd & 0x0F)) as f64;
-                    let m = (((m_bcd >> 4) * 10) + (m_bcd & 0x0F)) as f64;
-                    let s = (((s_bcd >> 4) * 10) + (s_bcd & 0x0F)) as f64;
-                    duration_secs = h * 3600.0 + m * 60.0 + s;
-
-                    let c_pbit_rel =
-                        u16::from_be_bytes([vts_data[pgc_off + 0xE8], vts_data[pgc_off + 0xE9]])
-                            as usize;
-                    let c_pbit_off = pgc_off + c_pbit_rel;
-                    if c_pbit_rel > 0
-                        && nr_cells > 0
-                        && c_pbit_off + nr_cells * 24 <= vts_data.len()
-                    {
-                        for c in 0..nr_cells {
-                            let c_off = c_pbit_off + c * 24;
-                            let first_sec = u32::from_be_bytes([
-                                vts_data[c_off + 8],
-                                vts_data[c_off + 9],
-                                vts_data[c_off + 10],
-                                vts_data[c_off + 11],
-                            ]);
-                            let last_sec = u32::from_be_bytes([
-                                vts_data[c_off + 16],
-                                vts_data[c_off + 17],
-                                vts_data[c_off + 18],
-                                vts_data[c_off + 19],
-                            ]);
-                            cell_sectors.push((first_sec, last_sec));
-                        }
-                    }
-                }
+            duration_secs = decode_bcd_duration_secs(
+                vts_data[pgc_off + 4],
+                vts_data[pgc_off + 5],
+                vts_data[pgc_off + 6],
+            );
+            if let Some(cells) = parse_pgc_cells(&vts_data, pgc_off) {
+                cell_sectors = cells;
             }
         }
 
@@ -288,7 +290,7 @@ pub fn probe_dvd_cell_topologies_ifo(dvd_path: &Path) -> Option<Vec<TitleCellTop
             title_num: (t + 1) as u32,
             duration_secs,
             cell_sectors,
-            angle_count,
+            angle_count: entry.angle_count,
         });
     }
 
@@ -312,34 +314,20 @@ pub fn probe_title_details_ifo(dvd_path: &Path, title_num: u32) -> Option<TitleS
     let mut num_chapters = 1u32;
     let mut ifo_dir_opt: Option<PathBuf> = None;
 
-    if let Some((ifo_path, data)) = find_dvd_table_data(dvd_path, "VIDEO_TS") {
-        let sector_offset = u32::from_be_bytes([data[0xc4], data[0xc5], data[0xc6], data[0xc7]]);
-        let byte_offset = (sector_offset as usize) * 2048;
-        if byte_offset + 8 <= data.len() {
-            let nr_titles = u16::from_be_bytes([data[byte_offset], data[byte_offset + 1]]) as usize;
-            if let Some(idx) = (title_num as usize).checked_sub(1)
-                && idx < nr_titles
-                && byte_offset + 8 + (idx + 1) * 12 <= data.len()
-            {
-                let entry_off = byte_offset + 8 + idx * 12;
-                angles = data[entry_off + 1].max(1);
-                num_chapters =
-                    u16::from_be_bytes([data[entry_off + 2], data[entry_off + 3]]) as u32;
-                vtsn = data[entry_off + 6];
-                vts_ttn = data[entry_off + 7];
-                ifo_dir_opt = ifo_path.parent().map(|p| p.to_path_buf());
-            }
-        }
+    if let Some((ifo_path, data)) = find_dvd_table_data(dvd_path, "VIDEO_TS")
+        && let Some(entries) = parse_vmg_title_table(&data)
+        && let Some(entry) = (title_num as usize)
+            .checked_sub(1)
+            .and_then(|idx| entries.get(idx))
+    {
+        angles = entry.angle_count;
+        num_chapters = entry.num_chapters as u32;
+        vtsn = entry.vtsn;
+        vts_ttn = entry.vts_ttn;
+        ifo_dir_opt = ifo_path.parent().map(|p| p.to_path_buf());
     }
 
-    let base_vts = format!("VTS_{:02}_0", vtsn);
-    let vts_data = if let Some(ref ifo_dir) = ifo_dir_opt {
-        find_dvd_table_data(ifo_dir, &base_vts)
-            .or_else(|| find_dvd_table_data(dvd_path, &base_vts))
-            .map(|(_, d)| d)?
-    } else {
-        find_dvd_table_data(dvd_path, &base_vts).map(|(_, d)| d)?
-    };
+    let vts_data = find_vts_ifo_data(ifo_dir_opt.as_deref(), dvd_path, vtsn)?;
 
     if vts_data.len() < 0x300 {
         return None;
@@ -385,12 +373,7 @@ pub fn probe_title_details_ifo(dvd_path: &Path, title_num: u32) -> Option<TitleS
         } else {
             "und".to_string()
         };
-        let channel_layout = match channels {
-            6 => "5.1".to_string(),
-            2 => "2.0".to_string(),
-            1 => "1.0".to_string(),
-            c => format!("{}ch", c),
-        };
+        let channel_layout = format_channel_layout(channels, false);
         let ext_code = vts_data[a_off + 5];
         let title = match ext_code {
             2 => Some("Visually Impaired".to_string()),
@@ -434,51 +417,32 @@ pub fn probe_title_details_ifo(dvd_path: &Path, title_num: u32) -> Option<TitleS
     // 4. PGC Duration & Chapters
     let mut duration_secs = 0.0;
     let mut chapters = Vec::new();
-    let pgciti_sec = u32::from_be_bytes([
-        vts_data[0xCC],
-        vts_data[0xCD],
-        vts_data[0xCE],
-        vts_data[0xCF],
-    ]);
-    let pgciti_off = (pgciti_sec as usize) * 2048;
-    let pgcn = resolve_vts_ttn_to_pgcn(&vts_data, vts_ttn);
-    if vts_ttn > 0 && pgciti_off + 8 + pgcn * 8 <= vts_data.len() {
-        let pgc_entry_off = pgciti_off + 8 + (pgcn - 1) * 8;
-        let pgc_start_rel = u32::from_be_bytes([
-            vts_data[pgc_entry_off + 4],
-            vts_data[pgc_entry_off + 5],
-            vts_data[pgc_entry_off + 6],
-            vts_data[pgc_entry_off + 7],
-        ]);
-        let pgc_off = pgciti_off + (pgc_start_rel as usize);
-        if pgc_off + 0xEC <= vts_data.len() {
-            let nr_programs = vts_data[pgc_off + 2] as u32;
-            let nr_cells = vts_data[pgc_off + 3] as usize;
-            let h_bcd = vts_data[pgc_off + 4];
-            let m_bcd = vts_data[pgc_off + 5];
-            let s_bcd = vts_data[pgc_off + 6];
-            let h = (((h_bcd >> 4) * 10) + (h_bcd & 0x0F)) as f64;
-            let m = (((m_bcd >> 4) * 10) + (m_bcd & 0x0F)) as f64;
-            let s = (((s_bcd >> 4) * 10) + (s_bcd & 0x0F)) as f64;
-            duration_secs = h * 3600.0 + m * 60.0 + s;
+    if let Some((_, pgc_off)) = resolve_pgc_offset(&vts_data, vts_ttn)
+        && pgc_off + 0xEC <= vts_data.len()
+    {
+        let nr_programs = vts_data[pgc_off + 2] as u32;
+        let nr_cells = vts_data[pgc_off + 3] as usize;
+        duration_secs = decode_bcd_duration_secs(
+            vts_data[pgc_off + 4],
+            vts_data[pgc_off + 5],
+            vts_data[pgc_off + 6],
+        );
 
-            let pg_map_rel =
-                u16::from_be_bytes([vts_data[pgc_off + 0xE6], vts_data[pgc_off + 0xE7]]) as usize;
-            let c_pbit_rel =
-                u16::from_be_bytes([vts_data[pgc_off + 0xE8], vts_data[pgc_off + 0xE9]]) as usize;
-            let c_pbit_off = pgc_off + c_pbit_rel;
-            if c_pbit_rel > 0 && nr_cells > 0 && c_pbit_off + nr_cells * 24 <= vts_data.len() {
-                let mut cell_durations = Vec::with_capacity(nr_cells);
-                for c in 0..nr_cells {
-                    let cell_off = c_pbit_off + c * 24;
-                    let ch_bcd = vts_data[cell_off + 4];
-                    let cm_bcd = vts_data[cell_off + 5];
-                    let cs_bcd = vts_data[cell_off + 6];
-                    let ch_h = (((ch_bcd >> 4) * 10) + (ch_bcd & 0x0F)) as f64;
-                    let ch_m = (((cm_bcd >> 4) * 10) + (cm_bcd & 0x0F)) as f64;
-                    let ch_s = (((cs_bcd >> 4) * 10) + (cs_bcd & 0x0F)) as f64;
-                    cell_durations.push(ch_h * 3600.0 + ch_m * 60.0 + ch_s);
-                }
+        let pg_map_rel =
+            u16::from_be_bytes([vts_data[pgc_off + 0xE6], vts_data[pgc_off + 0xE7]]) as usize;
+        let c_pbit_rel =
+            u16::from_be_bytes([vts_data[pgc_off + 0xE8], vts_data[pgc_off + 0xE9]]) as usize;
+        let c_pbit_off = pgc_off + c_pbit_rel;
+        if c_pbit_rel > 0 && nr_cells > 0 && c_pbit_off + nr_cells * 24 <= vts_data.len() {
+            let mut cell_durations = Vec::with_capacity(nr_cells);
+            for c in 0..nr_cells {
+                let cell_off = c_pbit_off + c * 24;
+                cell_durations.push(decode_bcd_duration_secs(
+                    vts_data[cell_off + 4],
+                    vts_data[cell_off + 5],
+                    vts_data[cell_off + 6],
+                ));
+            }
 
                 let pg_map_off = pgc_off + pg_map_rel;
                 let has_valid_pg_map = pg_map_rel > 0
@@ -545,7 +509,6 @@ pub fn probe_title_details_ifo(dvd_path: &Path, title_num: u32) -> Option<TitleS
                     });
                 }
             }
-        }
     }
 
     Some(TitleStreamDetails {

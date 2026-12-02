@@ -37,28 +37,7 @@ impl TempResource {
     /// The filename incorporates the current process ID, timestamp in nanos,
     /// and an atomic sequence counter to guarantee uniqueness.
     pub fn new(prefix: &str, extension: &str) -> Self {
-        let pid = std::process::id();
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-
-        let ext = if extension.is_empty() {
-            String::new()
-        } else if extension.starts_with('.') {
-            extension.to_string()
-        } else {
-            format!(".{}", extension)
-        };
-
-        let file_name = format!("{}_{}_{}_{}{}", prefix, pid, nanos, counter, ext);
-        let path = std::env::temp_dir().join(file_name);
-
-        Self {
-            path,
-            persist: false,
-        }
+        Self::in_directory(&std::env::temp_dir(), prefix, extension)
     }
 
     /// Creates a new temporary resource in the specified parent directory.

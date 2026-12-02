@@ -1,16 +1,27 @@
 //! Persistent ripping activity history tab.
 //! Follows Jakob Nielsen's Heuristic #3 (User Control & Freedom) and #6 (Recognition Rather than Recall).
 
-use crate::history::RipRecord;
+use crate::domain::entities::RipRecord;
 use eframe::egui;
+use std::path::PathBuf;
 
-/// Renders the persistent history tab view.
+use super::super::theme;
+
+/// User action emitted by the History tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryTabAction {
+    RequestClear,
+    OpenFolder(PathBuf),
+}
+
+/// Renders the persistent history tab view and returns any triggered [`HistoryTabAction`].
 pub fn render_history_tab(
     ui: &mut egui::Ui,
     history: &[RipRecord],
     filter_query: &mut String,
-    on_request_clear: impl FnOnce(),
-) {
+) -> Option<HistoryTabAction> {
+    let mut action = None;
+
     ui.group(|ui| {
         ui.horizontal(|ui| {
             ui.heading(format!("📜 Ripping History Log ({})", history.len()));
@@ -18,13 +29,12 @@ pub fn render_history_tab(
                 if !history.is_empty()
                     && ui
                         .add(egui::Button::new(
-                            egui::RichText::new("🗑 Clear History")
-                                .color(super::super::theme::DANGER_COLOR),
+                            egui::RichText::new("🗑 Clear History").color(theme::DANGER_COLOR),
                         ))
                         .on_hover_text("Safely clear all local ripping activity history records")
                         .clicked()
                 {
-                    on_request_clear();
+                    action = Some(HistoryTabAction::RequestClear);
                 }
             });
         });
@@ -56,13 +66,10 @@ pub fn render_history_tab(
             let filtered: Vec<&RipRecord> = history
                 .iter()
                 .filter(|rec| {
-                    if query.is_empty() {
-                        true
-                    } else {
-                        rec.title.to_lowercase().contains(&query)
-                            || rec.status.to_lowercase().contains(&query)
-                            || rec.output_path.to_lowercase().contains(&query)
-                    }
+                    query.is_empty()
+                        || rec.title.to_lowercase().contains(&query)
+                        || rec.status.to_lowercase().contains(&query)
+                        || rec.output_path.to_lowercase().contains(&query)
                 })
                 .collect();
 
@@ -87,9 +94,9 @@ pub fn render_history_tab(
                                 );
 
                                 let tag_color = if rec.media_type == "TV Series" {
-                                    egui::Color32::from_rgb(100, 180, 240)
+                                    theme::TV_TAG_COLOR
                                 } else {
-                                    egui::Color32::from_rgb(240, 180, 100)
+                                    theme::MOVIE_TAG_COLOR
                                 };
                                 ui.label(
                                     egui::RichText::new(format!("[{}]", rec.media_type))
@@ -97,12 +104,14 @@ pub fn render_history_tab(
                                         .small(),
                                 );
 
-                                let status_color = if rec.status == "Success" {
-                                    super::super::theme::SUCCESS_COLOR
+                                let status_color = if rec.status.eq_ignore_ascii_case("success")
+                                    || rec.status.eq_ignore_ascii_case("completed")
+                                {
+                                    theme::SUCCESS_COLOR
                                 } else if rec.status.to_lowercase().contains("cancel") {
-                                    super::super::theme::WARNING_COLOR
+                                    theme::WARNING_COLOR
                                 } else {
-                                    super::super::theme::DANGER_COLOR
+                                    theme::DANGER_COLOR
                                 };
                                 ui.label(
                                     egui::RichText::new(&rec.status)
@@ -120,11 +129,13 @@ pub fn render_history_tab(
                                 {
                                     let p = std::path::Path::new(&rec.output_path);
                                     if p.exists() {
-                                        crate::utils::open_folder_in_explorer(p);
+                                        action = Some(HistoryTabAction::OpenFolder(p.to_path_buf()));
                                     } else if let Some(parent) = p.parent()
                                         && parent.exists()
                                     {
-                                        crate::utils::open_folder_in_explorer(parent);
+                                        action = Some(HistoryTabAction::OpenFolder(
+                                            parent.to_path_buf(),
+                                        ));
                                     }
                                 }
 
@@ -140,6 +151,8 @@ pub fn render_history_tab(
             }
         }
     });
+
+    action
 }
 
 #[cfg(test)]
@@ -151,26 +164,22 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                // 1. Empty history
                 let mut filter = String::new();
-                render_history_tab(ui, &[], &mut filter, || {});
+                assert!(render_history_tab(ui, &[], &mut filter).is_none());
 
-                // 2. History with records and filtering
-                let rec1 =
-                    RipRecord::new("The Matrix", "Movie", "C:\\Videos\\matrix.mp4", "Success");
-                let rec2 =
-                    RipRecord::new("Breaking Bad", "TV Series", "C:\\Videos\\bb.mp4", "Failed");
-                let history = vec![rec1, rec2];
+                let history = vec![
+                    RipRecord::new("The Matrix", "Movie", "C:\\Videos\\matrix.mp4", "Completed"),
+                    RipRecord::new("Inception", "Movie", "C:\\Videos\\inc.mp4", "Success"),
+                    RipRecord::new("Breaking Bad", "TV Series", "C:\\Videos\\bb.mp4", "Failed"),
+                ];
 
-                render_history_tab(ui, &history, &mut filter, || {});
+                assert!(render_history_tab(ui, &history, &mut filter).is_none());
 
-                // Filter matching one record
                 let mut match_filter = "matrix".to_string();
-                render_history_tab(ui, &history, &mut match_filter, || {});
+                assert!(render_history_tab(ui, &history, &mut match_filter).is_none());
 
-                // Filter matching zero records
                 let mut no_match = "nonexistent_query_xyz".to_string();
-                render_history_tab(ui, &history, &mut no_match, || {});
+                assert!(render_history_tab(ui, &history, &mut no_match).is_none());
             });
         });
     }

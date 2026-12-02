@@ -1,6 +1,26 @@
 //! High-performance, zero-allocation parser for FFmpeg progress logs.
 
-pub use crate::utils::FfmpegProgressMetrics;
+/// Structured metrics parsed from an FFmpeg stderr progress line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FfmpegProgressMetrics {
+    pub fps: Option<f64>,
+    pub speed: Option<String>,
+    pub bitrate: Option<String>,
+    pub time_secs: Option<f64>,
+}
+
+/// Parses an FFmpeg timestamp string (`HH:MM:SS.xx`) into total seconds.
+pub fn parse_duration(s: &str) -> Option<f64> {
+    let mut parts = s.split(':');
+    let hours: f64 = parts.next()?.trim().parse().ok()?;
+    let minutes: f64 = parts.next()?.trim().parse().ok()?;
+    let seconds: f64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_none() {
+        Some(hours * 3600.0 + minutes * 60.0 + seconds)
+    } else {
+        None
+    }
+}
 
 /// Zero-allocation view of parsed FFmpeg progress metrics.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -13,15 +33,23 @@ pub struct ProgressSlice<'a> {
 
 /// Zero-allocation helper that extracts a key-value field directly from a byte slice.
 pub fn extract_kv_field_bytes<'a>(bytes: &'a [u8], key: &[u8]) -> Option<&'a str> {
+    if key.is_empty() {
+        return None;
+    }
     if let Some(pos) = bytes.windows(key.len()).position(|w| w == key) {
         let after_key = &bytes[pos + key.len()..];
         let val_bytes = after_key
-            .split(|&b| b == b' ' || b == b'\r' || b == b'\n')
+            .split(|&b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
             .find(|part| !part.is_empty())?;
         std::str::from_utf8(val_bytes).ok()
     } else {
         None
     }
+}
+
+/// Extracts the whitespace-delimited value associated with a key prefix in a log line.
+pub fn extract_kv_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    extract_kv_field_bytes(line.as_bytes(), key.as_bytes())
 }
 
 /// Parses an FFmpeg progress output byte slice (e.g., `frame= 100 fps=25.5 ...`) with zero heap allocations.
@@ -47,8 +75,7 @@ pub fn parse_ffmpeg_progress_bytes(line_bytes: &[u8]) -> Option<ProgressSlice<'_
     let fps = extract_kv_field_bytes(line_bytes, b"fps=").and_then(|v| v.parse::<f64>().ok());
     let speed = extract_kv_field_bytes(line_bytes, b"speed=");
     let bitrate = extract_kv_field_bytes(line_bytes, b"bitrate=");
-    let time_secs =
-        extract_kv_field_bytes(line_bytes, b"time=").and_then(crate::utils::parse_duration);
+    let time_secs = extract_kv_field_bytes(line_bytes, b"time=").and_then(parse_duration);
 
     Some(ProgressSlice {
         fps,

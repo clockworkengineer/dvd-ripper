@@ -29,16 +29,11 @@ impl AcousticSupervisor for ScsiSpeedController {
             use windows::core::PCWSTR;
 
             let drive_str = drive_path.to_string_lossy();
-            let letter = drive_str
-                .chars()
-                .find(|c| c.is_ascii_alphabetic())
-                .unwrap_or('D')
-                .to_ascii_uppercase();
-
-            let device_path: Vec<u16> = format!(r"\\.\{}:", letter)
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let letter =
+                crate::infrastructure::system::win32::extract_windows_drive_letter(&drive_str);
+            let raw_device =
+                crate::infrastructure::system::win32::format_raw_device_path(&drive_str);
+            let device_path = crate::infrastructure::system::win32::to_wide_null(&raw_device);
 
             unsafe {
                 // Try opening with Read/Write permissions, falling back to Read-only

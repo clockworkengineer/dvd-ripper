@@ -82,16 +82,9 @@ pub fn parse_idet_output(stderr_text: &str, frame_rate: f64) -> TelecineMetrics 
 }
 
 fn extract_idet_metric(line: &str, label: &str) -> Option<u64> {
-    if let Some(pos) = line.find(label) {
-        let remainder = &line[pos + label.len()..];
-        let token = remainder
-            .split_whitespace()
-            .next()?
-            .trim_matches(|c: char| !c.is_ascii_digit());
-        token.parse::<u64>().ok()
-    } else {
-        None
-    }
+    let token = crate::infrastructure::ffmpeg::progress_parser::extract_kv_field(line, label)?
+        .trim_matches(|c: char| !c.is_ascii_digit());
+    token.parse::<u64>().ok()
 }
 
 /// Service that executes a fast 60-second probe with FFmpeg `idet` to detect cadence.
@@ -139,12 +132,7 @@ impl IvtcDetector {
             .arg("null")
             .arg("-");
 
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        crate::infrastructure::system::configure_silent_command(&mut cmd);
 
         let output = cmd.output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);

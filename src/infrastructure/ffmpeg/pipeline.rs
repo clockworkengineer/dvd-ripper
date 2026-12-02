@@ -76,23 +76,41 @@ pub struct VideoFilterContributor;
 
 impl FfmpegArgContributor for VideoFilterContributor {
     fn contribute_video_filters(&self, ctx: &TranscodePipelineContext, filters: &mut Vec<String>) {
+        if ctx.video.profile.eq_ignore_ascii_case("mobile") {
+            filters.push("scale=-2:720".to_string());
+        }
         if ctx.filters.detelecine {
-            filters.push("fieldmatch=order=auto:mode=pc:combmatch=full,yadif=deint=interlaced,decimate=cycle=5".to_string());
+            filters.push(
+                "fieldmatch=order=auto:mode=pc:combmatch=full,yadif=deint=interlaced,decimate=cycle=5"
+                    .to_string(),
+            );
         } else if ctx.filters.deinterlace {
             let algo = ctx.filters.deinterlace_algo.as_deref().unwrap_or("bwdif");
-            if algo.eq_ignore_ascii_case("yadif") {
-                filters.push("yadif=0:-1:0".to_string());
-            } else {
-                filters.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string());
+            match algo.to_ascii_lowercase().as_str() {
+                "yadif" => filters.push("yadif=1:-1:0".to_string()),
+                "w3fdif" => filters.push("w3fdif=filter=complex".to_string()),
+                _ => filters.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string()),
             }
         }
         if let Some(ref crop) = ctx.detected_crop
-            && !crop.is_empty()
+            && !crop.trim().is_empty()
         {
-            filters.push(format!("crop={}", crop));
+            let normalized = crop.trim().strip_prefix("crop=").unwrap_or(crop.trim());
+            filters.push(format!("crop={}", normalized));
         }
         if ctx.filters.denoise {
-            filters.push("hqdn3d=1.5:1.5:6:6".to_string());
+            filters.push("hqdn3d=4:3:6:4.5".to_string());
+        }
+        if let Some(ref algo) = ctx.video.tonemap {
+            let curve = match algo.to_ascii_lowercase().as_str() {
+                "hable" => "hable",
+                "reinhard" => "reinhard",
+                _ => "mobius",
+            };
+            filters.push(format!(
+                "zscale=transfer=linear,tonemap=tonemap={}:desat=0",
+                curve
+            ));
         }
     }
 }
@@ -104,7 +122,7 @@ pub struct AudioFilterContributor;
 impl FfmpegArgContributor for AudioFilterContributor {
     fn contribute_audio_filters(&self, ctx: &TranscodePipelineContext, filters: &mut Vec<String>) {
         if ctx.audio.normalize_audio {
-            let target = ctx.audio.norm_target.unwrap_or(-23).clamp(-70, -5);
+            let target = ctx.audio.norm_target.unwrap_or(-16).clamp(-70, -5);
             filters.push(format!("loudnorm=I={}:TP=-1.5:LRA=11", target));
         }
     }

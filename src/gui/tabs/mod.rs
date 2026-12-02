@@ -23,6 +23,16 @@ pub enum ActiveTab {
 }
 
 impl ActiveTab {
+    /// Ordered list of all top-level workflow tabs.
+    pub const ALL: [ActiveTab; 6] = [
+        ActiveTab::Rip,
+        ActiveTab::TvSeries,
+        ActiveTab::Queue,
+        ActiveTab::Benchmark,
+        ActiveTab::History,
+        ActiveTab::Settings,
+    ];
+
     /// Human-friendly display label with icon.
     pub fn label(&self) -> &'static str {
         match self {
@@ -51,16 +61,7 @@ impl ActiveTab {
 /// Renders the horizontal tab navigation bar.
 pub fn render_tab_bar(ui: &mut egui::Ui, current_tab: &mut ActiveTab, is_busy: bool) {
     ui.horizontal(|ui| {
-        let tabs = [
-            ActiveTab::Rip,
-            ActiveTab::TvSeries,
-            ActiveTab::Queue,
-            ActiveTab::Benchmark,
-            ActiveTab::History,
-            ActiveTab::Settings,
-        ];
-
-        for tab in tabs {
+        for tab in ActiveTab::ALL {
             let is_selected = *current_tab == tab;
             let rich_text = if is_selected {
                 egui::RichText::new(tab.label())
@@ -87,15 +88,7 @@ mod tests {
     #[test]
     fn test_active_tab_labels_and_tooltips() {
         assert_eq!(ActiveTab::default(), ActiveTab::Rip);
-        let all_tabs = [
-            ActiveTab::Rip,
-            ActiveTab::TvSeries,
-            ActiveTab::Queue,
-            ActiveTab::Benchmark,
-            ActiveTab::History,
-            ActiveTab::Settings,
-        ];
-        for tab in all_tabs {
+        for tab in ActiveTab::ALL {
             assert!(!tab.label().is_empty());
             assert!(!tab.tooltip().is_empty());
         }

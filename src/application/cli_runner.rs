@@ -1,10 +1,13 @@
 //! Single Responsibility (SRP/SOLID): Application CLI execution runner and interactive candidate resolver.
 
 use crate::AppContainer;
+use crate::application::execute_rip_plan::{ExecuteRipPlanUseCase, RipPlanRequest};
 use crate::cli::Args;
+use crate::domain::entities::media::FilmMetadata;
 use anyhow::{Result, anyhow};
-use std::path::PathBuf;
 use std::sync::Arc;
+
+type ResolvedMetadataTuple = (Option<String>, Option<u32>, Option<f64>, Option<Vec<u8>>);
 
 /// Interactive and automated CLI metadata resolution coordinator.
 pub struct CliMetadataResolver<'a> {
@@ -16,12 +19,46 @@ impl<'a> CliMetadataResolver<'a> {
         Self { container }
     }
 
+    fn accept_metadata(
+        &self,
+        args: &mut Args,
+        meta: FilmMetadata,
+        save_fp_hash: Option<&str>,
+        log_prefix: &str,
+    ) -> ResolvedMetadataTuple {
+        let clean_name = crate::domain::value_objects::sanitize_filename(&meta.title);
+        let runtime_desc = meta
+            .runtime_secs
+            .map(|r| format!(", {:.0} mins", r / 60.0))
+            .unwrap_or_default();
+        println!(
+            "{}: {} ({:?}{})",
+            log_prefix, clean_name, meta.year, runtime_desc
+        );
+        if meta.is_series {
+            println!("Media identified as TV Series.");
+            args.tv = true;
+        }
+        if let Some(fp_hash) = save_fp_hash {
+            let _ = self
+                .container
+                .fingerprint_repo
+                .save_fingerprint(fp_hash, &meta);
+        }
+        (
+            Some(clean_name),
+            meta.year,
+            meta.runtime_secs,
+            meta.poster_bytes,
+        )
+    }
+
     /// Resolves film metadata, release year, running time, and cover poster bytes for CLI mode execution.
     pub fn resolve_metadata(
         &self,
         args: &mut Args,
         volume_label: Option<&str>,
-    ) -> (Option<String>, Option<u32>, Option<f64>, Option<Vec<u8>>) {
+    ) -> ResolvedMetadataTuple {
         let dvd_path = std::path::Path::new(&args.input);
         let fp_hash = self.container.disc_inspector.compute_fingerprint(dvd_path);
 
@@ -29,25 +66,7 @@ impl<'a> CliMetadataResolver<'a> {
         if let Some(ref imdb_id) = args.imdb_id {
             println!("Looking up exact IMDb ID: {}", imdb_id);
             if let Ok(Some(meta)) = self.container.metadata_provider.get_details_by_id(imdb_id) {
-                let clean_name = crate::utils::sanitize_filename(&meta.title);
-                let runtime_desc = meta
-                    .runtime_secs
-                    .map(|r| format!(", {:.0} mins", r / 60.0))
-                    .unwrap_or_default();
-                println!(
-                    "IMDb ID Match: {} ({:?}{})",
-                    clean_name, meta.year, runtime_desc
-                );
-                if meta.is_series {
-                    println!("Media identified as TV Series.");
-                    args.tv = true;
-                }
-                return (
-                    Some(clean_name),
-                    meta.year,
-                    meta.runtime_secs,
-                    meta.poster_bytes,
-                );
+                return self.accept_metadata(args, meta, None, "IMDb ID Match");
             } else {
                 println!(
                     "Warning: Could not fetch details for IMDb ID '{}'.",
@@ -58,29 +77,17 @@ impl<'a> CliMetadataResolver<'a> {
 
         // 2. Disc Fingerprint Cache Auto-Match
         if let Some(cached_meta) = self.container.fingerprint_repo.lookup_fingerprint(&fp_hash) {
-            let clean_name = crate::utils::sanitize_filename(&cached_meta.title);
-            let runtime_desc = cached_meta
-                .runtime_secs
-                .map(|r| format!(", {:.0} mins", r / 60.0))
-                .unwrap_or_default();
-            println!(
-                "[Fingerprint Auto-Match] Found cached disc ID '{}': {} ({:?}{})",
-                fp_hash, clean_name, cached_meta.year, runtime_desc
-            );
-            if cached_meta.is_series {
-                args.tv = true;
-            }
-            return (
-                Some(clean_name),
-                cached_meta.year,
-                cached_meta.runtime_secs,
-                cached_meta.poster_bytes,
+            return self.accept_metadata(
+                args,
+                cached_meta,
+                None,
+                &format!("[Fingerprint Auto-Match] Found cached disc ID '{}'", fp_hash),
             );
         }
 
         if let Some(vl) = volume_label
             && args.season == 1
-            && let Some(s) = crate::utils::extract_season_from_string(vl)
+            && let Some(s) = crate::domain::naming::extract_season_from_string(vl)
         {
             args.season = s;
         }
@@ -89,7 +96,7 @@ impl<'a> CliMetadataResolver<'a> {
         let search_term = if let Some(ref q) = args.search {
             Some(q.clone())
         } else {
-            volume_label.map(crate::utils::normalize_volume_label_title)
+            volume_label.map(crate::domain::naming::normalize_volume_label_title)
         };
 
         if let Some(query) = search_term {
@@ -166,29 +173,7 @@ impl<'a> CliMetadataResolver<'a> {
             if let Some(imdb_id) = selected_candidate_id
                 && let Ok(Some(meta)) = self.container.metadata_provider.get_details_by_id(&imdb_id)
             {
-                let clean_name = crate::utils::sanitize_filename(&meta.title);
-                let runtime_desc = meta
-                    .runtime_secs
-                    .map(|r| format!(", {:.0} mins", r / 60.0))
-                    .unwrap_or_default();
-                println!(
-                    "Selected Metadata: {} ({:?}{})",
-                    clean_name, meta.year, runtime_desc
-                );
-                if meta.is_series {
-                    println!("Media identified as TV Series.");
-                    args.tv = true;
-                }
-                let _ = self
-                    .container
-                    .fingerprint_repo
-                    .save_fingerprint(&fp_hash, &meta);
-                return (
-                    Some(clean_name),
-                    meta.year,
-                    meta.runtime_secs,
-                    meta.poster_bytes,
-                );
+                return self.accept_metadata(args, meta, Some(&fp_hash), "Selected Metadata");
             }
 
             // Fallback to get_details_by_title_and_year if no candidate selected or search returned empty
@@ -198,29 +183,7 @@ impl<'a> CliMetadataResolver<'a> {
                 .get_details_by_title_and_year(&query, None)
             {
                 Ok(Some(meta)) => {
-                    let clean_name = crate::utils::sanitize_filename(&meta.title);
-                    let runtime_desc = meta
-                        .runtime_secs
-                        .map(|r| format!(", {:.0} mins", r / 60.0))
-                        .unwrap_or_default();
-                    println!(
-                        "Metadata Result: {} ({:?}{})",
-                        clean_name, meta.year, runtime_desc
-                    );
-                    if meta.is_series {
-                        println!("Media identified as TV Series.");
-                        args.tv = true;
-                    }
-                    let _ = self
-                        .container
-                        .fingerprint_repo
-                        .save_fingerprint(&fp_hash, &meta);
-                    return (
-                        Some(clean_name),
-                        meta.year,
-                        meta.runtime_secs,
-                        meta.poster_bytes,
-                    );
+                    return self.accept_metadata(args, meta, Some(&fp_hash), "Metadata Result");
                 }
                 Ok(None) => {
                     println!("Warning: No metadata details found for '{}'.", query);
@@ -252,7 +215,7 @@ impl CliApplicationRunner {
 
     /// Executes the CLI workflow based on parsed arguments.
     pub fn run(&self, mut args: Args) -> Result<()> {
-        let dvd_path = crate::dvd::normalize_dvd_path(&args.input);
+        let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&args.input);
         if !dvd_path.exists() {
             return Err(anyhow!(
                 "DVD drive or path does not exist: {}",
@@ -306,222 +269,21 @@ impl CliApplicationRunner {
             ));
         }
 
-        let mut last_output_file: Option<PathBuf> = None;
-
-        // Check disk space threshold guard with optional fallback directory
-        let fb_dir = args.fallback_out_dir.as_deref().map(std::path::Path::new);
-        let resolved_out_dir = crate::utils::check_disk_space_guard_with_fallback(
-            std::path::Path::new(&args.out_dir),
-            fb_dir,
-            args.min_free_gb,
-        )?;
-        args.out_dir = resolved_out_dir.to_string_lossy().to_string();
-
-        let naming_spec = crate::domain::entities::options::OutputNamingSpec::from(&args);
-
-        if args.iso {
-            let absolute_output = crate::domain::naming::resolve_movie_output_path(
-                &naming_spec,
-                title_name.as_deref(),
-                title_year,
-            );
-            println!(
-                "Archival ISO dump will be saved to: {}",
-                absolute_output.display()
-            );
-            let mut builder =
-                crate::application::dump_iso::DumpIsoRequest::builder(&dvd_path, &absolute_output)
-                    .min_free_gb(args.min_free_gb);
-            if let Some(ref label) = volume_label {
-                builder = builder.volume_label(label);
-            }
-            if let Some(ref title) = title_name {
-                builder = builder.display_title(title);
-            }
-            let request = builder.build()?;
-            self.container
-                .dump_iso_use_case()
-                .execute(&request, None, None)?;
-            println!("\nSuccessfully completed archival 1:1 ISO dump of disc!");
-            last_output_file = Some(absolute_output);
-        } else if args.tv {
-            let show_name = title_name.as_deref().unwrap_or("TV Show");
-
-            if args.auto_boxset && args.start_episode == 1 {
-                let next_ep = self
-                    .container
-                    .boxset_repo
-                    .get_next_episode(show_name, args.season);
-                if next_ep > 1 {
-                    args.start_episode = next_ep;
-                    println!(
-                        "Auto BoxSet Mode: Automatically offset starting episode to S{:02}E{:02} for show '{}'.",
-                        args.season, next_ep, show_name
-                    );
-                }
-            }
-
-            println!(
-                "TV Mode: Show '{}', Season {:02}, Start Episode #{}.",
-                show_name, args.season, args.start_episode
-            );
-            if args.all_episodes {
-                println!(
-                    "\n--- TV Series Mode: Batch Ripping Season {} (Starting Episode S{:02}E{:02}) ---",
-                    args.season, args.season, args.start_episode
-                );
-
-                let all_titles = self.container.stream_prober.probe_titles(&dvd_path);
-                let episodes = crate::domain::heuristics::detect_tv_episodes_from_titles(
-                    &all_titles,
-                    show_name,
-                    args.season,
-                    args.start_episode,
-                    None,
-                );
-
-                if episodes.is_empty() {
-                    return Err(anyhow!("No valid TV episode titles found on DVD disc."));
-                }
-
-                println!("Found {} episode titles on disc.", episodes.len());
-
-                let ext = if args.mkv { "mkv" } else { "mp4" };
-                let mut req_builder = crate::application::rip_tv_batch::RipTvBatchRequest::builder(
-                    &dvd_path,
-                    show_name,
-                    &args.out_dir,
-                )
-                .season(args.season)
-                .start_episode(args.start_episode)
-                .episodes(episodes.clone())
-                .min_free_gb(args.min_free_gb)
-                .file_extension(ext)
-                .lookup_episode_titles(true)
-                .track_boxset(args.auto_boxset);
-
-                if let Some(end_ep) = args.end_episode {
-                    req_builder = req_builder.end_episode(end_ep);
-                }
-
-                if let Some(year) = title_year {
-                    req_builder = req_builder.metadata(crate::domain::FilmMetadata {
-                        title: show_name.to_string(),
-                        year: Some(year),
-                        is_series: true,
-                        ..Default::default()
-                    });
-                }
-
-                let request = req_builder.build()?;
-
-                let ripped_count = self
-                    .container
-                    .rip_tv_batch_use_case()
-                    .execute(&request, None, None)?;
-                println!(
-                    "\nSuccessfully completed batch rip of {} episodes!",
-                    ripped_count
-                );
-
-                if let Some(first_ep) = episodes.first() {
-                    let sample_output =
-                        Some(crate::domain::naming::resolve_tv_episode_output_path(
-                            &naming_spec,
-                            show_name,
-                            title_year,
-                            args.season,
-                            first_ep.episode_num,
-                            None,
-                        ));
-                    last_output_file = sample_output;
-                }
-            } else {
-                let ep_num = if args.start_episode > 0 {
-                    args.start_episode
-                } else {
-                    1
-                };
-                let ep_title = self
-                    .container
-                    .tv_metadata_provider
-                    .find_episode_title(show_name, args.season, ep_num)
-                    .ok()
-                    .flatten();
-                let ep_output = crate::domain::naming::resolve_tv_episode_output_path(
-                    &naming_spec,
-                    show_name,
-                    title_year,
-                    args.season,
-                    ep_num,
-                    ep_title.as_deref(),
-                );
-                println!("Output file will be saved to: {}", ep_output.display());
-
-                let ep_name = crate::utils::format_episode_name_with_title(
-                    show_name,
-                    args.season,
-                    ep_num,
-                    ep_title.as_deref(),
-                );
-                let mut req_builder =
-                    crate::application::rip_single_title::RipSingleTitleRequest::builder(
-                        &dvd_path, args.title, &ep_output,
-                    )
-                    .display_title(&ep_name)
-                    .min_free_gb(args.min_free_gb);
-                if let Some(dur) = film_runtime {
-                    req_builder = req_builder.expected_duration(dur);
-                }
-                let req = req_builder.build()?;
-                self.container
-                    .rip_single_title_use_case()
-                    .execute(&req, None, None)?;
-                let _ = crate::ocr::process_subtitle_ocr_sidecar(&args, &ep_output, &ep_name);
-                last_output_file = Some(ep_output);
-            }
-        } else {
-            let absolute_output = crate::domain::naming::resolve_movie_output_path(
-                &naming_spec,
-                title_name.as_deref(),
-                title_year,
-            );
-            println!(
-                "Output file will be saved to: {}",
-                absolute_output.display()
-            );
-
-            let display_title = title_name.as_deref().unwrap_or("Unknown DVD Title");
-            let mut req_builder =
-                crate::application::rip_single_title::RipSingleTitleRequest::builder(
-                    &dvd_path,
-                    args.title,
-                    &absolute_output,
-                )
-                .display_title(display_title)
-                .min_free_gb(args.min_free_gb);
-            if let Some(dur) = film_runtime {
-                req_builder = req_builder.expected_duration(dur);
-            }
-            let req = req_builder.build()?;
-            self.container
-                .rip_single_title_use_case()
-                .execute(&req, None, None)?;
-            let _ =
-                crate::ocr::process_subtitle_ocr_sidecar(&args, &absolute_output, display_title);
-            last_output_file = Some(absolute_output);
-        }
-
-        let post_title = title_name.unwrap_or_else(|| "DVD Rip".to_string());
-        let post_context = args.to_post_process_context(
-            last_output_file,
-            &post_title,
-            title_year,
+        let plan = RipPlanRequest {
+            args,
             dvd_path,
+            title_name,
+            title_year,
+            volume_label,
+            expected_runtime_secs: film_runtime,
             poster_bytes,
-        );
-        let _ = self.container.post_processor.process(&post_context);
+            detected_episodes: Vec::new(),
+            tv_batch_extension_override: None,
+            run_post_processor: true,
+            run_ocr_sidecar: true,
+        };
 
+        ExecuteRipPlanUseCase::new(self.container.clone()).execute(&plan, None, None)?;
         Ok(())
     }
 }

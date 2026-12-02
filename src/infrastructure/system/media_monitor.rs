@@ -72,7 +72,7 @@ impl PollingMediaMonitor {
 impl MediaArrivalMonitor for PollingMediaMonitor {
     fn check_for_arrival(&self, drive_path: &Path) -> Option<MediaArrivalEvent> {
         let mut set = self.loaded_drives.lock().ok()?;
-        let label_opt = crate::dvd::get_volume_label(drive_path.to_string_lossy().as_ref());
+        let label_opt = crate::infrastructure::optical::get_volume_label(drive_path.to_string_lossy().as_ref());
         let has_video_ts = drive_path.join("VIDEO_TS").exists();
         let is_loaded = label_opt.is_some() || has_video_ts;
 

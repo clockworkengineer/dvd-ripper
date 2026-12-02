@@ -23,6 +23,10 @@ pub enum NotificationEvent<'a> {
     RipCancelled {
         title: &'a str,
     },
+    DiscDetected {
+        label: &'a str,
+        drive: &'a str,
+    },
 }
 
 /// Abstraction for outward event notifications (Webhook, MQTT, Media Server).

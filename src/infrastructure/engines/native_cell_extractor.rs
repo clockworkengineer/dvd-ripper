@@ -10,7 +10,6 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -20,7 +19,13 @@ use anyhow::{Context, Result, anyhow};
 use crate::domain::ports::transcoder::{
     ProgressObserver, TranscodeJob, TranscodeOptions, Transcoder,
 };
-use crate::infrastructure::optical::ifo_parser::resolve_vts_ttn_to_pgcn;
+use crate::infrastructure::engines::process::build_intermediate_ffmpeg_command;
+use crate::infrastructure::ffmpeg::process_runner::stream_ffmpeg_command_with_progress;
+use crate::infrastructure::optical::ifo_parser::{
+    decode_bcd_duration_secs, find_dvd_table_data, find_vts_ifo_data, parse_pgc_cells,
+    parse_vmg_title_table, resolve_pgc_offset,
+};
+use crate::infrastructure::storage::{TempResource, ensure_parent_dir, has_extension_ci};
 
 /// Size of a standard DVD-Video logical sector in bytes.
 pub const DVD_SECTOR_BYTES: u64 = 2048;
@@ -40,34 +45,6 @@ pub struct NativeCellPlan {
     pub duration_secs: f64,
 }
 
-fn read_vts_ifo_data(resolved_ifo_dir: &Path, dvd_path: &Path, vtsn: u8) -> Option<Vec<u8>> {
-    let vts_names = [
-        format!("VTS_{:02}_0.IFO", vtsn),
-        format!("VTS_{:02}_0.BUP", vtsn),
-        format!("vts_{:02}_0.ifo", vtsn),
-        format!("vts_{:02}_0.bup", vtsn),
-        format!("VTS_{:02}_0.ifo", vtsn),
-        format!("VTS_{:02}_0.bup", vtsn),
-    ];
-    let dirs = [
-        resolved_ifo_dir,
-        &dvd_path.join("VIDEO_TS"),
-        &dvd_path.join("video_ts"),
-        dvd_path,
-    ];
-    for dir in dirs {
-        for name in &vts_names {
-            let p = dir.join(name);
-            if let Ok(d) = std::fs::read(&p)
-                && d.len() > 0xCF
-            {
-                return Some(d);
-            }
-        }
-    }
-    None
-}
-
 /// Resolves the exact [`NativeCellPlan`] for `title_num` (1-based) and optional `(start_chapter, end_chapter)` (1-based)
 /// by parsing `VIDEO_TS.IFO` and `VTS_xx_0.IFO`.
 pub fn build_native_cell_plan(
@@ -79,64 +56,28 @@ pub fn build_native_cell_plan(
         return None;
     }
 
-    let ifo_dirs = [
-        dvd_path.join("VIDEO_TS"),
-        dvd_path.join("video_ts"),
-        dvd_path.to_path_buf(),
-    ];
-
-    let vmg_candidates = [
-        "VIDEO_TS.IFO",
-        "VIDEO_TS.BUP",
-        "video_ts.ifo",
-        "video_ts.bup",
-        "VIDEO_TS.ifo",
-        "VIDEO_TS.bup",
-    ];
-
     let mut vtsn_ttn = None;
-    let mut resolved_ifo_dir = dvd_path.to_path_buf();
+    let mut resolved_ifo_dir: Option<PathBuf> = None;
 
-    for dir in &ifo_dirs {
-        for name in &vmg_candidates {
-            let candidate = dir.join(name);
-            if let Ok(data) = std::fs::read(&candidate)
-                && data.len() >= 0xC8
-            {
-                let sector_offset =
-                    u32::from_be_bytes([data[0xc4], data[0xc5], data[0xc6], data[0xc7]]);
-                let byte_offset = (sector_offset as usize) * 2048;
-                if byte_offset + 8 <= data.len() {
-                    let nr_titles =
-                        u16::from_be_bytes([data[byte_offset], data[byte_offset + 1]]) as usize;
-                    if let Some(idx) = (title_num as usize).checked_sub(1)
-                        && idx < nr_titles
-                        && byte_offset + 8 + (idx + 1) * 12 <= data.len()
-                    {
-                        let entry_off = byte_offset + 8 + idx * 12;
-                        let vtsn = data[entry_off + 6];
-                        let vts_ttn = data[entry_off + 7];
-                        if vtsn > 0 && vts_ttn > 0 {
-                            vtsn_ttn = Some((vtsn, vts_ttn));
-                            resolved_ifo_dir = dir.clone();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if vtsn_ttn.is_some() {
-            break;
-        }
+    if let Some((ifo_path, data)) = find_dvd_table_data(dvd_path, "VIDEO_TS")
+        && let Some(entries) = parse_vmg_title_table(&data)
+        && let Some(entry) = (title_num as usize)
+            .checked_sub(1)
+            .and_then(|idx| entries.get(idx))
+        && entry.vtsn > 0
+        && entry.vts_ttn > 0
+    {
+        vtsn_ttn = Some((entry.vtsn, entry.vts_ttn));
+        resolved_ifo_dir = ifo_path.parent().map(|p| p.to_path_buf());
     }
 
     // Direct fallback for copy-protected or bad-sector root IFOs (e.g. Sony ARccOS / Disney):
     let (vtsn, vts_ttn, vts_data) = if let Some((n, t)) = vtsn_ttn {
-        let d = read_vts_ifo_data(&resolved_ifo_dir, dvd_path, n)?;
+        let d = find_vts_ifo_data(resolved_ifo_dir.as_deref(), dvd_path, n)?;
         (n, t, d)
     } else {
         let direct_vtsn = title_num.clamp(1, 99) as u8;
-        if let Some(d) = read_vts_ifo_data(&resolved_ifo_dir, dvd_path, direct_vtsn) {
+        if let Some(d) = find_vts_ifo_data(resolved_ifo_dir.as_deref(), dvd_path, direct_vtsn) {
             (direct_vtsn, 1, d)
         } else {
             // Otherwise, scan available VTS files on disc to map title_num across multi-title or multi-PGC VTS
@@ -144,7 +85,9 @@ pub fn build_native_cell_plan(
             let mut accumulated_titles = 0usize;
 
             for candidate_vtsn in 1..=99u8 {
-                if let Some(d) = read_vts_ifo_data(&resolved_ifo_dir, dvd_path, candidate_vtsn) {
+                if let Some(d) =
+                    find_vts_ifo_data(resolved_ifo_dir.as_deref(), dvd_path, candidate_vtsn)
+                {
                     let mut nr_ttu = 0usize;
                     if d.len() >= 0xCC {
                         let ptt_srpt_sec =
@@ -185,77 +128,30 @@ pub fn build_native_cell_plan(
             if let Some(res) = resolved {
                 res
             } else {
-                let d = read_vts_ifo_data(&resolved_ifo_dir, dvd_path, 1)?;
+                let d = find_vts_ifo_data(resolved_ifo_dir.as_deref(), dvd_path, 1)?;
                 (1, title_num.clamp(1, 99) as u8, d)
             }
         }
     };
-    if vts_data.len() <= 0xCF {
-        return None;
-    }
 
-    let pgciti_sec = u32::from_be_bytes([
-        vts_data[0xCC],
-        vts_data[0xCD],
-        vts_data[0xCE],
-        vts_data[0xCF],
-    ]);
-    let pgciti_off = (pgciti_sec as usize) * 2048;
-    let pgcn = resolve_vts_ttn_to_pgcn(&vts_data, vts_ttn);
-    if pgciti_off + 8 + pgcn * 8 > vts_data.len() {
-        return None;
-    }
-
-    let pgc_entry_off = pgciti_off + 8 + (pgcn - 1) * 8;
-    let pgc_start_rel = u32::from_be_bytes([
-        vts_data[pgc_entry_off + 4],
-        vts_data[pgc_entry_off + 5],
-        vts_data[pgc_entry_off + 6],
-        vts_data[pgc_entry_off + 7],
-    ]);
-    let pgc_off = pgciti_off + (pgc_start_rel as usize);
+    let (pgcn, pgc_off) = resolve_pgc_offset(&vts_data, vts_ttn)?;
     if pgc_off + 0xEC > vts_data.len() {
         return None;
     }
 
     let nr_programs = vts_data[pgc_off + 2] as usize;
-    let nr_cells = vts_data[pgc_off + 3] as usize;
-    let h_bcd = vts_data[pgc_off + 4];
-    let m_bcd = vts_data[pgc_off + 5];
-    let s_bcd = vts_data[pgc_off + 6];
-    let h = (((h_bcd >> 4) * 10) + (h_bcd & 0x0F)) as f64;
-    let m = (((m_bcd >> 4) * 10) + (m_bcd & 0x0F)) as f64;
-    let s = (((s_bcd >> 4) * 10) + (s_bcd & 0x0F)) as f64;
-    let duration_secs = h * 3600.0 + m * 60.0 + s;
+    let duration_secs = decode_bcd_duration_secs(
+        vts_data[pgc_off + 4],
+        vts_data[pgc_off + 5],
+        vts_data[pgc_off + 6],
+    );
 
     let pg_map_rel =
         u16::from_be_bytes([vts_data[pgc_off + 0xE6], vts_data[pgc_off + 0xE7]]) as usize;
-    let c_pbit_rel =
-        u16::from_be_bytes([vts_data[pgc_off + 0xE8], vts_data[pgc_off + 0xE9]]) as usize;
-    let c_pbit_off = pgc_off + c_pbit_rel;
-    if c_pbit_rel == 0 || nr_cells == 0 || c_pbit_off + nr_cells * 24 > vts_data.len() {
-        return None;
-    }
-
-    let mut all_cells = Vec::with_capacity(nr_cells);
-    for c in 0..nr_cells {
-        let c_off = c_pbit_off + c * 24;
-        let first_sec = u32::from_be_bytes([
-            vts_data[c_off + 8],
-            vts_data[c_off + 9],
-            vts_data[c_off + 10],
-            vts_data[c_off + 11],
-        ]);
-        let last_sec = u32::from_be_bytes([
-            vts_data[c_off + 16],
-            vts_data[c_off + 17],
-            vts_data[c_off + 18],
-            vts_data[c_off + 19],
-        ]);
-        if last_sec >= first_sec {
-            all_cells.push((first_sec, last_sec));
-        }
-    }
+    let all_cells: Vec<(u32, u32)> = parse_pgc_cells(&vts_data, pgc_off)?
+        .into_iter()
+        .filter(|&(first_sec, last_sec)| last_sec >= first_sec)
+        .collect();
 
     // Slice by chapter range if requested and PG_MAP is valid
     let selected_cells = if let Some((start_ch, end_ch)) = chapter_range {
@@ -356,11 +252,7 @@ pub fn extract_pgc_cells_to_file(
         ));
     }
 
-    if let Some(parent) = output_vob_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(output_vob_path)?;
 
     let out_file = File::create(output_vob_path).with_context(|| {
         format!(
@@ -572,15 +464,12 @@ impl Transcoder for NativeIfoTranscoder {
             )
         })?;
 
-        let ext = job
-            .output_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mpg")
-            .to_lowercase();
-
         // Direct pure-Rust extraction when output is MPEG-PS (.mpg / .vob) and transcoding is disabled
-        if !self.options.transcode && (ext == "mpg" || ext == "mpeg" || ext == "vob") {
+        if !self.options.transcode
+            && (has_extension_ci(job.output_path, "mpg")
+                || has_extension_ci(job.output_path, "mpeg")
+                || has_extension_ci(job.output_path, "vob"))
+        {
             extract_pgc_cells_to_file(
                 job.source_dvd,
                 &plan,
@@ -594,19 +483,36 @@ impl Transcoder for NativeIfoTranscoder {
             return Ok(());
         }
 
-        // Otherwise, extract clean PGC cells to a temporary VOB and mux/transcode to MKV/MP4
-        let temp_vob = job.output_path.with_extension("native_cells.tmp.vob");
-        let extract_res = extract_pgc_cells_to_file(
+        // Otherwise, extract clean PGC cells to a RAII temporary VOB and mux/transcode via FFmpeg
+        let out_dir = job.output_path.parent().unwrap_or_else(|| Path::new("."));
+        ensure_parent_dir(job.output_path)?;
+        let temp_res = TempResource::in_directory(out_dir, "native_cells", "vob");
+        let temp_vob = temp_res.path().to_path_buf();
+
+        struct Stage1Observer<'a> {
+            inner: Option<&'a dyn ProgressObserver>,
+        }
+        impl<'a> ProgressObserver for Stage1Observer<'a> {
+            fn on_progress(&self, percent: f64, fps: &str, speed: &str) {
+                if let Some(obs) = self.inner {
+                    obs.on_progress((percent * 0.5).clamp(0.0, 50.0), fps, speed);
+                }
+            }
+            fn on_log(&self, line: &str) {
+                if let Some(obs) = self.inner {
+                    obs.on_log(line);
+                }
+            }
+        }
+
+        let stage1_obs = Stage1Observer { inner: observer };
+        extract_pgc_cells_to_file(
             job.source_dvd,
             &plan,
             &temp_vob,
-            observer,
+            Some(&stage1_obs),
             cancel_flag.as_ref(),
-        );
-        if let Err(e) = extract_res {
-            let _ = std::fs::remove_file(&temp_vob);
-            return Err(e);
-        }
+        )?;
 
         if let Some(obs) = observer {
             obs.on_log(&format!(
@@ -615,50 +521,28 @@ impl Transcoder for NativeIfoTranscoder {
             ));
         }
 
-        let mut cmd = Command::new(&self.ffmpeg_path);
-        crate::utils::configure_silent_command(&mut cmd);
-        cmd.stdin(std::process::Stdio::null())
-            .arg("-nostdin")
-            .arg("-y")
-            .arg("-fflags")
-            .arg("+genpts+igndts")
-            .arg("-i")
-            .arg(&temp_vob)
-            .arg("-map")
-            .arg("0:v:0?")
-            .arg("-map")
-            .arg(if self.options.all_audio {
-                "0:a?"
-            } else {
-                "0:a:0?"
-            });
-
-        if self.options.subtitles && ext == "mkv" {
-            cmd.arg("-map").arg("0:s?");
-        }
-
-        crate::infrastructure::ffmpeg::builder::apply_standard_transcode_encoding(
-            &mut cmd,
+        let cmd = build_intermediate_ffmpeg_command(
+            &self.ffmpeg_path,
+            &temp_vob,
+            job.output_path,
             &self.options,
             true,
         );
-
-        cmd.arg(job.output_path);
-        let status = cmd.status();
-        let _ = std::fs::remove_file(&temp_vob);
-
-        let exit = status
-            .context("Failed to execute FFmpeg container mux after native cell extraction")?;
-        if !exit.success() {
-            return Err(anyhow!(
-                "Container muxing exited with non-zero status: {}",
-                exit
-            ));
-        }
+        stream_ffmpeg_command_with_progress(
+            cmd,
+            &self.ffmpeg_path,
+            job.output_path,
+            job.expected_duration_secs.or(Some(plan.duration_secs)),
+            (50.0, 100.0),
+            Some("[Native IFO Mux]"),
+            observer,
+            cancel_flag,
+        )?;
 
         if let Some(obs) = observer {
             obs.on_progress(100.0, "N/A", "Done");
         }
+        // `temp_res` drops here, automatically removing `temp_vob`
         Ok(())
     }
 }

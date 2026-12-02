@@ -10,12 +10,14 @@
 //! - [`heuristics`]: Pure business logic (PAL speedup, cluster ranking, TV episode detection).
 //! - [`ports`]: Inverted trait contracts implemented by the infrastructure layer.
 
+pub mod defaults;
 pub mod entities;
 pub mod heuristics;
 pub mod naming;
 pub mod ports;
 pub mod value_objects;
 
+pub use defaults::*;
 pub use entities::*;
 pub use heuristics::*;
 pub use naming::*;

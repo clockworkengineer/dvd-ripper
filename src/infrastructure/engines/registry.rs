@@ -14,6 +14,8 @@ use std::sync::Arc;
 pub struct EngineDescriptor {
     /// Canonical identifier stored in config and CLI (`"auto"`, `"ffmpeg"`, `"native"`, `"handbrake"`, `"makemkv"`, `"makemkv+ffmpeg"`).
     pub id: &'static str,
+    /// Accepted CLI/config alias strings that map to `id`.
+    pub aliases: &'static [&'static str],
     /// Compact display label for selector chips.
     pub chip_label: &'static str,
     /// Full human-readable display label.
@@ -55,6 +57,7 @@ impl EngineDescriptor {
 pub const ENGINE_DESCRIPTORS: &[EngineDescriptor] = &[
     EngineDescriptor {
         id: "auto",
+        aliases: &[],
         chip_label: "⚡ Auto",
         display_name: "Auto (Smart Fallback)",
         format_tag: "DVD + Blu-ray",
@@ -66,6 +69,7 @@ pub const ENGINE_DESCRIPTORS: &[EngineDescriptor] = &[
     },
     EngineDescriptor {
         id: "ffmpeg",
+        aliases: &["default", "ffmpeg-default"],
         chip_label: "🎬 FFmpeg",
         display_name: "FFmpeg (DVD-Video Demuxer)",
         format_tag: "DVD Only",
@@ -77,6 +81,7 @@ pub const ENGINE_DESCRIPTORS: &[EngineDescriptor] = &[
     },
     EngineDescriptor {
         id: "native",
+        aliases: &["ifo", "cell", "native-ifo"],
         chip_label: "🦀 Native IFO",
         display_name: "Native IFO Cell Extractor (Pure Rust)",
         format_tag: "DVD Only",
@@ -88,6 +93,7 @@ pub const ENGINE_DESCRIPTORS: &[EngineDescriptor] = &[
     },
     EngineDescriptor {
         id: "handbrake",
+        aliases: &["handbrakecli", "hb"],
         chip_label: "🍍 HandBrake",
         display_name: "HandBrakeCLI",
         format_tag: "DVD + Unencrypted BD",
@@ -99,6 +105,7 @@ pub const ENGINE_DESCRIPTORS: &[EngineDescriptor] = &[
     },
     EngineDescriptor {
         id: "makemkv",
+        aliases: &["makemkvcon", "mkv"],
         chip_label: "💿 MakeMKV",
         display_name: "MakeMKV (Lossless 1:1 MKV)",
         format_tag: "DVD + Blu-ray (AACS/BD+)",
@@ -110,6 +117,7 @@ pub const ENGINE_DESCRIPTORS: &[EngineDescriptor] = &[
     },
     EngineDescriptor {
         id: "makemkv+ffmpeg",
+        aliases: &["makemkv-ffmpeg", "makemkv_ffmpeg", "makemkv-compress"],
         chip_label: "🔀 MakeMKV + FFmpeg",
         display_name: "MakeMKV + FFmpeg (Decrypt & Compress)",
         format_tag: "DVD + Blu-ray (AACS/BD+)",
@@ -128,16 +136,12 @@ pub fn all_engine_descriptors() -> &'static [EngineDescriptor] {
 
 /// Normalizes engine alias strings into their canonical UI identifier.
 pub fn canonical_engine_id(engine_name: &str) -> &'static str {
-    match engine_name.trim().to_lowercase().as_str() {
-        "ffmpeg" | "default" | "ffmpeg-default" => "ffmpeg",
-        "native" | "ifo" | "cell" | "native-ifo" => "native",
-        "handbrake" | "handbrakecli" | "hb" => "handbrake",
-        "makemkv" | "makemkvcon" | "mkv" => "makemkv",
-        "makemkv+ffmpeg" | "makemkv-ffmpeg" | "makemkv_ffmpeg" | "makemkv-compress" => {
-            "makemkv+ffmpeg"
-        }
-        _ => "auto",
-    }
+    let lower = engine_name.trim().to_lowercase();
+    ENGINE_DESCRIPTORS
+        .iter()
+        .find(|d| d.id == lower || d.aliases.iter().any(|a| *a == lower))
+        .map(|d| d.id)
+        .unwrap_or("auto")
 }
 
 /// Returns the [`EngineDescriptor`] for an engine name or alias.
@@ -218,6 +222,33 @@ impl EngineConfig {
             handbrake_bin: handbrake_bin.into(),
         }
     }
+
+    /// Returns the configured FFmpeg binary or the default `"ffmpeg"` when blank.
+    pub fn effective_ffmpeg_bin(&self) -> &str {
+        if self.ffmpeg_bin.trim().is_empty() {
+            "ffmpeg"
+        } else {
+            &self.ffmpeg_bin
+        }
+    }
+
+    /// Returns the configured HandBrakeCLI binary or the default `"HandBrakeCLI"` when blank.
+    pub fn effective_handbrake_bin(&self) -> &str {
+        if self.handbrake_bin.trim().is_empty() {
+            "HandBrakeCLI"
+        } else {
+            &self.handbrake_bin
+        }
+    }
+
+    /// Returns the configured MakeMKV CLI binary or the default `"makemkvcon"` when blank.
+    pub fn effective_makemkv_bin(&self) -> &str {
+        if self.makemkv_bin.trim().is_empty() {
+            "makemkvcon"
+        } else {
+            &self.makemkv_bin
+        }
+    }
 }
 
 /// Factory interface for dynamic instantiation and capability query of transcoding engines (OCP).
@@ -225,14 +256,18 @@ pub trait TranscoderFactory: Send + Sync {
     /// Canonical identifier for the engine (e.g., "ffmpeg", "handbrake").
     fn engine_id(&self) -> &'static str;
 
-    /// Aliases or alternative names for the engine.
+    /// Aliases or alternative names for the engine (defaults to catalog aliases if present).
     fn aliases(&self) -> &'static [&'static str] {
-        &[]
+        ENGINE_DESCRIPTORS
+            .iter()
+            .find(|d| d.id == self.engine_id())
+            .map(|d| d.aliases)
+            .unwrap_or(&[])
     }
 
     /// Checks if a requested engine name matches this factory.
     fn matches(&self, engine_name: &str) -> bool {
-        let name_lower = engine_name.to_lowercase();
+        let name_lower = engine_name.trim().to_lowercase();
         self.engine_id() == name_lower || self.aliases().iter().any(|a| *a == name_lower)
     }
 
@@ -260,17 +295,8 @@ impl TranscoderFactory for FfmpegTranscoderFactory {
         "ffmpeg"
     }
 
-    fn aliases(&self) -> &'static [&'static str] {
-        &["default", "ffmpeg-default"]
-    }
-
     fn is_available(&self, config: &EngineConfig) -> bool {
-        let bin = if config.ffmpeg_bin.trim().is_empty() {
-            "ffmpeg"
-        } else {
-            &config.ffmpeg_bin
-        };
-        crate::utils::command_exists(bin)
+        crate::infrastructure::system::command_exists(config.effective_ffmpeg_bin())
     }
 
     fn create(
@@ -278,12 +304,10 @@ impl TranscoderFactory for FfmpegTranscoderFactory {
         config: &EngineConfig,
         options: TranscodeOptions,
     ) -> Result<Arc<dyn Transcoder>> {
-        let bin = if config.ffmpeg_bin.trim().is_empty() {
-            "ffmpeg"
-        } else {
-            &config.ffmpeg_bin
-        };
-        Ok(Arc::new(FfmpegTranscoder::with_options(bin, options)))
+        Ok(Arc::new(FfmpegTranscoder::with_options(
+            config.effective_ffmpeg_bin(),
+            options,
+        )))
     }
 }
 
@@ -295,17 +319,8 @@ impl TranscoderFactory for NativeIfoTranscoderFactory {
         "native"
     }
 
-    fn aliases(&self) -> &'static [&'static str] {
-        &["ifo", "cell", "native-ifo"]
-    }
-
     fn is_available(&self, config: &EngineConfig) -> bool {
-        let bin = if config.ffmpeg_bin.trim().is_empty() {
-            "ffmpeg"
-        } else {
-            &config.ffmpeg_bin
-        };
-        crate::utils::command_exists(bin)
+        crate::infrastructure::system::command_exists(config.effective_ffmpeg_bin())
     }
 
     fn create(
@@ -313,12 +328,10 @@ impl TranscoderFactory for NativeIfoTranscoderFactory {
         config: &EngineConfig,
         options: TranscodeOptions,
     ) -> Result<Arc<dyn Transcoder>> {
-        let bin = if config.ffmpeg_bin.trim().is_empty() {
-            "ffmpeg"
-        } else {
-            &config.ffmpeg_bin
-        };
-        Ok(Arc::new(NativeIfoTranscoder::new(bin, options)))
+        Ok(Arc::new(NativeIfoTranscoder::new(
+            config.effective_ffmpeg_bin(),
+            options,
+        )))
     }
 }
 
@@ -330,17 +343,8 @@ impl TranscoderFactory for HandBrakeTranscoderFactory {
         "handbrake"
     }
 
-    fn aliases(&self) -> &'static [&'static str] {
-        &["handbrakecli", "hb"]
-    }
-
     fn is_available(&self, config: &EngineConfig) -> bool {
-        let bin = if config.handbrake_bin.trim().is_empty() {
-            "HandBrakeCLI"
-        } else {
-            &config.handbrake_bin
-        };
-        HandBrakeTranscoder::is_available(bin)
+        HandBrakeTranscoder::is_available(config.effective_handbrake_bin())
     }
 
     fn create(
@@ -348,12 +352,10 @@ impl TranscoderFactory for HandBrakeTranscoderFactory {
         config: &EngineConfig,
         options: TranscodeOptions,
     ) -> Result<Arc<dyn Transcoder>> {
-        let bin = if config.handbrake_bin.trim().is_empty() {
-            "HandBrakeCLI"
-        } else {
-            &config.handbrake_bin
-        };
-        Ok(Arc::new(HandBrakeTranscoder::new(bin, options)))
+        Ok(Arc::new(HandBrakeTranscoder::new(
+            config.effective_handbrake_bin(),
+            options,
+        )))
     }
 }
 
@@ -365,17 +367,8 @@ impl TranscoderFactory for MakeMkvTranscoderFactory {
         "makemkv"
     }
 
-    fn aliases(&self) -> &'static [&'static str] {
-        &["makemkvcon", "mkv"]
-    }
-
     fn is_available(&self, config: &EngineConfig) -> bool {
-        let bin = if config.makemkv_bin.trim().is_empty() {
-            "makemkvcon"
-        } else {
-            &config.makemkv_bin
-        };
-        MakeMkvTranscoder::is_available(bin)
+        MakeMkvTranscoder::is_available(config.effective_makemkv_bin())
     }
 
     fn create(
@@ -383,12 +376,9 @@ impl TranscoderFactory for MakeMkvTranscoderFactory {
         config: &EngineConfig,
         _options: TranscodeOptions,
     ) -> Result<Arc<dyn Transcoder>> {
-        let bin = if config.makemkv_bin.trim().is_empty() {
-            "makemkvcon"
-        } else {
-            &config.makemkv_bin
-        };
-        Ok(Arc::new(MakeMkvTranscoder::new(bin)))
+        Ok(Arc::new(MakeMkvTranscoder::new(
+            config.effective_makemkv_bin(),
+        )))
     }
 }
 
@@ -400,22 +390,9 @@ impl TranscoderFactory for MakeMkvFfmpegTranscoderFactory {
         "makemkv+ffmpeg"
     }
 
-    fn aliases(&self) -> &'static [&'static str] {
-        &["makemkv-ffmpeg", "makemkv_ffmpeg", "makemkv-compress"]
-    }
-
     fn is_available(&self, config: &EngineConfig) -> bool {
-        let mkv_bin = if config.makemkv_bin.trim().is_empty() {
-            "makemkvcon"
-        } else {
-            &config.makemkv_bin
-        };
-        let ffmpeg_bin = if config.ffmpeg_bin.trim().is_empty() {
-            "ffmpeg"
-        } else {
-            &config.ffmpeg_bin
-        };
-        MakeMkvTranscoder::is_available(mkv_bin) && crate::utils::command_exists(ffmpeg_bin)
+        MakeMkvTranscoder::is_available(config.effective_makemkv_bin())
+            && crate::infrastructure::system::command_exists(config.effective_ffmpeg_bin())
     }
 
     fn create(
@@ -423,18 +400,10 @@ impl TranscoderFactory for MakeMkvFfmpegTranscoderFactory {
         config: &EngineConfig,
         options: TranscodeOptions,
     ) -> Result<Arc<dyn Transcoder>> {
-        let mkv_bin = if config.makemkv_bin.trim().is_empty() {
-            "makemkvcon"
-        } else {
-            &config.makemkv_bin
-        };
-        let ffmpeg_bin = if config.ffmpeg_bin.trim().is_empty() {
-            "ffmpeg"
-        } else {
-            &config.ffmpeg_bin
-        };
         Ok(Arc::new(MakeMkvFfmpegTranscoder::new(
-            mkv_bin, ffmpeg_bin, options,
+            config.effective_makemkv_bin(),
+            config.effective_ffmpeg_bin(),
+            options,
         )))
     }
 }
@@ -528,6 +497,24 @@ impl TranscoderRegistry {
             .collect()
     }
 
+    fn push_makemkv_if_available(
+        &self,
+        engines: &mut Vec<(&'static str, Arc<dyn Transcoder>)>,
+        config: &EngineConfig,
+        options: &TranscodeOptions,
+    ) {
+        if self.is_available("makemkv", config) {
+            let mkv_engine = if options.transcode {
+                "makemkv+ffmpeg"
+            } else {
+                "makemkv"
+            };
+            if let Ok(mkv) = self.create_transcoder(mkv_engine, config, options.clone()) {
+                engines.push((mkv_engine, mkv));
+            }
+        }
+    }
+
     /// Builds the effective [`Transcoder`] for `engine_name` (including disc-format-aware `"auto"`
     /// fallback orchestration), returning both the transcoder and the ordered names of selected engines.
     ///
@@ -545,12 +532,10 @@ impl TranscoderRegistry {
             let transcoder = self
                 .create_transcoder(engine_name, config, options.clone())
                 .unwrap_or_else(|_| {
-                    let bin = if config.ffmpeg_bin.trim().is_empty() {
-                        "ffmpeg"
-                    } else {
-                        &config.ffmpeg_bin
-                    };
-                    Arc::new(FfmpegTranscoder::with_options(bin, options))
+                    Arc::new(FfmpegTranscoder::with_options(
+                        config.effective_ffmpeg_bin(),
+                        options,
+                    ))
                 });
             let id = canonical_engine_id(engine_name);
             return Ok((transcoder, vec![id]));
@@ -558,16 +543,7 @@ impl TranscoderRegistry {
 
         if disc_format.is_bluray() {
             let mut engines: Vec<(&'static str, Arc<dyn Transcoder>)> = Vec::new();
-            if self.is_available("makemkv", config) {
-                let primary_mkv = if options.transcode {
-                    "makemkv+ffmpeg"
-                } else {
-                    "makemkv"
-                };
-                if let Ok(mkv) = self.create_transcoder(primary_mkv, config, options.clone()) {
-                    engines.push((primary_mkv, mkv));
-                }
-            }
+            self.push_makemkv_if_available(&mut engines, config, &options);
             if !is_encrypted
                 && self.is_available("handbrake", config)
                 && let Ok(hb) = self.create_transcoder("handbrake", config, options.clone())
@@ -583,11 +559,7 @@ impl TranscoderRegistry {
             return Ok((Arc::new(super::AutoFallbackTranscoder::new(engines)), names));
         }
 
-        let ffmpeg_bin = if config.ffmpeg_bin.trim().is_empty() {
-            "ffmpeg"
-        } else {
-            &config.ffmpeg_bin
-        };
+        let ffmpeg_bin = config.effective_ffmpeg_bin();
         let ffmpeg_transcoder = self
             .create_transcoder("ffmpeg", config, options.clone())
             .unwrap_or_else(|_| {
@@ -599,23 +571,14 @@ impl TranscoderRegistry {
 
         let mut engines: Vec<(&'static str, Arc<dyn Transcoder>)> = vec![
             ("ffmpeg", ffmpeg_transcoder),
-            ("native_ifo", native_transcoder),
+            ("native", native_transcoder),
         ];
         if self.is_available("handbrake", config)
             && let Ok(hb) = self.create_transcoder("handbrake", config, options.clone())
         {
             engines.push(("handbrake", hb));
         }
-        if self.is_available("makemkv", config) {
-            let mkv_engine = if options.transcode {
-                "makemkv+ffmpeg"
-            } else {
-                "makemkv"
-            };
-            if let Ok(mkv) = self.create_transcoder(mkv_engine, config, options) {
-                engines.push((mkv_engine, mkv));
-            }
-        }
+        self.push_makemkv_if_available(&mut engines, config, &options);
         let names: Vec<&'static str> = engines.iter().map(|(n, _)| *n).collect();
         Ok((Arc::new(super::AutoFallbackTranscoder::new(engines)), names))
     }
@@ -781,30 +744,27 @@ mod tests {
         assert!(registry.find_factory("native-ifo").is_some());
     }
 
+    struct StubFactory(&'static str);
+    impl TranscoderFactory for StubFactory {
+        fn engine_id(&self) -> &'static str {
+            self.0
+        }
+        fn is_available(&self, _cfg: &EngineConfig) -> bool {
+            true
+        }
+        fn create(
+            &self,
+            _cfg: &EngineConfig,
+            _opts: TranscodeOptions,
+        ) -> Result<Arc<dyn Transcoder>> {
+            Ok(Arc::new(crate::domain::ports::testing::MockTranscoder::new()))
+        }
+    }
+
     #[test]
     fn test_registry_extensibility_custom_factory() {
-        struct CustomDummyFactory;
-        impl TranscoderFactory for CustomDummyFactory {
-            fn engine_id(&self) -> &'static str {
-                "custom-mock"
-            }
-            fn is_available(&self, _cfg: &EngineConfig) -> bool {
-                true
-            }
-            fn create(
-                &self,
-                _cfg: &EngineConfig,
-                _opts: TranscodeOptions,
-            ) -> Result<Arc<dyn Transcoder>> {
-                Ok(Arc::new(NativeIfoTranscoder::new(
-                    "ffmpeg",
-                    TranscodeOptions::default(),
-                )))
-            }
-        }
-
         let mut registry = TranscoderRegistry::default();
-        registry.register(Box::new(CustomDummyFactory));
+        registry.register(Box::new(StubFactory("custom-mock")));
         assert!(registry.find_factory("custom-mock").is_some());
     }
 
@@ -829,7 +789,7 @@ mod tests {
             .unwrap();
         assert_eq!(names, vec!["native"]);
 
-        // DVD auto mode always starts with ffmpeg + native_ifo
+        // DVD auto mode always starts with ffmpeg + native
         let (_, dvd_names) = registry
             .build_transcoder_for_disc(
                 "auto",
@@ -839,7 +799,7 @@ mod tests {
                 TranscodeOptions::default(),
             )
             .unwrap();
-        assert_eq!(dvd_names, vec!["ffmpeg", "native_ifo"]);
+        assert_eq!(dvd_names, vec!["ffmpeg", "native"]);
 
         // Blu-ray auto mode without MakeMKV/HandBrake returns a helpful error
         let bd_err = registry
@@ -861,25 +821,6 @@ mod tests {
 
     #[test]
     fn test_build_transcoder_for_disc_bluray_auto_routing_with_mock_factories() {
-        use crate::domain::ports::testing::MockTranscoder;
-
-        struct StubFactory(&'static str);
-        impl TranscoderFactory for StubFactory {
-            fn engine_id(&self) -> &'static str {
-                self.0
-            }
-            fn is_available(&self, _cfg: &EngineConfig) -> bool {
-                true
-            }
-            fn create(
-                &self,
-                _cfg: &EngineConfig,
-                _opts: TranscodeOptions,
-            ) -> Result<Arc<dyn Transcoder>> {
-                Ok(Arc::new(MockTranscoder::new()))
-            }
-        }
-
         let mut registry = TranscoderRegistry::new();
         registry.register(Box::new(StubFactory("makemkv")));
         registry.register(Box::new(StubFactory("makemkv+ffmpeg")));

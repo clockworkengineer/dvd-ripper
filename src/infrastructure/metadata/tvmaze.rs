@@ -22,10 +22,7 @@ struct TvMazeEmbedded {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct TvMazeShowResponse {
-    pub id: u64,
-    pub name: String,
     #[serde(rename = "_embedded")]
     pub embedded: Option<TvMazeEmbedded>,
 }
@@ -46,16 +43,11 @@ pub fn fetch_tvmaze_episodes(show_name: &str) -> Result<Vec<TvMazeEpisode>> {
 
     let url = format!(
         "https://api.tvmaze.com/singlesearch/shows?q={}&embed=episodes",
-        crate::utils::url_query_escape(clean_query)
+        crate::infrastructure::system::url_query_escape(clean_query)
     );
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()?;
-
-    let response = client
+    let response = crate::infrastructure::system::shared_http_client()
         .get(&url)
-        .header("User-Agent", "dvd-ripper/0.2.0")
         .send()?;
 
     if !response.status().is_success() {

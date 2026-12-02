@@ -4,8 +4,8 @@
 use eframe::egui;
 use std::path::Path;
 
-/// Renders a live free disk space gauge for the destination directory.
-pub fn render_disk_space_gauge(ui: &mut egui::Ui, out_dir: &str, required_gb: u64) {
+/// Probes free disk space in gigabytes for `out_dir` (or its existing parent).
+pub fn probe_free_disk_space_gb(out_dir: &str) -> Option<f64> {
     let p = Path::new(out_dir);
     let target = if p.exists() {
         p
@@ -13,10 +13,13 @@ pub fn render_disk_space_gauge(ui: &mut egui::Ui, out_dir: &str, required_gb: u6
         p.parent().unwrap_or(Path::new("."))
     };
 
-    let free_gb = crate::infrastructure::storage::disk_guard::get_free_disk_space_bytes(target)
+    crate::infrastructure::storage::disk_guard::get_free_disk_space_bytes(target)
         .ok()
-        .map(|free_bytes| free_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        .map(|free_bytes| free_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
 
+/// Renders a free disk space gauge from a pre-probed gigabyte value (avoiding per-frame disk I/O).
+pub fn render_disk_space_gauge_cached(ui: &mut egui::Ui, free_gb: Option<f64>, required_gb: u64) {
     if let Some(gb) = free_gb {
         let (color, icon) = if gb < (required_gb as f64).max(5.0) {
             (super::super::theme::DANGER_COLOR, "⚠️")
@@ -34,6 +37,37 @@ pub fn render_disk_space_gauge(ui: &mut egui::Ui, out_dir: &str, required_gb: u6
             .small()
             .color(color),
         );
+    }
+}
+
+/// Renders a live free disk space gauge for the destination directory.
+pub fn render_disk_space_gauge(ui: &mut egui::Ui, out_dir: &str, required_gb: u64) {
+    render_disk_space_gauge_cached(ui, probe_free_disk_space_gb(out_dir), required_gb);
+}
+
+/// Evaluates all rip pre-flight checks (drive, title, output directory, and disc/engine compatibility).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_rip_preflight(
+    drive: &str,
+    is_iso: bool,
+    is_tv: bool,
+    title: &str,
+    out_dir: &str,
+    engine: &str,
+    disc_format: crate::domain::entities::disc::OpticalDiscFormat,
+    is_encrypted: bool,
+) -> Result<(), Vec<String>> {
+    let mut errors = match validate_preflight_checks(drive, is_iso, is_tv, title, out_dir) {
+        Ok(()) => Vec::new(),
+        Err(errs) => errs,
+    };
+    if let Err(engine_err) = validate_engine_for_disc(engine, is_iso, disc_format, is_encrypted) {
+        errors.push(engine_err);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
     }
 }
 
@@ -76,7 +110,7 @@ pub fn validate_preflight_checks(
 pub fn validate_engine_for_disc(
     engine: &str,
     is_iso: bool,
-    disc_format: crate::dvd::OpticalDiscFormat,
+    disc_format: crate::domain::entities::disc::OpticalDiscFormat,
     is_encrypted: bool,
 ) -> Result<(), String> {
     if is_iso {
@@ -143,7 +177,7 @@ mod tests {
 
     #[test]
     fn test_validate_engine_for_disc_matrix() {
-        use crate::dvd::OpticalDiscFormat;
+        use crate::domain::entities::disc::OpticalDiscFormat;
 
         // DVD-Video permits all transcoders
         assert!(

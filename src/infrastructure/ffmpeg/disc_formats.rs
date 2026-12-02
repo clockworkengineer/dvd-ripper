@@ -52,7 +52,7 @@ pub fn merge_multi_disc_files(
     std::fs::write(&list_path, manifest)?;
 
     let mut cmd = Command::new(ffmpeg_path);
-    crate::utils::configure_silent_command(&mut cmd);
+    crate::infrastructure::system::configure_silent_command(&mut cmd);
     let status = cmd
         .stdin(std::process::Stdio::null())
         .arg("-nostdin")
@@ -89,7 +89,7 @@ pub fn build_bluray_ffmpeg_command(
     output_path: &Path,
 ) -> Command {
     let mut cmd = Command::new(&args.ffmpeg);
-    crate::utils::configure_silent_command(&mut cmd);
+    crate::infrastructure::system::configure_silent_command(&mut cmd);
     cmd.arg("-nostdin");
     cmd.arg("-stats");
     cmd.arg("-playlist").arg(playlist_id.to_string());
@@ -134,7 +134,7 @@ pub fn build_audio_cd_track_command(
     output_flac: &Path,
 ) -> Command {
     let mut cmd = Command::new(ffmpeg_path);
-    crate::utils::configure_silent_command(&mut cmd);
+    crate::infrastructure::system::configure_silent_command(&mut cmd);
     cmd.arg("-nostdin");
     cmd.arg("-y");
     cmd.arg("-i").arg(source_track);

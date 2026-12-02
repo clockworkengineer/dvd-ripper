@@ -115,7 +115,7 @@ pub fn load_config(custom_path: Option<&str>) -> AppConfig {
         return cfg;
     }
 
-    let home_config = crate::utils::get_app_data_dir().join("config.toml");
+    let home_config = crate::infrastructure::storage::get_app_data_dir().join("config.toml");
     if let Some(cfg) = try_load_config_file(&home_config) {
         return cfg;
     }
@@ -124,23 +124,20 @@ pub fn load_config(custom_path: Option<&str>) -> AppConfig {
 }
 
 /// Returns the default global configuration file path (~/.dvd-ripper/config.toml).
-#[allow(dead_code)]
 pub fn get_default_config_path() -> std::path::PathBuf {
-    crate::utils::get_app_data_dir().join("config.toml")
+    crate::infrastructure::storage::get_app_data_dir().join("config.toml")
 }
 
 /// Saves an AppConfig struct to the default configuration file (~/.dvd-ripper/config.toml).
-#[allow(dead_code)]
 pub fn save_default_config(config: &AppConfig) -> anyhow::Result<()> {
     let target = get_default_config_path();
     save_config(config, &target)
 }
 
 /// Saves an AppConfig struct to TOML file using atomic file write.
-#[allow(dead_code)]
 pub fn save_config(config: &AppConfig, target_path: &Path) -> anyhow::Result<()> {
     let toml_str = toml::to_string_pretty(config)?;
-    crate::utils::atomic_write_file(target_path, toml_str)?;
+    crate::infrastructure::storage::atomic_write_file(target_path, toml_str)?;
     Ok(())
 }
 
@@ -190,18 +187,25 @@ macro_rules! merge_num_default {
 
 /// Merges loaded TOML config options into CLI Args if CLI flags were omitted.
 pub fn apply_config_defaults(args: &mut Args, config: &AppConfig) {
-    merge_str_default!(args, config, out_dir, "Films");
-    merge_str_default!(args, config, films_dir, "Films");
-    merge_str_default!(args, config, tv_dir, "TV");
-    merge_str_default!(args, config, codec, "h264");
-    merge_str_default!(args, config, profile, "standard");
-    merge_str_default!(args, config, preset, "veryfast");
-    merge_str_default!(args, config, engine, "auto");
-    merge_str_default!(args, config, handbrake, "HandBrakeCLI");
-    merge_str_default!(args, config, makemkv, "makemkvcon");
-    merge_str_default!(args, config, ocr_lang, "eng");
-    merge_str_default!(args, config, tesseract, "tesseract");
-    merge_str_default!(args, config, acoustic_profile, "balanced");
+    use crate::domain::defaults::{
+        DEFAULT_ACOUSTIC_PROFILE, DEFAULT_CODEC, DEFAULT_ENGINE, DEFAULT_FILMS_DIR,
+        DEFAULT_HANDBRAKE_BIN, DEFAULT_MAKEMKV_BIN, DEFAULT_MIN_FREE_GB, DEFAULT_OCR_LANG,
+        DEFAULT_OUT_DIR, DEFAULT_PRESET, DEFAULT_PROFILE, DEFAULT_SECTOR_RETRIES,
+        DEFAULT_TESSERACT_BIN, DEFAULT_TV_DIR,
+    };
+
+    merge_str_default!(args, config, out_dir, DEFAULT_OUT_DIR);
+    merge_str_default!(args, config, films_dir, DEFAULT_FILMS_DIR);
+    merge_str_default!(args, config, tv_dir, DEFAULT_TV_DIR);
+    merge_str_default!(args, config, codec, DEFAULT_CODEC);
+    merge_str_default!(args, config, profile, DEFAULT_PROFILE);
+    merge_str_default!(args, config, preset, DEFAULT_PRESET);
+    merge_str_default!(args, config, engine, DEFAULT_ENGINE);
+    merge_str_default!(args, config, handbrake, DEFAULT_HANDBRAKE_BIN);
+    merge_str_default!(args, config, makemkv, DEFAULT_MAKEMKV_BIN);
+    merge_str_default!(args, config, ocr_lang, DEFAULT_OCR_LANG);
+    merge_str_default!(args, config, tesseract, DEFAULT_TESSERACT_BIN);
+    merge_str_default!(args, config, acoustic_profile, DEFAULT_ACOUSTIC_PROFILE);
 
     merge_opt!(args, config, mqtt_broker);
     merge_opt!(args, config, webhook_url);
@@ -245,8 +249,8 @@ pub fn apply_config_defaults(args: &mut Args, config: &AppConfig) {
     merge_bool!(args, config, spool);
     merge_bool!(args, config, dual_output);
 
-    merge_num_default!(args, config, min_free_gb, 10);
-    merge_num_default!(args, config, sector_retries, 2);
+    merge_num_default!(args, config, min_free_gb, DEFAULT_MIN_FREE_GB);
+    merge_num_default!(args, config, sector_retries, DEFAULT_SECTOR_RETRIES);
 
     if let Some(val) = config.ignore_errors {
         args.ignore_errors = val;

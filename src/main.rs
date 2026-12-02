@@ -20,25 +20,11 @@ use dvd_ripper::{AppContainer, AppInitializer};
 fn main() -> Result<()> {
     #[cfg(feature = "gui")]
     {
-        // Check raw args to see if user requested CLI mode or passed specific CLI parameters
-        let raw_args: Vec<String> = std::env::args().collect();
-        let is_cli = raw_args.iter().any(|arg| {
-            arg == "--cli"
-                || arg == "-h"
-                || arg == "--help"
-                || arg == "-V"
-                || arg == "--version"
-                || arg == "--tv"
-                || arg == "--daemon"
-                || arg == "-s"
-                || arg == "--search"
-                || arg == "--imdb-id"
-                || arg == "--select-index"
-                || arg == "--iso"
-        });
+        // Launch native desktop GUI when invoked with no command-line arguments;
+        // passing any flag or positional argument routes directly into CLI mode.
+        let is_cli = std::env::args_os().len() > 1;
 
         if !is_cli {
-            // Run native desktop GUI by default when feature is enabled
             if let Err(e) = gui::run_gui() {
                 eprintln!("GUI Error: {}", e);
             }

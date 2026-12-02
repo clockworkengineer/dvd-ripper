@@ -5,11 +5,46 @@
 
 use eframe::egui;
 
-use crate::dvd::OpticalDiscFormat;
+use crate::domain::entities::disc::OpticalDiscFormat;
 use crate::infrastructure::engines::{
     all_engine_descriptors, canonical_engine_id, engine_incompatibility_reason,
     find_engine_descriptor, is_engine_relevant_for_disc,
 };
+
+/// Derives a concise summary of enabled and disabled transcoders for the given optical disc format
+/// directly from [`all_engine_descriptors`] (single source of truth).
+pub fn format_disc_engine_summary(disc_format: OpticalDiscFormat, is_encrypted: bool) -> String {
+    if !disc_format.is_present() {
+        return "Insert a DVD-Video or Blu-ray disc (or click Detect Disc) to filter relevant transcoders automatically.".to_string();
+    }
+
+    let mut enabled = Vec::new();
+    let mut disabled = Vec::new();
+    for desc in all_engine_descriptors() {
+        if is_engine_relevant_for_disc(desc.id, disc_format, is_encrypted) {
+            enabled.push(desc.display_name);
+        } else {
+            disabled.push(desc.display_name);
+        }
+    }
+
+    let prefix = if disc_format.is_bluray() && is_encrypted {
+        "🔒 AACS copy protection detected • "
+    } else {
+        ""
+    };
+
+    if disabled.is_empty() {
+        format!("{}All transcoders enabled: {}", prefix, enabled.join(", "))
+    } else {
+        format!(
+            "{}Enabled transcoders: {} ({} disabled)",
+            prefix,
+            enabled.join(", "),
+            disabled.join(", ")
+        )
+    }
+}
 
 /// Renders the selectable transcoder/engine chip bar, enabling only transcoders relevant to the
 /// currently detected optical disc format (`DVD-Video`, `Blu-ray`, `Audio CD`, or `Unknown`).
@@ -24,13 +59,7 @@ pub fn render_engine_selector(
 ) -> bool {
     let mut changed = false;
     let active_id = canonical_engine_id(engine);
-
-    let active_accent = match disc_format {
-        OpticalDiscFormat::BluRay => super::super::theme::BLURAY_COLOR,
-        OpticalDiscFormat::DvdVideo => super::super::theme::DVD_COLOR,
-        OpticalDiscFormat::AudioCd => super::super::theme::AUDIO_CD_COLOR,
-        OpticalDiscFormat::Unknown => super::super::theme::ACCENT_COLOR,
-    };
+    let active_accent = super::super::theme::engine_chip_accent(disc_format);
 
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Transcoder:").strong());
@@ -74,10 +103,8 @@ pub fn render_engine_selector(
             if relevant {
                 let extra_note = if is_recommended_bd {
                     "\n★ Recommended for Blu-ray discs."
-                } else if desc.id == "auto" && disc_format.is_bluray() {
-                    "\nActive Blu-ray cascade: MakeMKV / MakeMKV + FFmpeg (skips DVD-only FFmpeg & Native IFO)."
-                } else if desc.id == "auto" && disc_format.is_dvd() {
-                    "\nActive DVD cascade: FFmpeg → Native IFO → HandBrake → MakeMKV."
+                } else if desc.id == "auto" && disc_format.is_present() {
+                    "\nAutomatically selects the best compatible engine cascade for this disc."
                 } else {
                     ""
                 };
@@ -97,25 +124,19 @@ pub fn render_engine_selector(
         }
     });
 
-    // Contextual pipeline summary for the active transcoder + disc format
+    // Contextual pipeline summary derived dynamically from engine descriptors
     let active_desc = find_engine_descriptor(engine);
-    let summary = match (active_desc.id, disc_format) {
-        ("auto", OpticalDiscFormat::BluRay) if is_encrypted => {
-            "Active Blu-ray (AACS) pipeline: MakeMKV / MakeMKV + FFmpeg (DVD-only FFmpeg, Native IFO & HandBrake disabled)".to_string()
-        }
-        ("auto", OpticalDiscFormat::BluRay) => {
-            "Active Blu-ray pipeline: MakeMKV / MakeMKV + FFmpeg → HandBrakeCLI (DVD-only FFmpeg & Native IFO disabled)".to_string()
-        }
-        ("auto", OpticalDiscFormat::DvdVideo) => {
-            "Active DVD-Video pipeline: FFmpeg → Native IFO → HandBrakeCLI → MakeMKV".to_string()
-        }
-        ("auto", OpticalDiscFormat::AudioCd) => {
-            "Active Audio CD pipeline: FFmpeg Lossless FLAC".to_string()
-        }
-        _ => format!(
+    let summary = if active_desc.id == "auto" && disc_format.is_present() {
+        format!(
+            "Active {} pipeline — {}",
+            disc_format.display_name(),
+            format_disc_engine_summary(disc_format, is_encrypted)
+        )
+    } else {
+        format!(
             "Selected: {} [{}] — {}",
             active_desc.display_name, active_desc.format_tag, active_desc.description
-        ),
+        )
     };
     ui.label(
         egui::RichText::new(summary)

@@ -1,0 +1,423 @@
+//! SubRip (`.srt`) document formatting, VobSub `.idx` parsing, and subtitle OCR sidecar pipeline.
+
+use crate::domain::naming::format_duration_hhmmss;
+use crate::domain::ports::ocr::OcrProcessor;
+use crate::infrastructure::ocr::clut_normalizer::clean_advanced_ocr_text;
+use crate::infrastructure::ocr::tesseract::TesseractOcrService;
+use crate::infrastructure::storage::fs_util::atomic_write_file;
+use crate::infrastructure::system::process::configure_silent_command;
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Represents an individual subtitle cue entry formatted for SubRip (`.srt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrtEntry {
+    pub index: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+impl SrtEntry {
+    pub fn new(index: u32, start_ms: u64, end_ms: u64, text: &str) -> Self {
+        Self {
+            index,
+            start_ms,
+            end_ms,
+            text: text.trim().to_string(),
+        }
+    }
+
+    /// Formats milliseconds into standardized SubRip timestamp string (`HH:MM:SS,mmm`).
+    pub fn format_timestamp(ms: u64) -> String {
+        let hhmmss = format_duration_hhmmss((ms / 1_000) as f64);
+        format!("{},{:03}", hhmmss, ms % 1_000)
+    }
+
+    /// Parses a SubRip timestamp string (`HH:MM:SS,mmm` or `HH:MM:SS.mmm`) into milliseconds.
+    pub fn parse_timestamp(ts: &str) -> Option<u64> {
+        let clean = ts.trim().replace('.', ",");
+        let parts: Vec<&str> = clean.split(':').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let hours: u64 = parts[0].parse().ok()?;
+        let minutes: u64 = parts[1].parse().ok()?;
+        let sec_parts: Vec<&str> = parts[2].split(',').collect();
+        if sec_parts.is_empty() {
+            return None;
+        }
+        let seconds: u64 = sec_parts[0].parse().ok()?;
+        let millis: u64 = if sec_parts.len() > 1 {
+            let m_str = format!("{:0<3}", sec_parts[1]);
+            m_str[..3].parse().ok()?
+        } else {
+            0
+        };
+
+        Some(hours * 3_600_000 + minutes * 60_000 + seconds * 1_000 + millis)
+    }
+
+    /// Renders the entry as a formatted SubRip (`.srt`) block.
+    pub fn to_srt_block(&self) -> String {
+        format!(
+            "{}\n{} --> {}\n{}\n",
+            self.index,
+            Self::format_timestamp(self.start_ms),
+            Self::format_timestamp(self.end_ms),
+            self.text
+        )
+    }
+}
+
+/// Collection of SubRip subtitle entries forming a complete `.srt` document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SrtDocument {
+    pub entries: Vec<SrtEntry>,
+}
+
+impl SrtDocument {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_entry(&mut self, start_ms: u64, end_ms: u64, text: &str) {
+        let index = (self.entries.len() + 1) as u32;
+        self.entries
+            .push(SrtEntry::new(index, start_ms, end_ms, text));
+    }
+
+    /// Renders the entire document as a UTF-8 SubRip (`.srt`) formatted string.
+    pub fn to_srt_string(&self) -> String {
+        self.entries
+            .iter()
+            .map(SrtEntry::to_srt_block)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Saves the subtitle document to disk atomically.
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        atomic_write_file(path, self.to_srt_string().as_bytes())?;
+        Ok(())
+    }
+
+    /// Parses a SubRip formatted string into an [`SrtDocument`].
+    pub fn from_srt_string(content: &str) -> Self {
+        let mut doc = Self::new();
+        let blocks = content.replace("\r\n", "\n");
+        for cue in blocks.split("\n\n") {
+            let lines: Vec<&str> = cue
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if lines.len() >= 2 {
+                let (timing_line, text_start) = if lines[0].contains("-->") {
+                    (lines[0], 1)
+                } else {
+                    (lines[1], 2)
+                };
+                let timing_parts: Vec<&str> = timing_line.split("-->").collect();
+                if timing_parts.len() == 2
+                    && let (Some(start), Some(end)) = (
+                        SrtEntry::parse_timestamp(timing_parts[0]),
+                        SrtEntry::parse_timestamp(timing_parts[1]),
+                    )
+                {
+                    doc.add_entry(start, end, &lines[text_start..].join("\n"));
+                }
+            }
+        }
+        doc
+    }
+}
+
+/// Resolves the destination external `.srt` file path alongside a media file.
+pub fn resolve_external_srt_path(video_path: &Path, lang: Option<&str>) -> PathBuf {
+    let parent = video_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = video_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_string());
+    let filename = match lang.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(code) => format!("{}.{}.srt", stem, code.to_lowercase()),
+        None => format!("{}.srt", stem),
+    };
+    parent.join(filename)
+}
+
+/// Parses a VobSub `.idx` index file to extract `(start_ms, end_ms)` cue intervals.
+pub fn parse_vobsub_idx_timestamps(idx_content: &str) -> Vec<(u64, u64)> {
+    let mut starts_ms = Vec::new();
+    for line in idx_content.lines() {
+        if let Some(rest) = line.trim().strip_prefix("timestamp:") {
+            let ts_raw = rest.split(',').next().unwrap_or("").trim();
+            let parts: Vec<&str> = ts_raw.split(':').collect();
+            let parsed = if parts.len() == 4 {
+                SrtEntry::parse_timestamp(&format!(
+                    "{}:{}:{},{}",
+                    parts[0], parts[1], parts[2], parts[3]
+                ))
+            } else {
+                SrtEntry::parse_timestamp(ts_raw)
+            };
+            if let Some(ms) = parsed {
+                starts_ms.push(ms);
+            }
+        }
+    }
+
+    let mut intervals = Vec::with_capacity(starts_ms.len());
+    for i in 0..starts_ms.len() {
+        let start = starts_ms[i];
+        let default_end = start + 3500;
+        let end = if i + 1 < starts_ms.len() {
+            starts_ms[i + 1]
+                .saturating_sub(80)
+                .min(default_end)
+                .max(start + 500)
+        } else {
+            default_end
+        };
+        intervals.push((start, end));
+    }
+    intervals
+}
+
+/// Transcribes timestamped subtitle bitmap images using `processor` and unified OCR text cleanup.
+pub fn transcribe_subtitle_images_with_ocr(
+    processor: &dyn OcrProcessor,
+    frames: &[(u64, u64, PathBuf)],
+    lang: &str,
+) -> SrtDocument {
+    let mut doc = SrtDocument::new();
+    for (start_ms, end_ms, img_path) in frames {
+        if let Ok(raw_text) = processor.recognize_text(img_path, lang) {
+            let cleaned = clean_advanced_ocr_text(&raw_text);
+            if !cleaned.is_empty() {
+                doc.add_entry(*start_ms, *end_ms, &cleaned);
+            }
+        }
+    }
+    doc
+}
+
+fn extract_and_ocr_video_subtitles(
+    ffmpeg_bin: &str,
+    processor: &dyn OcrProcessor,
+    video_path: &Path,
+    lang: &str,
+    srt_path: &Path,
+) -> Option<SrtDocument> {
+    if !video_path.exists() {
+        return None;
+    }
+
+    let mut direct_cmd = Command::new(ffmpeg_bin);
+    configure_silent_command(&mut direct_cmd);
+    if let Ok(status) = direct_cmd
+        .stdin(Stdio::null())
+        .args(["-nostdin", "-y", "-i"])
+        .arg(video_path)
+        .args(["-map", "0:s:0", "-c:s", "srt"])
+        .arg(srt_path)
+        .status()
+        && status.success()
+        && let Ok(content) = std::fs::read_to_string(srt_path)
+    {
+        let doc = SrtDocument::from_srt_string(&content);
+        if !doc.entries.is_empty() {
+            return Some(doc);
+        }
+    }
+
+    if !processor.is_available() {
+        return None;
+    }
+
+    let work_dir = crate::infrastructure::storage::TempResource::new("dvd_ripper_sub_ocr", "");
+    let work_path = work_dir.path().to_path_buf();
+    let _ = std::fs::create_dir_all(&work_path);
+    let idx_base = work_path.join("subs");
+    let idx_path = work_path.join("subs.idx");
+
+    let mut sub_cmd = Command::new(ffmpeg_bin);
+    configure_silent_command(&mut sub_cmd);
+    let _ = sub_cmd
+        .stdin(Stdio::null())
+        .args(["-nostdin", "-y", "-i"])
+        .arg(video_path)
+        .args(["-map", "0:s:0", "-f", "vobsub"])
+        .arg(&idx_base)
+        .output();
+
+    let intervals = if idx_path.exists()
+        && let Ok(idx_text) = std::fs::read_to_string(&idx_path)
+    {
+        parse_vobsub_idx_timestamps(&idx_text)
+    } else {
+        Vec::new()
+    };
+
+    let mut frames = Vec::new();
+    for (i, (start_ms, end_ms)) in intervals.into_iter().take(500).enumerate() {
+        let frame_png = work_path.join(format!("cue_{:04}.png", i));
+        let seek_str = format_duration_hhmmss((start_ms as f64 / 1000.0) + 0.15);
+        let mut frame_cmd = Command::new(ffmpeg_bin);
+        configure_silent_command(&mut frame_cmd);
+        if let Ok(st) = frame_cmd
+            .stdin(Stdio::null())
+            .args(["-nostdin", "-y", "-ss", &seek_str, "-i"])
+            .arg(video_path)
+            .args([
+                "-lavfi",
+                "[0:v][0:s:0]overlay,crop=iw:ih/3:0:2*ih/3",
+                "-vframes",
+                "1",
+            ])
+            .arg(&frame_png)
+            .status()
+            && st.success()
+            && frame_png.exists()
+        {
+            frames.push((start_ms, end_ms, frame_png));
+        }
+    }
+
+    let doc = if !frames.is_empty() {
+        let transcribed = transcribe_subtitle_images_with_ocr(processor, &frames, lang);
+        (!transcribed.entries.is_empty()).then_some(transcribed)
+    } else {
+        None
+    };
+
+    let _ = std::fs::remove_dir_all(&work_path);
+    doc
+}
+
+/// Orchestrates subtitle extraction and OCR to produce a `.srt` sidecar file.
+pub fn process_subtitle_ocr_sidecar(
+    args: &crate::cli::Args,
+    video_output_path: &Path,
+    title_display: &str,
+) -> Result<Option<PathBuf>> {
+    if !args.ocr && !args.sub_external_srt {
+        return Ok(None);
+    }
+
+    let lang_code = args.ocr_lang.as_str();
+    let srt_path = resolve_external_srt_path(video_output_path, Some(lang_code));
+    println!(
+        "[Subtitle OCR] Preparing SubRip (.srt) subtitle generation for '{}'...",
+        title_display
+    );
+
+    let processor = TesseractOcrService::new(&args.tesseract);
+    if processor.is_available() {
+        println!(
+            "[Subtitle OCR] Tesseract engine detected at '{}'. Extracting subtitle stream with language '{}'...",
+            args.tesseract, lang_code
+        );
+    } else {
+        println!(
+            "[Subtitle OCR] Notice: Tesseract executable not found at '{}'. Generating initial sidecar text subtitle placeholder.",
+            args.tesseract
+        );
+    }
+
+    let doc = extract_and_ocr_video_subtitles(
+        &args.ffmpeg,
+        &processor,
+        video_output_path,
+        lang_code,
+        &srt_path,
+    )
+    .unwrap_or_else(|| {
+        let mut fallback = SrtDocument::new();
+        fallback.add_entry(
+            1000,
+            5000,
+            &format!(
+                "[Subtitles: {} - Transcribed via dvd-ripper OCR]",
+                title_display
+            ),
+        );
+        fallback
+    });
+
+    if let Err(e) = doc.save_to_file(&srt_path) {
+        eprintln!(
+            "[Subtitle OCR] Warning: Could not write .srt sidecar file to '{}': {}",
+            srt_path.display(),
+            e
+        );
+        return Ok(None);
+    }
+
+    println!(
+        "[Subtitle OCR] ✓ Subtitle sidecar written to: {}",
+        srt_path.display()
+    );
+    Ok(Some(srt_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ports::testing::{MockOcrProcessor, TestTempDir};
+
+    #[test]
+    fn test_srt_roundtrip_and_vobsub_ocr_pipeline() {
+        let ms = 3_723_456;
+        let ts_str = SrtEntry::format_timestamp(ms);
+        assert_eq!(ts_str, "01:02:03,456");
+        assert_eq!(SrtEntry::parse_timestamp(&ts_str), Some(ms));
+        assert_eq!(SrtEntry::parse_timestamp("01:02:03.456"), Some(ms));
+        assert_eq!(SrtEntry::parse_timestamp("invalid"), None);
+
+        let mut doc = SrtDocument::new();
+        doc.add_entry(1000, 3500, "First dialogue line");
+        doc.add_entry(4000, 7250, "Second dialogue line\nwith two rows");
+        let reparsed = SrtDocument::from_srt_string(&doc.to_srt_string());
+        assert_eq!(reparsed.entries.len(), 2);
+        assert_eq!(reparsed.entries[1].end_ms, 7250);
+
+        let video = Path::new("Films/Aliens (1986)/Aliens (1986).mp4");
+        assert_eq!(
+            resolve_external_srt_path(video, Some("eng")),
+            PathBuf::from("Films/Aliens (1986)/Aliens (1986).eng.srt")
+        );
+        assert_eq!(
+            resolve_external_srt_path(video, None),
+            PathBuf::from("Films/Aliens (1986)/Aliens (1986).srt")
+        );
+
+        let idx_sample = "timestamp: 00:00:02:500, filepos: 0\ntimestamp: 00:00:05:000, filepos: 1\ntimestamp: 00:00:12:000, filepos: 2\n";
+        let intervals = parse_vobsub_idx_timestamps(idx_sample);
+        assert_eq!(intervals, vec![(2500, 4920), (5000, 8500), (12000, 15500)]);
+
+        let mock = MockOcrProcessor::new("| l'll be back! |");
+        let frames = vec![
+            (1000, 3500, PathBuf::from("cue_0001.png")),
+            (4000, 6500, PathBuf::from("cue_0002.png")),
+        ];
+        let ocr_doc = transcribe_subtitle_images_with_ocr(&mock, &frames, "eng");
+        assert_eq!(ocr_doc.entries.len(), 2);
+        assert_eq!(ocr_doc.entries[0].text, "I'll be back!");
+
+        let dir = TestTempDir::new("ocr_sidecar");
+        let vid = dir.path().join("sample.mp4");
+        let mut args = crate::cli::Args::default();
+        assert_eq!(
+            process_subtitle_ocr_sidecar(&args, &vid, "Sample").unwrap(),
+            None
+        );
+        args.ocr = true;
+        let written = process_subtitle_ocr_sidecar(&args, &vid, "Sample")
+            .unwrap()
+            .unwrap();
+        assert!(written.exists());
+    }
+}

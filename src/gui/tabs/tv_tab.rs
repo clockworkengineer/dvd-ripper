@@ -1,62 +1,128 @@
 //! TV Series season box set multi-episode batch ripper tab.
 //! Follows Jakob Nielsen's Heuristic #2 (Match Real World), #6 (Recognition), and #7 (Efficiency).
 
-use super::super::components::DiscViewContext;
+use super::super::components::{
+    DiscViewContext, render_cancel_rip_button, render_disc_format_pill, render_dvd_only_button,
+    render_engine_selector,
+};
+use super::super::theme;
 use crate::domain::entities::disc::TvEpisodeInfo;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 
-/// Renders the TV Series batch extraction tab.
-#[allow(clippy::too_many_arguments)]
+/// Borrowed state slice rendered by the TV Series batch extraction tab.
+pub struct TvTabState<'a> {
+    pub engine: &'a mut String,
+    pub show_name: &'a mut String,
+    pub season_number: &'a mut u32,
+    pub start_episode: &'a mut u32,
+    pub end_episode: &'a mut Option<u32>,
+    pub auto_boxset: &'a mut bool,
+    pub all_episodes: &'a mut bool,
+    pub detected_episodes: &'a [TvEpisodeInfo],
+    pub completed_episodes: &'a HashSet<u32>,
+    pub current_ripping_title: Option<u32>,
+    pub title_thumbnails: &'a HashMap<u32, (Vec<u8>, Option<egui::TextureHandle>)>,
+}
+
+/// Typed user actions emitted by the TV Series tab.
+#[derive(Debug, Default)]
+pub struct TvTabOutcome {
+    pub range_changed: bool,
+    pub scan_disc: bool,
+    pub preview_thumb: Option<u32>,
+    pub start_batch_rip: bool,
+    pub cancel_rip: bool,
+}
+
+#[derive(Clone, Copy)]
+enum EpisodeRowStatus {
+    Done,
+    Ripping,
+    Queued,
+    Excluded,
+}
+
+impl EpisodeRowStatus {
+    fn badge(self) -> (&'static str, egui::Color32, &'static str, bool) {
+        match self {
+            Self::Done => ("✅ Done", theme::SUCCESS_COLOR, "Episode successfully ripped", true),
+            Self::Ripping => (
+                "⏳ Ripping...",
+                theme::ACCENT_COLOR,
+                "Currently extracting and encoding this episode",
+                true,
+            ),
+            Self::Queued => (
+                "✓ Queued",
+                theme::QUEUED_COLOR,
+                "Queued to rip in this batch",
+                true,
+            ),
+            Self::Excluded => (
+                "✗ Excluded",
+                theme::MUTED_TEXT,
+                "Excluded (outside Start-End range)",
+                false,
+            ),
+        }
+    }
+
+    fn format_episode_text(self, ep: &TvEpisodeInfo) -> egui::RichText {
+        let base = format!(
+            "• {} (Title #{}, {:.0} mins)",
+            ep.formatted_name,
+            ep.title_num,
+            ep.duration_secs / 60.0
+        );
+        match self {
+            Self::Done => egui::RichText::new(format!("{} [Done]", base))
+                .small()
+                .color(theme::SUCCESS_COLOR)
+                .strong(),
+            Self::Ripping => egui::RichText::new(format!("{} [Ripping...]", base))
+                .small()
+                .color(theme::ACCENT_COLOR)
+                .strong(),
+            Self::Queued => egui::RichText::new(base).small(),
+            Self::Excluded => egui::RichText::new(format!("{} [Excluded]", base))
+                .small()
+                .strikethrough()
+                .color(theme::MUTED_TEXT),
+        }
+    }
+}
+
+/// Renders the TV Series batch extraction tab and returns triggered user actions.
 pub fn render_tv_tab(
     ui: &mut egui::Ui,
     disc_ctx: &DiscViewContext<'_>,
-    engine: &mut String,
-    show_name: &mut String,
-    season_number: &mut u32,
-    start_episode: &mut u32,
-    end_episode: &mut Option<u32>,
-    auto_boxset: &mut bool,
-    all_episodes: &mut bool,
-    detected_episodes: &[TvEpisodeInfo],
-    completed_episodes: &HashSet<u32>,
-    current_ripping_title: Option<u32>,
-    title_thumbnails: &HashMap<u32, (Vec<u8>, Option<egui::TextureHandle>)>,
+    state: &mut TvTabState<'_>,
     is_busy: bool,
-    on_episode_range_changed: impl FnOnce(),
-    on_scan_disc: impl FnOnce(),
-    mut on_preview_thumb: impl FnMut(u32),
-    on_start_batch_rip: impl FnOnce(),
-    on_cancel_rip: impl FnOnce(),
-) {
+) -> TvTabOutcome {
+    let mut outcome = TvTabOutcome::default();
     let disc_format = disc_ctx.format;
     let disc_is_encrypted = disc_ctx.is_encrypted;
     let engine_switch_notice = disc_ctx.engine_switch_notice;
-    let mut range_changed = false;
 
     ui.group(|ui| {
         ui.horizontal(|ui| {
             ui.heading("📺 TV Series Box Set Extraction");
-            super::super::components::status_banner::render_disc_format_pill(
-                ui,
-                disc_format,
-                disc_is_encrypted,
-            );
+            render_disc_format_pill(ui, disc_format, disc_is_encrypted);
         });
         ui.label("Automatically discovers episodic titles, strips menu loops, and sequences multi-disc box sets.");
         ui.add_space(6.0);
 
-        let effective_end = end_episode.unwrap_or_else(|| {
-            if !detected_episodes.is_empty() {
-                *start_episode + detected_episodes.len() as u32 - 1
-            } else {
-                *start_episode
-            }
-        });
-
-        let included_count = detected_episodes
+        let default_end = if !state.detected_episodes.is_empty() {
+            *state.start_episode + state.detected_episodes.len() as u32 - 1
+        } else {
+            *state.start_episode
+        };
+        let effective_end = state.end_episode.unwrap_or(default_end);
+        let included_count = state
+            .detected_episodes
             .iter()
-            .filter(|ep| ep.episode_num >= *start_episode && ep.episode_num <= effective_end)
+            .filter(|ep| ep.episode_num >= *state.start_episode && ep.episode_num <= effective_end)
             .count();
 
         ui.add_enabled_ui(!is_busy, |ui| {
@@ -66,82 +132,86 @@ pub fn render_tv_tab(
                     ui.label("Show Title:");
                     if ui
                         .add(
-                            egui::TextEdit::singleline(show_name)
+                            egui::TextEdit::singleline(state.show_name)
                                 .hint_text("e.g. The Office")
                                 .desired_width(180.0),
                         )
                         .changed()
                     {
-                        range_changed = true;
+                        outcome.range_changed = true;
                     }
 
                     ui.label("Season #:");
                     if ui
-                        .add(egui::DragValue::new(season_number).range(1..=99))
+                        .add(egui::DragValue::new(state.season_number).range(1..=99))
                         .changed()
                     {
-                        range_changed = true;
+                        outcome.range_changed = true;
                     }
 
                     ui.label("Start Ep #:");
                     if ui
-                        .add(egui::DragValue::new(start_episode).range(1..=99))
+                        .add(egui::DragValue::new(state.start_episode).range(1..=99))
                         .on_hover_text("Starting episode number for this disc")
                         .changed()
                     {
-                        *end_episode = None;
-                        range_changed = true;
+                        *state.end_episode = None;
+                        outcome.range_changed = true;
                     }
 
                     ui.label("End Ep #:");
-                    let default_end = if !detected_episodes.is_empty() {
-                        *start_episode + detected_episodes.len() as u32 - 1
-                    } else {
-                        *start_episode
-                    };
-                    let mut current_end = end_episode.unwrap_or(default_end);
-                    if ui.add(egui::DragValue::new(&mut current_end).range(*start_episode..=99)).on_hover_text("Ending episode number to extract from this disc").changed() {
-                        *end_episode = Some(current_end);
-                        range_changed = true;
+                    let mut current_end = state.end_episode.unwrap_or(default_end);
+                    if ui
+                        .add(egui::DragValue::new(&mut current_end).range(*state.start_episode..=99))
+                        .on_hover_text("Ending episode number to extract from this disc")
+                        .changed()
+                    {
+                        *state.end_episode = Some(current_end);
+                        outcome.range_changed = true;
                     }
 
-                    let effective_end = end_episode.unwrap_or(default_end);
-                    let count = if effective_end >= *start_episode {
-                        (effective_end - *start_episode) + 1
-                    } else {
-                        1
-                    };
-
+                    let eff_end = state.end_episode.unwrap_or(default_end);
+                    let count = eff_end.saturating_sub(*state.start_episode) + 1;
                     ui.label(
-                        egui::RichText::new(format!("(S{:02}E{:02}..S{:02}E{:02} • {} eps)", season_number, start_episode, season_number, effective_end, count))
-                            .small()
-                            .strong()
-                            .color(super::super::theme::ACCENT_COLOR),
+                        egui::RichText::new(format!(
+                            "(S{:02}E{:02}..S{:02}E{:02} • {} eps)",
+                            state.season_number,
+                            state.start_episode,
+                            state.season_number,
+                            eff_end,
+                            count
+                        ))
+                        .small()
+                        .strong()
+                        .color(theme::ACCENT_COLOR),
                     );
                 });
 
                 ui.add_space(4.0);
 
                 ui.horizontal(|ui| {
-                    ui.checkbox(auto_boxset, "📦 Auto BoxSet Mode")
-                        .on_hover_text("Automatically remembers the last ripped episode number and increments across discs");
+                    ui.checkbox(state.auto_boxset, "📦 Auto BoxSet Mode").on_hover_text(
+                        "Automatically remembers the last ripped episode number and increments across discs",
+                    );
 
-                    ui.checkbox(all_episodes, "Extract All Discovered Episodes")
-                        .on_hover_text("Rips every detected episodic title sequentially without manual confirmation");
+                    ui.checkbox(state.all_episodes, "Extract All Discovered Episodes")
+                        .on_hover_text(
+                            "Rips every detected episodic title sequentially without manual confirmation",
+                        );
 
                     if ui
                         .add_enabled(!is_busy, egui::Button::new("🔍 Scan Disc for Episodes"))
                         .on_hover_text("Probes disc titles and clusters episodes by median duration")
                         .clicked()
                     {
-                        on_scan_disc();
+                        outcome.scan_disc = true;
                     }
                 });
 
                 ui.add_space(4.0);
-                let _ = super::super::components::engine_selector::render_engine_selector(
+                let _ = render_engine_selector(
                     ui,
-                    engine,
+                    state.engine,
                     disc_format,
                     disc_is_encrypted,
                     engine_switch_notice,
@@ -150,147 +220,106 @@ pub fn render_tv_tab(
 
             ui.add_space(8.0);
 
-            let done_count = detected_episodes
+            let done_count = state
+                .detected_episodes
                 .iter()
-                .filter(|ep| completed_episodes.contains(&ep.title_num))
+                .filter(|ep| state.completed_episodes.contains(&ep.title_num))
                 .count();
 
             ui.group(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("2. Discovered Episode Tracks ({})", detected_episodes.len())).strong());
-                    if !detected_episodes.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "2. Discovered Episode Tracks ({})",
+                            state.detected_episodes.len()
+                        ))
+                        .strong(),
+                    );
+                    if !state.detected_episodes.is_empty() {
                         ui.label(
-                            egui::RichText::new(format!("• Selected: {} / {}", included_count, detected_episodes.len()))
-                                .small()
-                                .color(if included_count > 0 { super::super::theme::ACCENT_COLOR } else { egui::Color32::RED }),
+                            egui::RichText::new(format!(
+                                "• Selected: {} / {}",
+                                included_count,
+                                state.detected_episodes.len()
+                            ))
+                            .small()
+                            .color(if included_count > 0 {
+                                theme::ACCENT_COLOR
+                            } else {
+                                theme::DANGER_COLOR
+                            }),
                         );
                         if done_count > 0 {
                             ui.label(
-                                egui::RichText::new(format!("• Done: {} / {}", done_count, detected_episodes.len()))
-                                    .small()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(0, 220, 100)),
+                                egui::RichText::new(format!(
+                                    "• Done: {} / {}",
+                                    done_count,
+                                    state.detected_episodes.len()
+                                ))
+                                .small()
+                                .strong()
+                                .color(theme::SUCCESS_COLOR),
                             );
                         }
                     }
                 });
 
-                if detected_episodes.is_empty() {
+                if state.detected_episodes.is_empty() {
                     ui.label(
-                        egui::RichText::new("No episodic tracks identified yet. Click 'Scan Disc for Episodes' above.")
-                            .weak()
-                            .italics()
-                            .small(),
+                        egui::RichText::new(
+                            "No episodic tracks identified yet. Click 'Scan Disc for Episodes' above.",
+                        )
+                        .weak()
+                        .italics()
+                        .small(),
                     );
                 } else {
-                    let mut requested_thumb = None;
                     egui::ScrollArea::vertical()
                         .id_salt("tv_tab_episodes_scroll")
                         .max_height(200.0)
                         .show(ui, |ui| {
-                            for ep in detected_episodes {
-                                let is_done = completed_episodes.contains(&ep.title_num);
-                                let is_currently_ripping = is_busy && current_ripping_title == Some(ep.title_num);
-                                let is_included = ep.episode_num >= *start_episode && ep.episode_num <= effective_end;
+                            for ep in state.detected_episodes {
+                                let status = if state.completed_episodes.contains(&ep.title_num) {
+                                    EpisodeRowStatus::Done
+                                } else if is_busy && state.current_ripping_title == Some(ep.title_num) {
+                                    EpisodeRowStatus::Ripping
+                                } else if ep.episode_num >= *state.start_episode
+                                    && ep.episode_num <= effective_end
+                                {
+                                    EpisodeRowStatus::Queued
+                                } else {
+                                    EpisodeRowStatus::Excluded
+                                };
 
                                 ui.horizontal(|ui| {
-                                    if is_done {
-                                        ui.label(
-                                            egui::RichText::new("✅ Done")
-                                                .color(egui::Color32::from_rgb(0, 220, 100))
-                                                .strong(),
-                                        )
-                                        .on_hover_text("Episode successfully ripped");
-                                    } else if is_currently_ripping {
-                                        ui.label(
-                                            egui::RichText::new("⏳ Ripping...")
-                                                .color(super::super::theme::ACCENT_COLOR)
-                                                .strong(),
-                                        )
-                                        .on_hover_text("Currently extracting and encoding this episode");
-                                    } else if is_included {
-                                        ui.label(
-                                            egui::RichText::new("✓ Queued")
-                                                .color(egui::Color32::from_rgb(100, 180, 255))
-                                                .strong(),
-                                        )
-                                        .on_hover_text("Queued to rip in this batch");
-                                    } else {
-                                        ui.label(
-                                            egui::RichText::new("✗ Excluded")
-                                                .color(egui::Color32::from_rgb(160, 160, 160))
-                                                .weak(),
-                                        )
-                                        .on_hover_text("Excluded (outside Start-End range)");
-                                    }
+                                    let (badge_txt, badge_color, badge_tip, is_strong) =
+                                        status.badge();
+                                    let mut rich = egui::RichText::new(badge_txt).color(badge_color);
+                                    rich = if is_strong { rich.strong() } else { rich.weak() };
+                                    ui.label(rich).on_hover_text(badge_tip);
 
-                                    if let Some((_, Some(texture))) = title_thumbnails.get(&ep.title_num) {
-                                        ui.add(egui::Image::new(texture).max_height(24.0).rounding(2.0));
-                                    } else {
-                                        let thumb_btn = ui.add_enabled(
-                                            !disc_format.is_bluray(),
-                                            egui::Button::new("📸").small(),
+                                    if let Some((_, Some(texture))) =
+                                        state.title_thumbnails.get(&ep.title_num)
+                                    {
+                                        ui.add(
+                                            egui::Image::new(texture)
+                                                .max_height(24.0)
+                                                .rounding(2.0),
                                         );
-                                        if disc_format.is_bluray() {
-                                            thumb_btn.on_disabled_hover_text(
-                                                "DVD-Video only: thumbnail preview uses FFmpeg's dvdvideo demuxer.",
-                                            );
-                                        } else if thumb_btn
-                                            .on_hover_text("Capture visual thumbnail preview")
-                                            .clicked()
-                                        {
-                                            requested_thumb = Some(ep.title_num);
-                                        }
+                                    } else if render_dvd_only_button(
+                                        ui,
+                                        egui::Button::new("📸").small(),
+                                        disc_format.is_bluray(),
+                                        "DVD-Video only: thumbnail preview uses FFmpeg's dvdvideo demuxer.",
+                                        "Capture visual thumbnail preview",
+                                    ) {
+                                        outcome.preview_thumb = Some(ep.title_num);
                                     }
 
-                                    let text_style = if is_done {
-                                        egui::RichText::new(format!(
-                                            "• {} (Title #{}, {:.0} mins) [Done]",
-                                            ep.formatted_name,
-                                            ep.title_num,
-                                            ep.duration_secs / 60.0
-                                        ))
-                                        .small()
-                                        .color(egui::Color32::from_rgb(0, 220, 100))
-                                        .strong()
-                                    } else if is_currently_ripping {
-                                        egui::RichText::new(format!(
-                                            "• {} (Title #{}, {:.0} mins) [Ripping...]",
-                                            ep.formatted_name,
-                                            ep.title_num,
-                                            ep.duration_secs / 60.0
-                                        ))
-                                        .small()
-                                        .color(super::super::theme::ACCENT_COLOR)
-                                        .strong()
-                                    } else if is_included {
-                                        egui::RichText::new(format!(
-                                            "• {} (Title #{}, {:.0} mins)",
-                                            ep.formatted_name,
-                                            ep.title_num,
-                                            ep.duration_secs / 60.0
-                                        ))
-                                        .small()
-                                    } else {
-                                        egui::RichText::new(format!(
-                                            "• {} (Title #{}, {:.0} mins) [Excluded]",
-                                            ep.formatted_name,
-                                            ep.title_num,
-                                            ep.duration_secs / 60.0
-                                        ))
-                                        .small()
-                                        .strikethrough()
-                                        .color(egui::Color32::from_rgb(140, 140, 140))
-                                    };
-
-                                    ui.label(text_style);
+                                    ui.label(status.format_episode_text(ep));
                                 });
                             }
                         });
-
-                    if let Some(t) = requested_thumb {
-                        on_preview_thumb(t);
-                    }
                 }
             });
         });
@@ -298,56 +327,64 @@ pub fn render_tv_tab(
         ui.add_space(10.0);
 
         if is_busy {
-            let cancel_btn = ui.add(
-                egui::Button::new(
-                    egui::RichText::new("⏹ Cancel Ripping")
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(super::super::theme::DANGER_COLOR)
-                .min_size(egui::vec2(220.0, 34.0)),
-            )
-            .on_hover_text("Abort the active batch ripping operation (Esc)");
-            if cancel_btn.clicked() {
-                on_cancel_rip();
+            if render_cancel_rip_button(
+                ui,
+                220.0,
+                "Abort the active batch ripping operation (Esc)",
+            ) {
+                outcome.cancel_rip = true;
             }
         } else {
-            let can_rip = !show_name.trim().is_empty() && included_count > 0;
-            let btn_text = if included_count > 0 && included_count < detected_episodes.len() {
-                format!("▶ Batch Rip Episodes (S{:02}E{:02}..S{:02}E{:02} • {} tracks)", season_number, start_episode, season_number, effective_end, included_count)
-            } else {
-                format!("▶ Batch Rip All Episodes ({} tracks)", detected_episodes.len())
-            };
+            let can_rip = !state.show_name.trim().is_empty() && included_count > 0;
+            let btn_text =
+                if included_count > 0 && included_count < state.detected_episodes.len() {
+                    format!(
+                        "▶ Batch Rip Episodes (S{:02}E{:02}..S{:02}E{:02} • {} tracks)",
+                        state.season_number,
+                        state.start_episode,
+                        state.season_number,
+                        effective_end,
+                        included_count
+                    )
+                } else {
+                    format!(
+                        "▶ Batch Rip All Episodes ({} tracks)",
+                        state.detected_episodes.len()
+                    )
+                };
 
             let mut rip_btn = ui.add_enabled(
                 can_rip,
                 egui::Button::new(
                     egui::RichText::new(btn_text)
                         .strong()
-                        .color(if can_rip { super::super::theme::ACCENT_COLOR } else { super::super::theme::MUTED_TEXT }),
+                        .color(if can_rip {
+                            theme::ACCENT_COLOR
+                        } else {
+                            theme::MUTED_TEXT
+                        }),
                 )
-                .min_size(egui::vec2(220.0, 32.0)),
+                .min_size(egui::vec2(220.0, theme::PRIMARY_BTN_SIZE[1])),
             );
 
             if !can_rip {
-                if show_name.trim().is_empty() {
-                    rip_btn = rip_btn.on_hover_text("⚠️ Enter a show title before batch ripping");
-                } else if detected_episodes.is_empty() {
-                    rip_btn = rip_btn.on_hover_text("⚠️ Click 'Scan Disc for Episodes' to discover titles first");
-                } else if included_count == 0 {
-                    rip_btn = rip_btn.on_hover_text("⚠️ No episodes within the specified Start-End episode range");
-                }
+                let reason = if state.show_name.trim().is_empty() {
+                    "⚠️ Enter a show title before batch ripping"
+                } else if state.detected_episodes.is_empty() {
+                    "⚠️ Click 'Scan Disc for Episodes' to discover titles first"
+                } else {
+                    "⚠️ No episodes within the specified Start-End episode range"
+                };
+                rip_btn = rip_btn.on_hover_text(reason);
             }
 
             if can_rip && rip_btn.clicked() {
-                on_start_batch_rip();
+                outcome.start_batch_rip = true;
             }
         }
-
-        if range_changed {
-            on_episode_range_changed();
-        }
     });
+
+    outcome
 }
 
 #[cfg(test)]
@@ -370,110 +407,69 @@ mod tests {
                 let mut completed = HashSet::new();
                 completed.insert(1);
 
-                // 1. Empty episodes (DVD-Video)
                 let dvd_ctx = DiscViewContext::new(
-                    crate::dvd::OpticalDiscFormat::DvdVideo,
+                    crate::domain::entities::disc::OpticalDiscFormat::DvdVideo,
                     None,
                     "D:\\",
                     false,
                     None,
                 );
-                render_tv_tab(
-                    ui,
-                    &dvd_ctx,
-                    &mut engine,
-                    &mut show_name,
-                    &mut season,
-                    &mut start_ep,
-                    &mut end_ep,
-                    &mut auto_boxset,
-                    &mut all_episodes,
-                    &[],
-                    &completed,
-                    None,
-                    &title_thumbnails,
-                    false,
-                    || {},
-                    || {},
-                    |_| {},
-                    || {},
-                    || {},
-                );
+                let mut empty_state = TvTabState {
+                    engine: &mut engine,
+                    show_name: &mut show_name,
+                    season_number: &mut season,
+                    start_episode: &mut start_ep,
+                    end_episode: &mut end_ep,
+                    auto_boxset: &mut auto_boxset,
+                    all_episodes: &mut all_episodes,
+                    detected_episodes: &[],
+                    completed_episodes: &completed,
+                    current_ripping_title: None,
+                    title_thumbnails: &title_thumbnails,
+                };
+                let _ = render_tv_tab(ui, &dvd_ctx, &mut empty_state, false);
 
-                // 2. With detected episodes (Blu-ray AACS)
                 let episodes = vec![
                     TvEpisodeInfo {
                         title_num: 1,
                         episode_num: 1,
-                        duration_secs: 2700.0,
-                        formatted_name: "Pilot 1".to_string(),
+                        formatted_name: "Lost - S01E01".to_string(),
+                        duration_secs: 2520.0,
                     },
                     TvEpisodeInfo {
                         title_num: 2,
                         episode_num: 2,
-                        duration_secs: 2600.0,
-                        formatted_name: "Pilot 2".to_string(),
+                        formatted_name: "Lost - S01E02".to_string(),
+                        duration_secs: 2580.0,
+                    },
+                    TvEpisodeInfo {
+                        title_num: 3,
+                        episode_num: 5,
+                        formatted_name: "Lost - S01E05".to_string(),
+                        duration_secs: 2500.0,
                     },
                 ];
                 let bd_ctx = DiscViewContext::new(
-                    crate::dvd::OpticalDiscFormat::BluRay,
-                    None,
+                    crate::domain::entities::disc::OpticalDiscFormat::BluRay,
+                    Some("LOST_S1_BD"),
                     "D:\\",
                     true,
                     None,
                 );
-                render_tv_tab(
-                    ui,
-                    &bd_ctx,
-                    &mut engine,
-                    &mut show_name,
-                    &mut season,
-                    &mut start_ep,
-                    &mut end_ep,
-                    &mut auto_boxset,
-                    &mut all_episodes,
-                    &episodes,
-                    &completed,
-                    Some(2),
-                    &title_thumbnails,
-                    false,
-                    || {},
-                    || {},
-                    |_| {},
-                    || {},
-                    || {},
-                );
-
-                // 3. Busy state with empty show title
-                let mut empty_show = String::new();
-                let unk_ctx = DiscViewContext::new(
-                    crate::dvd::OpticalDiscFormat::Unknown,
-                    None,
-                    "",
-                    false,
-                    None,
-                );
-                render_tv_tab(
-                    ui,
-                    &unk_ctx,
-                    &mut engine,
-                    &mut empty_show,
-                    &mut season,
-                    &mut start_ep,
-                    &mut end_ep,
-                    &mut auto_boxset,
-                    &mut all_episodes,
-                    &[],
-                    &completed,
-                    None,
-                    &title_thumbnails,
-                    true,
-                    || {},
-                    || {},
-                    |_| {},
-                    || {},
-                    || {},
-                );
+                let mut busy_state = TvTabState {
+                    engine: &mut engine,
+                    show_name: &mut show_name,
+                    season_number: &mut season,
+                    start_episode: &mut start_ep,
+                    end_episode: &mut end_ep,
+                    auto_boxset: &mut auto_boxset,
+                    all_episodes: &mut all_episodes,
+                    detected_episodes: &episodes,
+                    completed_episodes: &completed,
+                    current_ripping_title: Some(2),
+                    title_thumbnails: &title_thumbnails,
+                };
+                let _ = render_tv_tab(ui, &bd_ctx, &mut busy_state, true);
             });
         });
     }

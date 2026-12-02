@@ -2,6 +2,13 @@
  * @file cli.rs
  * @brief Command line argument parsing definitions.
  */
+use crate::domain::defaults::{
+    DEFAULT_ACOUSTIC_PROFILE, DEFAULT_ARGS_INPUT, DEFAULT_CLI_INPUT, DEFAULT_CODEC, DEFAULT_ENGINE,
+    DEFAULT_FFMPEG_BIN, DEFAULT_FILMS_DIR, DEFAULT_HANDBRAKE_BIN, DEFAULT_HWACCEL,
+    DEFAULT_MAKEMKV_BIN, DEFAULT_MIN_FREE_GB, DEFAULT_OCR_LANG, DEFAULT_OUT_DIR, DEFAULT_PRESET,
+    DEFAULT_PROFILE, DEFAULT_SEASON, DEFAULT_SECTOR_RETRIES, DEFAULT_START_EPISODE,
+    DEFAULT_TESSERACT_BIN, DEFAULT_TV_DIR,
+};
 use clap::Parser;
 
 /// Command line arguments parsed by clap.
@@ -13,7 +20,7 @@ use clap::Parser;
 )]
 pub struct Args {
     /// DVD drive letter, device path, or 'auto' for automatic cross-platform optical drive detection (e.g., auto, D:, /dev/sr0)
-    #[arg(default_value = "auto")]
+    #[arg(default_value = DEFAULT_CLI_INPUT)]
     pub input: String,
 
     /// Output file path. Defaults to output.mp4 (or output.mpg for copy). Overridden if film details are auto-detected.
@@ -21,15 +28,15 @@ pub struct Args {
     pub output: Option<String>,
 
     /// Destination directory for ripped output. Defaults to "Films".
-    #[arg(short = 'd', long = "out-dir", default_value = "Films")]
+    #[arg(short = 'd', long = "out-dir", default_value = DEFAULT_OUT_DIR)]
     pub out_dir: String,
 
     /// Subfolder name for Movie / Film rips within destination directory (default: "Films")
-    #[arg(long = "films-dir", default_value = "Films")]
+    #[arg(long = "films-dir", default_value = DEFAULT_FILMS_DIR)]
     pub films_dir: String,
 
     /// Subfolder name for TV Series rips within destination directory (default: "TV")
-    #[arg(long = "tv-dir", default_value = "TV")]
+    #[arg(long = "tv-dir", default_value = DEFAULT_TV_DIR)]
     pub tv_dir: String,
 
     /// Specific DVD title number to rip (e.g. 1, 2). 0 auto-detects the title with the longest duration.
@@ -49,39 +56,39 @@ pub struct Args {
     pub iso: bool,
 
     /// Video codec for transcoding (e.g. h264, hevc, av1, copy)
-    #[arg(long, default_value = "h264")]
+    #[arg(long, default_value = DEFAULT_CODEC)]
     pub codec: String,
 
     /// Transcoding preset profile (e.g. standard, archival, plex, mobile)
-    #[arg(long, default_value = "standard")]
+    #[arg(long, default_value = DEFAULT_PROFILE)]
     pub profile: String,
 
     /// FFmpeg preset for H.264 encoding (e.g. veryfast, superfast, ultrafast, fast, medium)
-    #[arg(long, default_value = "veryfast")]
+    #[arg(long, default_value = DEFAULT_PRESET)]
     pub preset: String,
 
     /// Optical ripping engine: auto (smart fallback), ffmpeg, handbrake, makemkv, makemkv+ffmpeg, native
-    #[arg(long = "engine", default_value = "auto")]
+    #[arg(long = "engine", default_value = DEFAULT_ENGINE)]
     pub engine: String,
 
     /// Custom path to FFmpeg executable
-    #[arg(long, default_value = "ffmpeg")]
+    #[arg(long, default_value = DEFAULT_FFMPEG_BIN)]
     pub ffmpeg: String,
 
     /// Custom path to HandBrakeCLI executable (default: HandBrakeCLI)
     #[arg(
         long = "handbrake",
         alias = "handbrake-path",
-        default_value = "HandBrakeCLI"
+        default_value = DEFAULT_HANDBRAKE_BIN
     )]
     pub handbrake: String,
 
     /// Custom path to MakeMKV CLI executable (default: makemkvcon)
-    #[arg(long = "makemkv", alias = "makemkv-path", default_value = "makemkvcon")]
+    #[arg(long = "makemkv", alias = "makemkv-path", default_value = DEFAULT_MAKEMKV_BIN)]
     pub makemkv: String,
 
     /// Hardware acceleration mode for embedded transcoding (e.g. copy, v4l2m2m, vaapi, nvenc, qsv)
-    #[arg(long = "hwaccel", default_value = "copy")]
+    #[arg(long = "hwaccel", default_value = DEFAULT_HWACCEL)]
     pub hwaccel: String,
 
     /// Force command-line interface mode instead of GUI
@@ -101,11 +108,11 @@ pub struct Args {
     pub tv: bool,
 
     /// Season number for TV series mode (e.g. 1 for Season 01)
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = DEFAULT_SEASON)]
     pub season: u32,
 
     /// Starting episode number for the first detected episode title on disc (default: 1)
-    #[arg(long = "start-episode", default_value_t = 1)]
+    #[arg(long = "start-episode", default_value_t = DEFAULT_START_EPISODE)]
     pub start_episode: u32,
 
     /// Ending episode number to restrict episode extraction range (e.g. --end-episode 4)
@@ -141,7 +148,7 @@ pub struct Args {
     pub denoise: bool,
 
     /// Minimum required free disk space (GB) on output target partition before ripping (default: 10)
-    #[arg(long = "min-free-gb", default_value_t = 10)]
+    #[arg(long = "min-free-gb", default_value_t = DEFAULT_MIN_FREE_GB)]
     pub min_free_gb: u64,
 
     /// Generate dual audio streams (Track 1: Stereo AAC normalized, Track 2: 5.1 Surround Passthrough)
@@ -261,11 +268,11 @@ pub struct Args {
     pub ocr: bool,
 
     /// Target language code for subtitle OCR extraction (e.g. eng, fra, deu, spa)
-    #[arg(long = "ocr-lang", default_value = "eng")]
+    #[arg(long = "ocr-lang", default_value = DEFAULT_OCR_LANG)]
     pub ocr_lang: String,
 
     /// Custom path to Tesseract OCR executable
-    #[arg(long = "tesseract", default_value = "tesseract")]
+    #[arg(long = "tesseract", default_value = DEFAULT_TESSERACT_BIN)]
     pub tesseract: String,
 
     /// Select specific audio stream track by 1-based index (e.g. 1 for Director's Commentary, 2 for 5.1 Surround)
@@ -377,7 +384,7 @@ pub struct Args {
     pub spool: bool,
 
     /// Number of sector-level read retries on damaged/scratched optical sectors during ISO rescue
-    #[arg(long = "sector-retries", default_value_t = 2)]
+    #[arg(long = "sector-retries", default_value_t = DEFAULT_SECTOR_RETRIES)]
     pub sector_retries: u32,
 
     /// Target output file size in Megabytes (e.g. --target-size-mb 1400) for automatic bitrate calculation
@@ -389,7 +396,7 @@ pub struct Args {
     pub rip_extras: bool,
 
     /// Optical drive acoustic noise and speed profile: silent (4x, homelab/living-room quiet), balanced (8x), turbo (max)
-    #[arg(long = "acoustic-profile", default_value = "balanced")]
+    #[arg(long = "acoustic-profile", default_value = DEFAULT_ACOUSTIC_PROFILE)]
     pub acoustic_profile: String,
 
     /// Simultaneously write 1:1 bit-for-bit lossless archival master and streamable compressed video in a single disc read pass
@@ -400,29 +407,29 @@ pub struct Args {
 impl Default for Args {
     fn default() -> Self {
         Self {
-            input: "D:\\".to_string(),
+            input: DEFAULT_ARGS_INPUT.to_string(),
             output: None,
-            out_dir: "Films".to_string(),
-            films_dir: "Films".to_string(),
-            tv_dir: "TV".to_string(),
+            out_dir: DEFAULT_OUT_DIR.to_string(),
+            films_dir: DEFAULT_FILMS_DIR.to_string(),
+            tv_dir: DEFAULT_TV_DIR.to_string(),
             title: 0,
             transcode: false,
             mkv: false,
             iso: false,
-            codec: "h264".to_string(),
-            profile: "standard".to_string(),
-            preset: "veryfast".to_string(),
-            engine: "auto".to_string(),
-            ffmpeg: "ffmpeg".to_string(),
-            handbrake: "HandBrakeCLI".to_string(),
-            makemkv: "makemkvcon".to_string(),
-            hwaccel: "copy".to_string(),
+            codec: DEFAULT_CODEC.to_string(),
+            profile: DEFAULT_PROFILE.to_string(),
+            preset: DEFAULT_PRESET.to_string(),
+            engine: DEFAULT_ENGINE.to_string(),
+            ffmpeg: DEFAULT_FFMPEG_BIN.to_string(),
+            handbrake: DEFAULT_HANDBRAKE_BIN.to_string(),
+            makemkv: DEFAULT_MAKEMKV_BIN.to_string(),
+            hwaccel: DEFAULT_HWACCEL.to_string(),
             cli: false,
             daemon: false,
             mqtt_broker: None,
             tv: false,
-            season: 1,
-            start_episode: 1,
+            season: DEFAULT_SEASON,
+            start_episode: DEFAULT_START_EPISODE,
             end_episode: None,
             auto_boxset: false,
             all_episodes: false,
@@ -431,7 +438,7 @@ impl Default for Args {
             deinterlace: false,
             deinterlace_algo: None,
             denoise: false,
-            min_free_gb: 10,
+            min_free_gb: DEFAULT_MIN_FREE_GB,
             dual_audio: false,
             audio_lang: None,
             auto_audio_pref: None,
@@ -461,8 +468,8 @@ impl Default for Args {
             sub_forced_only: false,
             sub_external_srt: false,
             ocr: false,
-            ocr_lang: "eng".to_string(),
-            tesseract: "tesseract".to_string(),
+            ocr_lang: DEFAULT_OCR_LANG.to_string(),
+            tesseract: DEFAULT_TESSERACT_BIN.to_string(),
             audio_track: None,
             hwaccel_fallback: false,
             audio_title: None,
@@ -490,10 +497,10 @@ impl Default for Args {
             detelecine: false,
             crf: None,
             spool: false,
-            sector_retries: 2,
+            sector_retries: DEFAULT_SECTOR_RETRIES,
             target_size_mb: None,
             rip_extras: false,
-            acoustic_profile: "balanced".to_string(),
+            acoustic_profile: DEFAULT_ACOUSTIC_PROFILE.to_string(),
             dual_output: false,
         }
     }
@@ -606,7 +613,6 @@ macro_rules! impl_encoding_options_sync {
 }
 
 /// Interface Segregation (ISP/SOLID): Segregated trait for encoding options resolution.
-#[allow(dead_code)]
 pub trait EncodingOptionProvider {
     fn build_encoding_options(&self) -> EncodingOptions;
 }
@@ -673,157 +679,6 @@ impl Args {
     }
 }
 
-/// Interface Segregation (ISP/SOLID): Focused configuration slice for video/audio transcoding.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranscodeConfig {
-    pub transcode: bool,
-    pub mkv: bool,
-    pub codec: String,
-    pub profile: String,
-    pub preset: String,
-    pub hwaccel: String,
-    pub deinterlace: bool,
-    pub deinterlace_algo: Option<String>,
-    pub denoise: bool,
-}
-
-impl From<&Args> for TranscodeConfig {
-    fn from(args: &Args) -> Self {
-        Self {
-            transcode: args.transcode,
-            mkv: args.mkv,
-            codec: args.codec.clone(),
-            profile: args.profile.clone(),
-            preset: args.preset.clone(),
-            hwaccel: args.hwaccel.clone(),
-            deinterlace: args.deinterlace,
-            deinterlace_algo: args.deinterlace_algo.clone(),
-            denoise: args.denoise,
-        }
-    }
-}
-
-/// Interface Segregation (ISP/SOLID): Focused configuration slice for audio and subtitle streams.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioSubtitleConfig {
-    pub all_audio: bool,
-    pub normalize_audio: bool,
-    pub dual_audio: bool,
-    pub audio_lang: Option<String>,
-    pub auto_audio_pref: Option<String>,
-    pub subtitles: bool,
-    pub sub_lang: Option<String>,
-    pub sub_format: Option<String>,
-    pub sub_forced_only: bool,
-    pub sub_external_srt: bool,
-    pub ocr: bool,
-    pub ocr_lang: String,
-    pub tesseract: String,
-}
-
-impl From<&Args> for AudioSubtitleConfig {
-    fn from(args: &Args) -> Self {
-        Self {
-            all_audio: args.all_audio,
-            normalize_audio: args.normalize_audio,
-            dual_audio: args.dual_audio,
-            audio_lang: args.audio_lang.clone(),
-            auto_audio_pref: args.auto_audio_pref.clone(),
-            subtitles: args.subtitles,
-            sub_lang: args.sub_lang.clone(),
-            sub_format: args.sub_format.clone(),
-            sub_forced_only: args.sub_forced_only,
-            sub_external_srt: args.sub_external_srt,
-            ocr: args.ocr,
-            ocr_lang: args.ocr_lang.clone(),
-            tesseract: args.tesseract.clone(),
-        }
-    }
-}
-
-/// Interface Segregation (ISP/SOLID): Focused configuration slice for storage, output paths, and safeguards.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StorageConfig {
-    pub out_dir: String,
-    pub films_dir: String,
-    pub tv_dir: String,
-    pub custom_output: Option<String>,
-    pub min_free_gb: u64,
-    pub no_overwrite: bool,
-}
-
-impl From<&Args> for StorageConfig {
-    fn from(args: &Args) -> Self {
-        Self {
-            out_dir: args.out_dir.clone(),
-            films_dir: args.films_dir.clone(),
-            tv_dir: args.tv_dir.clone(),
-            custom_output: args.output.clone(),
-            min_free_gb: args.min_free_gb,
-            no_overwrite: args.no_overwrite,
-        }
-    }
-}
-
-/// Interface Segregation (ISP/SOLID): Focused configuration slice for external notification integrations.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IntegrationConfig {
-    pub plex_url: Option<String>,
-    pub plex_token: Option<String>,
-    pub jellyfin_url: Option<String>,
-    pub jellyfin_key: Option<String>,
-    pub emby_url: Option<String>,
-    pub emby_key: Option<String>,
-    pub webhook_url: Option<String>,
-    pub webhook_secret: Option<String>,
-    pub mqtt_broker: Option<String>,
-}
-
-impl From<&Args> for IntegrationConfig {
-    fn from(args: &Args) -> Self {
-        Self {
-            plex_url: args.plex_url.clone(),
-            plex_token: args.plex_token.clone(),
-            jellyfin_url: args.jellyfin_url.clone(),
-            jellyfin_key: args.jellyfin_key.clone(),
-            emby_url: args.emby_url.clone(),
-            emby_key: args.emby_key.clone(),
-            webhook_url: args.webhook_url.clone(),
-            webhook_secret: args.webhook_secret.clone(),
-            mqtt_broker: args.mqtt_broker.clone(),
-        }
-    }
-}
-
-/// Interface Segregation (ISP/SOLID): Focused configuration slice for TV series batch ripping.
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TvModeConfig {
-    pub tv: bool,
-    pub season: u32,
-    pub start_episode: u32,
-    pub end_episode: Option<u32>,
-    pub auto_boxset: bool,
-    pub all_episodes: bool,
-}
-
-impl From<&Args> for TvModeConfig {
-    fn from(args: &Args) -> Self {
-        Self {
-            tv: args.tv,
-            season: args.season,
-            start_episode: args.start_episode,
-            end_episode: args.end_episode,
-            auto_boxset: args.auto_boxset,
-            all_episodes: args.all_episodes,
-        }
-    }
-}
-
 /// Single-source-of-truth macro generating bidirectional `Args` <-> `TranscodeOptions` conversions.
 macro_rules! impl_transcode_options_sync {
     (
@@ -833,7 +688,7 @@ macro_rules! impl_transcode_options_sync {
         impl From<&Args> for crate::domain::ports::transcoder::TranscodeOptions {
             fn from(args: &Args) -> Self {
                 Self {
-                    transcode: crate::ffmpeg::is_transcode_enabled(args),
+                    transcode: crate::infrastructure::ffmpeg::is_transcode_enabled(args),
                     $( $copy_field: args.$copy_field, )*
                     $( $clone_field: args.$clone_field.clone(), )*
                 }
@@ -866,19 +721,7 @@ impl_transcode_options_sync! {
     ]
 }
 
-/// Evaluates whether video transcoding should be enabled for the given engine/profile/codec flags.
-pub fn resolve_effective_transcode(
-    transcode_flag: bool,
-    engine: &str,
-    profile: &str,
-    codec: &str,
-) -> bool {
-    let is_makemkv_compress =
-        crate::infrastructure::engines::canonical_engine_id(engine) == "makemkv+ffmpeg";
-    transcode_flag
-        || is_makemkv_compress
-        || (!profile.eq_ignore_ascii_case("archival") && !codec.eq_ignore_ascii_case("copy"))
-}
+pub use crate::domain::entities::options::resolve_effective_transcode;
 
 impl From<&Args> for crate::domain::entities::disc::DiscOptions {
     fn from(args: &Args) -> Self {
@@ -1114,37 +957,6 @@ mod tests {
     }
 
     #[test]
-    fn test_segregated_configs() {
-        let mut args = Args::default();
-        args.transcode = true;
-        args.codec = "hevc".to_string();
-        args.min_free_gb = 25;
-        args.webhook_url = Some("https://hooks.example.com".to_string());
-        args.tv = true;
-        args.season = 2;
-
-        let transcode_cfg: TranscodeConfig = (&args).into();
-        assert!(transcode_cfg.transcode);
-        assert_eq!(transcode_cfg.codec, "hevc");
-
-        let storage_cfg: StorageConfig = (&args).into();
-        assert_eq!(storage_cfg.min_free_gb, 25);
-        assert_eq!(storage_cfg.out_dir, "Films");
-        assert_eq!(storage_cfg.films_dir, "Films");
-        assert_eq!(storage_cfg.tv_dir, "TV");
-
-        let integration_cfg: IntegrationConfig = (&args).into();
-        assert_eq!(
-            integration_cfg.webhook_url.as_deref(),
-            Some("https://hooks.example.com")
-        );
-
-        let tv_cfg: TvModeConfig = (&args).into();
-        assert!(tv_cfg.tv);
-        assert_eq!(tv_cfg.season, 2);
-    }
-
-    #[test]
     fn test_transcode_and_disc_options_conversions() {
         let mut args = Args::default();
         args.transcode = true;
@@ -1178,22 +990,8 @@ mod tests {
     }
 
     #[test]
-    fn test_remaining_segregated_configs_and_encoding_options() {
+    fn test_apply_encoding_options() {
         let mut args = Args::default();
-        args.all_audio = true;
-        args.normalize_audio = true;
-        args.subtitles = true;
-        args.sub_lang = Some("eng".to_string());
-        args.ocr = true;
-        args.tesseract = "tesseract-ocr".to_string();
-
-        let audio_sub: AudioSubtitleConfig = (&args).into();
-        assert!(audio_sub.all_audio);
-        assert!(audio_sub.normalize_audio);
-        assert!(audio_sub.subtitles);
-        assert_eq!(audio_sub.sub_lang.as_deref(), Some("eng"));
-        assert!(audio_sub.ocr);
-
         let enc_opts = EncodingOptions {
             codec: "hevc".to_string(),
             profile: "high".to_string(),

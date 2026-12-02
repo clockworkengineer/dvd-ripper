@@ -1,4 +1,6 @@
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Domain-specific errors representing failures in optical drives, transcoding, storage, and metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +57,22 @@ impl fmt::Display for DvdError {
 }
 
 impl std::error::Error for DvdError {}
+
+impl DvdError {
+    /// Canonical cancellation check shared across use cases, lifecycles, and engine fallbacks.
+    pub fn is_cancelled(err: &anyhow::Error, cancel_flag: Option<&Arc<AtomicBool>>) -> bool {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return true;
+        }
+        if err
+            .chain()
+            .any(|cause| matches!(cause.downcast_ref::<DvdError>(), Some(DvdError::Cancelled)))
+        {
+            return true;
+        }
+        err.to_string().to_ascii_lowercase().contains("cancel")
+    }
+}
 
 #[cfg(test)]
 mod tests {

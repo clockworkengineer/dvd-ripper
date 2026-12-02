@@ -1,5 +1,197 @@
+//! Binary MQTT 3.1.1 Home Assistant telemetry publisher and [`Notifier`] adapter.
+
 use crate::domain::ports::notification::{NotificationEvent, Notifier};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use std::io::Write;
+use std::net::TcpStream;
+use std::time::Duration;
+
+/// Validates and normalizes network host and port addresses.
+pub fn sanitize_network_address(host: &str, default_port: u16) -> String {
+    let trimmed = host.trim();
+    if let Some((h, p)) = trimmed.split_once(':') {
+        let clean_h = h.trim();
+        if let Ok(port) = p.trim().parse::<u16>()
+            && (1..=65535).contains(&port)
+        {
+            return format!("{}:{}", clean_h, port);
+        }
+        format!("{}:{}", clean_h, default_port)
+    } else {
+        format!("{}:{}", trimmed, default_port)
+    }
+}
+
+fn format_broker_address(broker: &str) -> String {
+    sanitize_network_address(broker, 1883)
+}
+
+/// Normalizes an MQTT topic prefix string by trimming leading and trailing slashes.
+pub fn normalize_mqtt_prefix(prefix: &str) -> String {
+    prefix.trim_matches('/').to_string()
+}
+
+/// Formats a clean MQTT topic string (e.g. `"dvd-ripper/state"`).
+pub fn format_mqtt_topic(prefix: &str, subtopic: &str) -> String {
+    let clean_prefix = normalize_mqtt_prefix(prefix);
+    let clean_sub = subtopic.trim_matches('/');
+    if clean_prefix.is_empty() {
+        clean_sub.to_string()
+    } else {
+        format!("{}/{}", clean_prefix, clean_sub)
+    }
+}
+
+/// Encodes a string into an MQTT 3.1.1 length-prefixed UTF-8 byte array.
+pub fn encode_mqtt_string(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let len = bytes.len() as u16;
+    let mut buf = Vec::with_capacity(2 + bytes.len());
+    buf.push((len >> 8) as u8);
+    buf.push((len & 0xFF) as u8);
+    buf.extend_from_slice(bytes);
+    buf
+}
+
+/// Encodes MQTT variable remaining length bytes.
+pub fn encode_mqtt_remaining_length(mut len: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    loop {
+        let mut byte = (len % 128) as u8;
+        len /= 128;
+        if len > 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    buf
+}
+
+/// Builds a binary MQTT 3.1.1 CONNECT control frame.
+pub fn build_mqtt_connect_packet(client_id: &str) -> Vec<u8> {
+    let mut var_header_payload = Vec::new();
+    var_header_payload.extend_from_slice(&encode_mqtt_string("MQTT"));
+    var_header_payload.push(0x04); // v3.1.1
+    var_header_payload.push(0x02); // Clean Session
+    var_header_payload.extend_from_slice(&[0x00, 0x3C]); // Keep Alive 60s
+    var_header_payload.extend_from_slice(&encode_mqtt_string(client_id));
+
+    let mut frame = Vec::new();
+    frame.push(0x10);
+    frame.extend_from_slice(&encode_mqtt_remaining_length(var_header_payload.len()));
+    frame.extend_from_slice(&var_header_payload);
+    frame
+}
+
+/// Builds a binary MQTT 3.1.1 PUBLISH control frame (QoS 0).
+pub fn build_mqtt_publish_packet(topic: &str, payload: &str) -> Vec<u8> {
+    let mut var_header_payload = Vec::new();
+    var_header_payload.extend_from_slice(&encode_mqtt_string(topic));
+    var_header_payload.extend_from_slice(payload.as_bytes());
+
+    let mut frame = Vec::new();
+    frame.push(0x30);
+    frame.extend_from_slice(&encode_mqtt_remaining_length(var_header_payload.len()));
+    frame.extend_from_slice(&var_header_payload);
+    frame
+}
+
+/// Sends Home Assistant MQTT Auto-Discovery configuration payloads using the given topic prefix.
+pub fn publish_ha_discovery(socket: &mut TcpStream, topic_prefix: &str) -> Result<()> {
+    let state_topic = format_mqtt_topic(topic_prefix, "state");
+    let progress_topic = format_mqtt_topic(topic_prefix, "progress");
+
+    let status_config = serde_json::json!({
+        "name": "DVD Ripper Status",
+        "unique_id": "dvd_ripper_status",
+        "state_topic": state_topic,
+        "value_template": "{{ value_json.status }}"
+    })
+    .to_string();
+    let progress_config = serde_json::json!({
+        "name": "DVD Ripper Progress",
+        "unique_id": "dvd_ripper_progress",
+        "state_topic": progress_topic,
+        "unit_of_measurement": "%",
+        "value_template": "{{ value_json.progress }}"
+    })
+    .to_string();
+
+    socket.write_all(&build_mqtt_publish_packet(
+        "homeassistant/sensor/dvd_ripper_status/config",
+        &status_config,
+    ))?;
+    socket.write_all(&build_mqtt_publish_packet(
+        "homeassistant/sensor/dvd_ripper_progress/config",
+        &progress_config,
+    ))?;
+    Ok(())
+}
+
+/// Formats and publishes binary MQTT status telemetry and Home Assistant discovery payloads.
+pub fn publish_mqtt_status_with_prefix(
+    broker: &str,
+    topic_prefix: &str,
+    disc_name: &str,
+    status: &str,
+    progress: f64,
+) -> Result<()> {
+    let effective_prefix = if normalize_mqtt_prefix(topic_prefix).is_empty() {
+        "dvd_ripper"
+    } else {
+        topic_prefix
+    };
+    let host_port = format_broker_address(broker);
+    let stream = TcpStream::connect_timeout(
+        &host_port
+            .parse()
+            .map_err(|e| anyhow!("Invalid broker address: {}", e))?,
+        Duration::from_secs(3),
+    );
+
+    let rounded_progress = (progress * 10.0).round() / 10.0;
+    let state_payload = serde_json::json!({
+        "appliance": "dvd-ripper",
+        "status": status,
+        "disc": disc_name,
+        "progress": rounded_progress,
+        "timestamp": crate::domain::naming::now_timestamp_str()
+    })
+    .to_string();
+    let progress_payload = serde_json::json!({ "progress": rounded_progress }).to_string();
+
+    if let Ok(mut socket) = stream {
+        let _ = socket.write_all(&build_mqtt_connect_packet("dvd-ripper-appliance"));
+        let _ = publish_ha_discovery(&mut socket, effective_prefix);
+        let _ = socket.write_all(&build_mqtt_publish_packet(
+            &format_mqtt_topic(effective_prefix, "state"),
+            &state_payload,
+        ));
+        let _ = socket.write_all(&build_mqtt_publish_packet(
+            &format_mqtt_topic(effective_prefix, "progress"),
+            &progress_payload,
+        ));
+    }
+
+    println!(
+        "[MQTT Telemetry] Broadcasted payload to {}: {}",
+        broker, state_payload
+    );
+    Ok(())
+}
+
+/// Publishes MQTT status using the default `"dvd_ripper"` topic prefix.
+pub fn publish_mqtt_status(
+    broker: &str,
+    disc_name: &str,
+    status: &str,
+    progress: f64,
+) -> Result<()> {
+    publish_mqtt_status_with_prefix(broker, "dvd_ripper", disc_name, status, progress)
+}
 
 /// Dispatches notifications over MQTT 3.1.1 byte packets.
 #[derive(Debug, Clone)]
@@ -25,9 +217,12 @@ impl Notifier for MqttNotifier {
             NotificationEvent::RipSuccess { title, .. } => (*title, "completed", 100.0),
             NotificationEvent::RipFailed { title, .. } => (*title, "failed", 0.0),
             NotificationEvent::RipCancelled { title } => (*title, "idle", 0.0),
+            NotificationEvent::DiscDetected { label, .. } => {
+                (*label, "Detected - Search Required", 0.0)
+            }
         };
 
-        crate::mqtt::publish_mqtt_status(&self.broker, title, status, progress)
+        publish_mqtt_status_with_prefix(&self.broker, &self.topic_prefix, title, status, progress)
     }
 }
 
@@ -39,19 +234,45 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn test_mqtt_notifier_send_all_events() {
+    fn test_mqtt_encoding_and_address_helpers() {
+        assert_eq!(format_broker_address("192.168.1.50"), "192.168.1.50:1883");
+        assert_eq!(
+            format_broker_address("192.168.1.50:18833"),
+            "192.168.1.50:18833"
+        );
+        assert_eq!(
+            sanitize_network_address("192.168.1.1:999999", 8080),
+            "192.168.1.1:8080"
+        );
+        assert_eq!(
+            format_mqtt_topic("/dvd-ripper/", "/status/"),
+            "dvd-ripper/status"
+        );
+        assert_eq!(encode_mqtt_string("MQTT"), vec![0x00, 0x04, b'M', b'Q', b'T', b'T']);
+        assert_eq!(build_mqtt_connect_packet("test-client")[0], 0x10);
+        assert_eq!(
+            build_mqtt_publish_packet("dvd_ripper/state", "{\"status\":\"Idle\"}")[0],
+            0x30
+        );
+    }
+
+    #[test]
+    fn test_mqtt_notifier_send_all_events_and_honors_prefix() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let broker = format!("127.0.0.1:{}", port);
 
-        // Spawn mock broker responder thread
         let handle = thread::spawn(move || {
+            let mut captured = Vec::new();
             for _ in 0..5 {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
+                    let mut buf = [0u8; 2048];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        captured.extend_from_slice(&buf[..n]);
+                    }
                 }
             }
+            captured
         });
 
         let notifier = MqttNotifier::new(&broker, "test/dvd");
@@ -83,7 +304,9 @@ mod tests {
             let _ = notifier.send(ev);
         }
 
-        let _ = handle.join();
+        let captured = handle.join().unwrap();
+        let captured_str = String::from_utf8_lossy(&captured);
+        assert!(captured_str.contains("test/dvd/state"));
         let cloned = notifier.clone();
         assert_eq!(format!("{:?}", notifier), format!("{:?}", cloned));
     }

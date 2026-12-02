@@ -42,55 +42,23 @@ pub fn render_drive_status_pill(ui: &mut egui::Ui, state: SystemDriveState) {
 /// Renders a high-contrast pill badge distinguishing DVD-Video vs Blu-ray vs Audio CD vs No Disc.
 pub fn render_disc_format_pill(
     ui: &mut egui::Ui,
-    format: crate::dvd::OpticalDiscFormat,
+    format: crate::domain::entities::disc::OpticalDiscFormat,
     is_encrypted: bool,
 ) {
-    use crate::dvd::OpticalDiscFormat;
-    let (icon, label, bg, fg, tooltip) = match format {
-        OpticalDiscFormat::BluRay => (
-            "💠",
-            if is_encrypted {
-                "BLU-RAY (BDMV • AACS)"
-            } else {
-                "BLU-RAY (BDMV)"
-            },
-            super::super::theme::BLURAY_COLOR,
-            egui::Color32::WHITE,
-            if is_encrypted {
-                "Blu-ray Disc detected with AACS copy protection. DVD-only transcoders (FFmpeg, Native IFO) and HandBrake are disabled; use MakeMKV, MakeMKV + FFmpeg, or Auto."
-            } else {
-                "Blu-ray Disc (BDMV) detected. DVD-only transcoders (FFmpeg, Native IFO) are disabled."
-            },
-        ),
-        OpticalDiscFormat::DvdVideo => (
-            "📀",
-            "DVD-VIDEO",
-            super::super::theme::DVD_COLOR,
-            egui::Color32::BLACK,
-            "Standard DVD-Video (VIDEO_TS) disc detected. All DVD transcoders are enabled.",
-        ),
-        OpticalDiscFormat::AudioCd => (
-            "🎵",
-            "AUDIO CD",
-            super::super::theme::AUDIO_CD_COLOR,
-            egui::Color32::BLACK,
-            "Audio CD (CDDA) detected. FFmpeg FLAC extraction is enabled.",
-        ),
-        OpticalDiscFormat::Unknown => (
-            "⚪",
-            "NO DISC",
-            super::super::theme::BORDER_COLOR,
-            super::super::theme::MUTED_TEXT,
-            "No DVD-Video or Blu-ray disc currently detected in the selected drive.",
-        ),
+    let style = super::super::theme::style_for_disc_format(format);
+    let label = if format.is_bluray() && is_encrypted {
+        "BLU-RAY (BDMV • AACS)"
+    } else {
+        style.short_badge
     };
+    let tooltip = super::engine_selector::format_disc_engine_summary(format, is_encrypted);
 
     ui.label(
-        egui::RichText::new(format!(" {} {} ", icon, label))
+        egui::RichText::new(format!(" {} {} ", style.icon, label))
             .strong()
             .small()
-            .color(fg)
-            .background_color(bg),
+            .color(style.pill_fg)
+            .background_color(style.accent),
     )
     .on_hover_text(tooltip);
 }
@@ -99,59 +67,22 @@ pub fn render_disc_format_pill(
 /// and which transcoders are relevant for it.
 pub fn render_disc_format_banner(
     ui: &mut egui::Ui,
-    format: crate::dvd::OpticalDiscFormat,
+    format: crate::domain::entities::disc::OpticalDiscFormat,
     volume_label: Option<&str>,
     drive_path: &str,
     is_encrypted: bool,
 ) {
-    use crate::dvd::OpticalDiscFormat;
-
-    let (border, fill, title_color, title, detail) = match format {
-        OpticalDiscFormat::BluRay => {
-            let detail = if is_encrypted {
-                "🔒 AACS copy protection detected • Enabled transcoders: Auto, MakeMKV, MakeMKV + FFmpeg (DVD-only FFmpeg, Native IFO & HandBrake disabled)"
-            } else {
-                "Enabled transcoders: Auto, MakeMKV, MakeMKV + FFmpeg, HandBrake (DVD-only FFmpeg & Native IFO disabled)"
-            };
-            (
-                super::super::theme::BLURAY_COLOR,
-                super::super::theme::BLURAY_BG,
-                super::super::theme::BLURAY_TEXT,
-                "💠 Blu-ray Disc in Drive (BDMV)",
-                detail,
-            )
-        }
-        OpticalDiscFormat::DvdVideo => (
-            super::super::theme::DVD_COLOR,
-            super::super::theme::DVD_BG,
-            super::super::theme::DVD_TEXT,
-            "📀 DVD-Video Disc in Drive (VIDEO_TS)",
-            "All transcoders enabled: Auto, FFmpeg, Native IFO, HandBrake, MakeMKV, MakeMKV + FFmpeg",
-        ),
-        OpticalDiscFormat::AudioCd => (
-            super::super::theme::AUDIO_CD_COLOR,
-            super::super::theme::AUDIO_CD_BG,
-            super::super::theme::AUDIO_CD_TEXT,
-            "🎵 Audio CD in Drive (CDDA)",
-            "Enabled transcoders: Auto, FFmpeg (Lossless FLAC)",
-        ),
-        OpticalDiscFormat::Unknown => (
-            super::super::theme::BORDER_COLOR,
-            super::super::theme::CARD_BG,
-            super::super::theme::MUTED_TEXT,
-            "⚪ No DVD or Blu-ray Detected in Drive",
-            "Insert a DVD-Video or Blu-ray disc (or click Detect Disc) to filter relevant transcoders automatically.",
-        ),
-    };
+    let style = super::super::theme::style_for_disc_format(format);
+    let detail = super::engine_selector::format_disc_engine_summary(format, is_encrypted);
 
     egui::Frame::none()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, border))
+        .fill(style.banner_bg)
+        .stroke(egui::Stroke::new(1.0_f32, style.accent))
         .rounding(egui::Rounding::same(6.0))
         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(title).strong().color(title_color));
+                ui.label(egui::RichText::new(style.banner_title).strong().color(style.text));
                 if let Some(lbl) = volume_label
                     && !lbl.trim().is_empty()
                 {
@@ -166,7 +97,7 @@ pub fn render_disc_format_banner(
                     ui.label(
                         egui::RichText::new(format!("({})", drive_path.trim()))
                             .small()
-                            .color(title_color),
+                            .color(style.text),
                     );
                 }
             });
@@ -174,7 +105,7 @@ pub fn render_disc_format_banner(
                 egui::RichText::new(detail)
                     .small()
                     .color(if format.is_present() {
-                        title_color
+                        style.text
                     } else {
                         super::super::theme::MUTED_TEXT
                     }),
@@ -182,10 +113,8 @@ pub fn render_disc_format_banner(
         });
 }
 
-/// Formats seconds into MM:SS format.
-pub fn format_mm_ss(total_secs: u64) -> String {
-    crate::utils::format_mm_ss(total_secs)
-}
+/// Re-exports canonical MM:SS duration formatter from the domain layer.
+pub use crate::domain::naming::format_mm_ss;
 
 /// Renders the complete telemetry card: progress bar, ETA, elapsed time, fps, and speed.
 #[allow(clippy::too_many_arguments)]
@@ -338,29 +267,29 @@ mod tests {
                 render_drive_status_pill(ui, SystemDriveState::NoDisc);
                 render_drive_status_pill(ui, SystemDriveState::Error);
 
-                render_disc_format_pill(ui, crate::dvd::OpticalDiscFormat::DvdVideo, false);
-                render_disc_format_pill(ui, crate::dvd::OpticalDiscFormat::BluRay, false);
-                render_disc_format_pill(ui, crate::dvd::OpticalDiscFormat::BluRay, true);
-                render_disc_format_pill(ui, crate::dvd::OpticalDiscFormat::AudioCd, false);
-                render_disc_format_pill(ui, crate::dvd::OpticalDiscFormat::Unknown, false);
+                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::DvdVideo, false);
+                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::BluRay, false);
+                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::BluRay, true);
+                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::AudioCd, false);
+                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::Unknown, false);
 
                 render_disc_format_banner(
                     ui,
-                    crate::dvd::OpticalDiscFormat::BluRay,
+                    crate::domain::entities::disc::OpticalDiscFormat::BluRay,
                     Some("INCEPTION_BD"),
                     "D:\\",
                     true,
                 );
                 render_disc_format_banner(
                     ui,
-                    crate::dvd::OpticalDiscFormat::DvdVideo,
+                    crate::domain::entities::disc::OpticalDiscFormat::DvdVideo,
                     Some("INCEPTION_DVD"),
                     "D:\\",
                     false,
                 );
                 render_disc_format_banner(
                     ui,
-                    crate::dvd::OpticalDiscFormat::Unknown,
+                    crate::domain::entities::disc::OpticalDiscFormat::Unknown,
                     None,
                     "",
                     false,

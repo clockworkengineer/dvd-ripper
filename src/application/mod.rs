@@ -17,6 +17,7 @@ pub mod cli_runner;
 pub mod drive_pool;
 pub mod dual_output_rip;
 pub mod dump_iso;
+pub mod execute_rip_plan;
 pub mod lifecycle;
 pub mod probe_disc;
 pub mod rip_single_title;
@@ -26,7 +27,10 @@ pub use cli_runner::{CliApplicationRunner, CliMetadataResolver};
 pub use drive_pool::DrivePool;
 pub use dual_output_rip::{DualOutputRipRequest, DualOutputRipUseCase};
 pub use dump_iso::{DumpIsoRequest, DumpIsoRequestBuilder, DumpIsoUseCase};
-pub use lifecycle::{RipOutcomeContext, record_and_notify_outcome};
+pub use execute_rip_plan::{ExecuteRipPlanUseCase, RipPlanOutcome, RipPlanRequest};
+pub use lifecycle::{
+    RipLifecycleExecutor, RipLifecycleSpec, RipOutcomeContext, record_and_notify_outcome,
+};
 pub use probe_disc::{DiscProbeResult, ProbeDiscUseCase};
 pub use rip_single_title::{
     RipSingleTitleRequest, RipSingleTitleRequestBuilder, RipSingleTitleUseCase,

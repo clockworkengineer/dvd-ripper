@@ -1,6 +1,7 @@
 //! Thread-safe coordinator for active optical drives, status tracking, and cancellation flags.
 
 use crate::domain::entities::disc::DriveStatusInfo;
+use crate::infrastructure::system::sync::MutexExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +47,7 @@ impl DrivePool {
 
     /// Gets or creates a cancellation flag handle for a drive path without resetting an existing flag.
     pub fn get_or_create_cancel_flag(&self, drive_path: &Path) -> Arc<AtomicBool> {
-        let mut map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.active_drives.lock_recovered();
         map.entry(drive_path.to_path_buf())
             .or_insert_with(|| Arc::new(AtomicBool::new(false)))
             .clone()
@@ -54,7 +55,7 @@ impl DrivePool {
 
     /// Signals cancellation across all active drives and returns the list of cancelled drive strings.
     pub fn cancel_all_and_list(&self) -> Vec<String> {
-        let map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.active_drives.lock_recovered();
         let mut cancelled = Vec::with_capacity(map.len());
         for (path, flag) in map.iter() {
             flag.store(true, Ordering::SeqCst);
@@ -65,7 +66,7 @@ impl DrivePool {
 
     /// Initializes pool with a list of optical drive paths.
     pub fn init_drives(&self, drives: &[String]) {
-        let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.statuses.lock_recovered();
         for drive in drives {
             map.entry(drive.clone())
                 .or_insert_with(|| DriveStatusInfo::new(drive));
@@ -74,7 +75,7 @@ impl DrivePool {
 
     /// Retrieves status list for all drives, sorted by drive path.
     pub fn get_statuses(&self) -> Vec<DriveStatusInfo> {
-        let map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.statuses.lock_recovered();
         let mut list: Vec<DriveStatusInfo> = map.values().cloned().collect();
         list.sort_by(|a, b| a.drive.cmp(&b.drive));
         list
@@ -82,8 +83,7 @@ impl DrivePool {
 
     /// Retrieves status for a specific drive.
     pub fn get_drive_status(&self, drive: &str) -> Option<DriveStatusInfo> {
-        let map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(drive).cloned()
+        self.statuses.lock_recovered().get(drive).cloned()
     }
 
     /// Updates status entry for a drive.
@@ -91,7 +91,7 @@ impl DrivePool {
     where
         F: FnOnce(&mut DriveStatusInfo),
     {
-        let mut map = self.statuses.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.statuses.lock_recovered();
         let entry = map
             .entry(drive.to_string())
             .or_insert_with(|| DriveStatusInfo::new(drive));
@@ -100,7 +100,7 @@ impl DrivePool {
 
     /// Registers a drive as actively ripping and returns its atomic cancel flag handle.
     pub fn register(&self, drive_path: &Path) -> Arc<AtomicBool> {
-        let mut map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.active_drives.lock_recovered();
         let flag = Arc::new(AtomicBool::new(false));
         map.insert(drive_path.to_path_buf(), flag.clone());
         flag
@@ -108,7 +108,7 @@ impl DrivePool {
 
     /// Signals cancellation for an ongoing rip on a specific drive.
     pub fn cancel(&self, drive_path: &Path) -> bool {
-        let map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.active_drives.lock_recovered();
         if let Some(flag) = map.get(drive_path) {
             flag.store(true, Ordering::SeqCst);
             true
@@ -119,22 +119,17 @@ impl DrivePool {
 
     /// Signals cancellation across all currently running rip operations.
     pub fn cancel_all(&self) {
-        let map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
-        for flag in map.values() {
-            flag.store(true, Ordering::SeqCst);
-        }
+        let _ = self.cancel_all_and_list();
     }
 
     /// Deregisters a drive when its job completes or errors.
     pub fn unregister(&self, drive_path: &Path) {
-        let mut map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(drive_path);
+        self.active_drives.lock_recovered().remove(drive_path);
     }
 
     /// Checks if a drive is actively ripping.
     pub fn is_active(&self, drive_path: &Path) -> bool {
-        let map = self.active_drives.lock().unwrap_or_else(|e| e.into_inner());
-        map.contains_key(drive_path)
+        self.active_drives.lock_recovered().contains_key(drive_path)
     }
 }
 

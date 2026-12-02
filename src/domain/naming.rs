@@ -79,12 +79,7 @@ pub fn is_named_tv_custom(path: &Path, custom_name: &str) -> bool {
 
 /// Formats a sanitized film/show folder name, appending `(Year)` if provided.
 pub fn format_title_folder_name(name: &str, year: Option<u32>) -> String {
-    let clean_name = sanitize_filename(name);
-    if let Some(y) = year {
-        format!("{} ({})", clean_name, y)
-    } else {
-        clean_name
-    }
+    format_media_stem(Some(name), year, "")
 }
 
 /// Formats a TV season and episode number into a standardized episode code string (e.g. `"S01E05"`).
@@ -248,6 +243,57 @@ pub fn resolve_tv_root(out_dir: &str) -> PathBuf {
     resolve_tv_root_custom(out_dir, "TV")
 }
 
+/// Resolves the destination directory for TV series episodes using a custom TV subfolder name.
+pub fn resolve_tv_batch_destination_dir_custom(
+    output_dir: &Path,
+    series_title: &str,
+    season_number: u32,
+    series_year: Option<u32>,
+    tv_dir: &str,
+) -> PathBuf {
+    let clean_show = sanitize_filename(series_title);
+    let effective_show = if clean_show.is_empty() {
+        "TV Show".to_string()
+    } else {
+        clean_show
+    };
+    let show_folder = format_title_folder_name(&effective_show, series_year);
+    let season_folder = format!("Season {:02}", season_number);
+
+    let trimmed = output_dir.as_os_str().to_string_lossy();
+    let trimmed_str = trimmed.trim_end_matches(['/', '\\']);
+    let path = Path::new(trimmed_str);
+
+    if let Some(file_name) = path.file_name().and_then(|s| s.to_str()) {
+        if file_name.eq_ignore_ascii_case(&season_folder)
+            || (file_name.to_ascii_lowercase().starts_with("season")
+                && file_name.trim_start_matches(|c: char| !c.is_ascii_digit())
+                    == format!("{}", season_number))
+        {
+            return path.to_path_buf();
+        }
+
+        if file_name.eq_ignore_ascii_case(&show_folder)
+            || file_name.eq_ignore_ascii_case(&effective_show)
+        {
+            return path.join(&season_folder);
+        }
+    }
+
+    let tv_root = resolve_tv_root_custom(trimmed_str, tv_dir);
+    tv_root.join(show_folder).join(season_folder)
+}
+
+/// Resolves the destination directory for TV series episodes using standard `"TV"` default.
+pub fn resolve_tv_batch_destination_dir(
+    output_dir: &Path,
+    series_title: &str,
+    season_number: u32,
+    series_year: Option<u32>,
+) -> PathBuf {
+    resolve_tv_batch_destination_dir_custom(output_dir, series_title, season_number, series_year, "TV")
+}
+
 /// Resolves a movie output path purely from [`OutputNamingSpec`], title, and optional release year.
 /// Always places film rips into the configured films subfolder of the base directory:
 /// `<base_folder>/<films_dir>/<Title (Year)>/<Title (Year)>.<ext>`.
@@ -256,24 +302,13 @@ pub fn resolve_movie_output_path(
     title: Option<&str>,
     year: Option<u32>,
 ) -> PathBuf {
-    if let Some(ref explicit) = spec.explicit_output
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit.trim());
+    if let Some(explicit) = spec.explicit_output_path() {
+        return explicit;
     }
     let ext = resolve_container_extension(spec);
     let stem = format_media_stem(title, year, "DVD_Rip");
-    let films_dir = if spec.films_dir.trim().is_empty() {
-        "Films"
-    } else {
-        &spec.films_dir
-    };
-    let tv_dir = if spec.tv_dir.trim().is_empty() {
-        "TV"
-    } else {
-        &spec.tv_dir
-    };
-    let films_root = resolve_films_root_with_tv(&spec.out_dir, films_dir, tv_dir);
+    let films_root =
+        resolve_films_root_with_tv(&spec.out_dir, spec.effective_films_dir(), spec.effective_tv_dir());
     films_root.join(&stem).join(format!("{}.{}", stem, ext))
 }
 
@@ -287,40 +322,197 @@ pub fn resolve_tv_episode_output_path(
     episode: u32,
     ep_title: Option<&str>,
 ) -> PathBuf {
-    if let Some(ref explicit) = spec.explicit_output
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit.trim());
+    if let Some(explicit) = spec.explicit_output_path() {
+        return explicit;
     }
     let ext = resolve_container_extension(spec);
-    let tv_dir = if spec.tv_dir.trim().is_empty() {
-        "TV"
-    } else {
-        &spec.tv_dir
-    };
-    let films_dir = if spec.films_dir.trim().is_empty() {
-        "Films"
-    } else {
-        &spec.films_dir
-    };
-    let tv_root = resolve_tv_root_with_films(&spec.out_dir, tv_dir, films_dir);
+    let tv_root =
+        resolve_tv_root_with_films(&spec.out_dir, spec.effective_tv_dir(), spec.effective_films_dir());
     let show_stem = format_media_stem(Some(show_name), year, "TV_Show");
     let season_folder = format!("Season {:02}", season);
-    let ep_clean_name = match ep_title {
-        Some(t) if !t.trim().is_empty() => format!(
-            "{} - S{:02}E{:02} - {}.{}",
-            show_name,
-            season,
-            episode,
-            sanitize_filename(t.trim()),
-            ext
-        ),
-        _ => format!("{} - S{:02}E{:02}.{}", show_name, season, episode, ext),
-    };
-    tv_root
-        .join(show_stem)
-        .join(season_folder)
-        .join(ep_clean_name)
+    let ep_file = format!(
+        "{}.{}",
+        format_episode_name_with_title(show_name, season, episode, ep_title),
+        ext
+    );
+    tv_root.join(show_stem).join(season_folder).join(ep_file)
+}
+
+/// Structured components parsed from an optical disc volume label.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedLabelInfo {
+    pub clean_title: String,
+    pub season: Option<u32>,
+    pub disc: Option<u32>,
+}
+
+fn parse_prefixed_number(word: &str, prefixes: &[&str]) -> Option<u32> {
+    for prefix in prefixes {
+        if let Some(rest) = word.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && let Ok(num) = rest.parse::<u32>()
+        {
+            return Some(num);
+        }
+    }
+    None
+}
+
+/// Parses volume labels (e.g. `FAMILY_GUY_S9_D1` or `DOCTOR_WHO_S1_D3`) to extract clean show title, season #, and disc #.
+pub fn parse_season_disc_from_label(label: &str) -> ParsedLabelInfo {
+    let lower = label.to_lowercase().replace(['_', '-'], " ");
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let mut season = None;
+    let mut disc = None;
+    let mut title_words = Vec::new();
+
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+
+        if (season.is_none() || disc.is_none()) && word.starts_with('s') && word.contains('d') {
+            let parts: Vec<&str> = word[1..].split('d').collect();
+            if parts.len() == 2
+                && let (Ok(s), Ok(d)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>())
+            {
+                season.get_or_insert(s);
+                disc.get_or_insert(d);
+                i += 1;
+                continue;
+            }
+        }
+
+        if season.is_none() {
+            if let Some(s) = parse_prefixed_number(word, &["season", "series", "s"]) {
+                season = Some(s);
+                i += 1;
+                continue;
+            } else if (word == "season" || word == "series" || word == "s")
+                && i + 1 < words.len()
+                && let Ok(s) = words[i + 1].parse::<u32>()
+            {
+                season = Some(s);
+                i += 2;
+                continue;
+            }
+        }
+
+        if disc.is_none() {
+            if let Some(d) = parse_prefixed_number(word, &["disc", "vol", "d"]) {
+                disc = Some(d);
+                i += 1;
+                continue;
+            } else if (word == "disc" || word == "vol" || word == "d")
+                && i + 1 < words.len()
+                && let Ok(d) = words[i + 1].parse::<u32>()
+            {
+                disc = Some(d);
+                i += 2;
+                continue;
+            }
+        }
+
+        title_words.push(word);
+        i += 1;
+    }
+
+    ParsedLabelInfo {
+        clean_title: title_words.join(" "),
+        season,
+        disc,
+    }
+}
+
+/// Extracts an optional season number (`1..100`) from a volume label or title string (e.g. `"S4"`, `"Season 4"`).
+pub fn extract_season_from_string(text: &str) -> Option<u32> {
+    let normalized = text.replace('.', " ");
+    parse_season_disc_from_label(&normalized)
+        .season
+        .filter(|&n| n > 0 && n < 100)
+}
+
+/// Cleans raw optical DVD volume labels (e.g. `"KILL_BILL_VOL1_D1"` -> `"Kill Bill Vol1"`).
+pub fn normalize_volume_label_title(label: &str) -> String {
+    let clean = label.replace(['_', '.'], " ");
+    let mut words: Vec<String> = Vec::new();
+    for w in clean.split_whitespace() {
+        let lower = w.to_ascii_lowercase();
+        if matches!(lower.as_str(), "dvd" | "video" | "disc")
+            || parse_prefixed_number(&lower, &["disc", "cd", "d", "season", "s"]).is_some()
+        {
+            continue;
+        }
+        if lower == "gameofthrones" {
+            words.extend(["Game", "of", "Thrones"].into_iter().map(str::to_string));
+            continue;
+        }
+        if lower == "breakingbad" {
+            words.extend(["Breaking", "Bad"].into_iter().map(str::to_string));
+            continue;
+        }
+        let mut chars = w.chars();
+        if let Some(first) = chars.next() {
+            words.push(format!(
+                "{}{}",
+                first.to_uppercase(),
+                chars.as_str().to_lowercase()
+            ));
+        }
+    }
+    if words.is_empty() {
+        label.to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Applies optional `"PATTERN:REPLACEMENT"` substitution before volume label normalization.
+pub fn normalize_volume_label_title_with_regex(label: &str, regex_pattern: Option<&str>) -> String {
+    let mut working = label.to_string();
+    if let Some(pat) = regex_pattern
+        && let Some((target, replacement)) = pat.split_once(':')
+    {
+        working = working.replace(target, replacement);
+    }
+    normalize_volume_label_title(&working)
+}
+
+/// Formats floating-point duration seconds into `HH:MM:SS` (e.g., `5432.0` -> `"01:30:32"`).
+pub fn format_duration_hhmmss(total_secs: f64) -> String {
+    let total = total_secs.max(0.0) as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    format!("{:02}:{:02}:{:02}", hours, mins, secs)
+}
+
+/// Formats duration seconds into `MM:SS` (e.g., `65` -> `"01:05"`, `3665` -> `"61:05"`).
+pub fn format_mm_ss(total_secs: u64) -> String {
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+}
+
+/// Formats floating-point duration seconds into rounded runtime minutes (e.g., `5400.0` -> `"90 mins"`).
+pub fn format_duration_minutes(total_secs: f64) -> String {
+    format!("{} mins", (total_secs.max(0.0) / 60.0).round() as u64)
+}
+
+/// Formats a standardized low disk space warning message.
+pub fn format_disk_space_warning(free_gb: f64, min_gb: u64) -> String {
+    format!(
+        "Low Disk Space Warning: {:.2} GB available (minimum {} GB required)",
+        free_gb, min_gb
+    )
+}
+
+/// Returns current local timestamp formatted as `"YYYY-MM-DD HH:MM:SS"`.
+pub fn now_timestamp_str() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Formats a log line with a timestamp and prefix tag.
+pub fn format_timestamped_log(prefix: &str, msg: &str) -> String {
+    format!("[{}] [{}] {}", now_timestamp_str(), prefix, msg)
 }
 
 #[cfg(test)]

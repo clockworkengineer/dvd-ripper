@@ -1,5 +1,3 @@
-#![allow(deprecated)]
-
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use dvd_ripper::domain::entities::disc::DvdTitleInfo;
 use dvd_ripper::domain::heuristics::cluster_detector::rank_best_title_from_slice;

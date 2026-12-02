@@ -1,11 +1,17 @@
+//! On-disk disc fingerprint and media metadata cache for instant recognition.
+
 use crate::domain::entities::media::FilmMetadata;
+use crate::domain::ports::metadata::DiscFingerprintRepository;
+use crate::infrastructure::storage::fs_util::{
+    ensure_parent_dir, get_app_file_path, load_json_file, save_json_file,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-/**
- * @file cache.rs
- * @brief On-disk disc fingerprint and media metadata caching for instant recognition.
- */
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// Sentinel fingerprint hash for unknown/unreadable discs that must never be cached.
+const UNKNOWN_DISC_SENTINEL: &str = "disc_08c643c98b44bb79";
 
 /// On-disk cache entry mapping a disc volume fingerprint to verified media metadata and ripping settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -19,26 +25,7 @@ pub struct CachedDiscEntry {
     pub cached_at: String,
 }
 
-impl CachedDiscEntry {
-    pub fn to_imdb_metadata(&self) -> crate::imdb::FilmMetadata {
-        crate::imdb::FilmMetadata {
-            title: self.metadata.title.clone(),
-            year: self.metadata.year,
-            runtime_secs: self.metadata.runtime_secs,
-            poster_url: self.metadata.poster_url.clone(),
-            plot: self.metadata.plot.clone(),
-            genre: self.metadata.genre.clone(),
-            director: self.metadata.director.clone(),
-            actors: self.metadata.actors.clone(),
-            rating: self.metadata.rating.clone(),
-            is_series: self.is_tv,
-            total_seasons: self.metadata.total_seasons,
-            poster_bytes: self.metadata.poster_bytes.clone(),
-        }
-    }
-}
-
-/// On-disk cache mapping disc volume fingerprints to verified FilmMetadata records and settings.
+/// On-disk cache mapping disc volume fingerprints to verified [`FilmMetadata`] records.
 #[derive(Debug, Default, Clone)]
 pub struct DiskFingerprintCache;
 
@@ -47,53 +34,45 @@ impl DiskFingerprintCache {
         Self
     }
 
-    /// Resolves the absolute path to the persistent disc cache file.
+    /// Resolves the absolute path to the persistent disc cache file (`disc_cache.json`).
     pub fn cache_file_path() -> PathBuf {
-        let path = crate::utils::get_app_file_path("disc_cache.json");
-        let _ = crate::utils::ensure_parent_dir(&path);
+        let path = get_app_file_path("disc_cache.json");
+        let _ = ensure_parent_dir(&path);
         path
     }
 
-    /// Looks up verified FilmMetadata for a given disc fingerprint.
+    fn is_ignored_fingerprint(fp: &str) -> bool {
+        fp.is_empty() || fp == UNKNOWN_DISC_SENTINEL
+    }
+
+    /// Looks up verified [`FilmMetadata`] for a given disc fingerprint.
     pub fn lookup(&self, fingerprint: &str) -> Option<FilmMetadata> {
         self.lookup_entry(fingerprint).map(|e| e.metadata)
     }
 
-    /// Looks up full CachedDiscEntry including title number and TV series settings.
+    /// Looks up full [`CachedDiscEntry`] including title number and TV series settings.
     pub fn lookup_entry(&self, fingerprint: &str) -> Option<CachedDiscEntry> {
-        if fingerprint.is_empty() || fingerprint == "disc_08c643c98b44bb79" {
+        if Self::is_ignored_fingerprint(fingerprint) {
             return None;
         }
         let path = Self::cache_file_path();
-        if let Some(map) = crate::utils::load_json_file::<
-            std::collections::HashMap<String, CachedDiscEntry>,
-        >(&path)
+        if let Some(map) = load_json_file::<HashMap<String, CachedDiscEntry>>(&path)
             && let Some(entry) = map.get(fingerprint)
         {
             return Some(entry.clone());
         }
 
-        // Fallback to legacy fingerprints.json if present
-        if let Some(m) = crate::imdb::lookup_fingerprint_cache(fingerprint) {
+        // One-way legacy migration read from `fingerprints.json` if present
+        let legacy_path = get_app_file_path("fingerprints.json");
+        if let Some(legacy_map) = load_json_file::<HashMap<String, FilmMetadata>>(&legacy_path)
+            && let Some(meta) = legacy_map.get(fingerprint)
+        {
             return Some(CachedDiscEntry {
                 fingerprint: fingerprint.to_string(),
                 volume_label: None,
-                metadata: FilmMetadata {
-                    title: m.title,
-                    year: m.year,
-                    runtime_secs: m.runtime_secs,
-                    poster_url: m.poster_url,
-                    plot: m.plot,
-                    genre: m.genre,
-                    director: m.director,
-                    actors: m.actors,
-                    rating: m.rating,
-                    is_series: m.is_series,
-                    total_seasons: m.total_seasons,
-                    poster_bytes: m.poster_bytes,
-                },
+                is_tv: meta.is_series,
+                metadata: meta.clone(),
                 title_number: None,
-                is_tv: m.is_series,
                 season: None,
                 cached_at: chrono::Local::now().to_rfc3339(),
             });
@@ -116,49 +95,29 @@ impl DiskFingerprintCache {
         self.save_entry(&entry)
     }
 
-    /// Saves full CachedDiscEntry to persistent cache file.
+    /// Saves full [`CachedDiscEntry`] to `disc_cache.json`.
     pub fn save_entry(&self, entry: &CachedDiscEntry) -> Result<()> {
-        if entry.fingerprint.is_empty() || entry.fingerprint == "disc_08c643c98b44bb79" {
+        if Self::is_ignored_fingerprint(&entry.fingerprint) {
             return Ok(());
         }
         let path = Self::cache_file_path();
-        let mut map: std::collections::HashMap<String, CachedDiscEntry> =
-            crate::utils::load_json_file(&path).unwrap_or_default();
+        let mut map: HashMap<String, CachedDiscEntry> =
+            load_json_file(&path).unwrap_or_default();
         map.insert(entry.fingerprint.clone(), entry.clone());
-        crate::utils::save_json_file(&path, &map)?;
-
-        // Also mirror to legacy cache so existing callers of lookup_fingerprint_cache work
-        let legacy_meta = crate::imdb::FilmMetadata {
-            title: entry.metadata.title.clone(),
-            year: entry.metadata.year,
-            runtime_secs: entry.metadata.runtime_secs,
-            poster_url: entry.metadata.poster_url.clone(),
-            plot: entry.metadata.plot.clone(),
-            genre: entry.metadata.genre.clone(),
-            director: entry.metadata.director.clone(),
-            actors: entry.metadata.actors.clone(),
-            rating: entry.metadata.rating.clone(),
-            is_series: entry.is_tv,
-            total_seasons: entry.metadata.total_seasons,
-            poster_bytes: entry.metadata.poster_bytes.clone(),
-        };
-        crate::imdb::save_fingerprint_cache(&entry.fingerprint, &legacy_meta);
-
-        Ok(())
+        save_json_file(&path, &map)
     }
 
     /// Lists all cached disc entries sorted by most recently updated first.
     pub fn list_all_entries(&self) -> Vec<CachedDiscEntry> {
         let path = Self::cache_file_path();
-        let map: std::collections::HashMap<String, CachedDiscEntry> =
-            crate::utils::load_json_file(&path).unwrap_or_default();
+        let map: HashMap<String, CachedDiscEntry> = load_json_file(&path).unwrap_or_default();
         let mut entries: Vec<_> = map.into_values().collect();
         entries.sort_by(|a, b| b.cached_at.cmp(&a.cached_at));
         entries
     }
 }
 
-impl crate::domain::ports::metadata::DiscFingerprintRepository for DiskFingerprintCache {
+impl DiscFingerprintRepository for DiskFingerprintCache {
     fn lookup_fingerprint(&self, fingerprint: &str) -> Option<FilmMetadata> {
         self.lookup(fingerprint)
     }
@@ -173,8 +132,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_disc_fingerprint_cache_roundtrip() {
+    fn test_disc_fingerprint_cache_roundtrip_and_sentinel_guard() {
         let cache = DiskFingerprintCache::new();
+        assert!(cache.lookup_entry("").is_none());
+        assert!(cache.lookup_entry(UNKNOWN_DISC_SENTINEL).is_none());
+        assert!(cache.save("", &FilmMetadata::default()).is_ok());
+        assert!(cache.save(UNKNOWN_DISC_SENTINEL, &FilmMetadata::default()).is_ok());
+
         let dummy_fp = "disc_test_fingerprint_12345";
         let entry = CachedDiscEntry {
             fingerprint: dummy_fp.to_string(),
@@ -192,49 +156,11 @@ mod tests {
             cached_at: chrono::Local::now().to_rfc3339(),
         };
 
-        assert!(cache.save_entry(&entry).is_ok());
-
-        let loaded = cache.lookup_entry(dummy_fp);
-        assert!(loaded.is_some());
-        let loaded = loaded.unwrap();
+        cache.save_entry(&entry).unwrap();
+        let loaded = cache.lookup_entry(dummy_fp).unwrap();
         assert_eq!(loaded.metadata.title, "Aliens");
         assert_eq!(loaded.metadata.year, Some(1986));
         assert_eq!(loaded.title_number, Some(1));
         assert_eq!(loaded.volume_label.as_deref(), Some("ALIENS_SE"));
-    }
-
-    #[test]
-    fn test_cached_entry_conversion_and_sentinel_guard() {
-        let cache = DiskFingerprintCache::new();
-
-        // Empty and UNKNOWN-label sentinel hashes are intentionally ignored
-        assert!(cache.lookup_entry("").is_none());
-        assert!(cache.lookup_entry("disc_08c643c98b44bb79").is_none());
-        assert!(cache.save("", &FilmMetadata::default()).is_ok());
-        assert!(
-            cache
-                .save("disc_08c643c98b44bb79", &FilmMetadata::default())
-                .is_ok()
-        );
-
-        let entry = CachedDiscEntry {
-            fingerprint: "disc_custom_tv".to_string(),
-            volume_label: Some("FIREFLY_D1".to_string()),
-            metadata: FilmMetadata {
-                title: "Firefly".to_string(),
-                year: Some(2002),
-                total_seasons: Some(1),
-                ..Default::default()
-            },
-            title_number: Some(2),
-            is_tv: true,
-            season: Some(1),
-            cached_at: "2026-01-01T00:00:00Z".to_string(),
-        };
-        let legacy = entry.to_imdb_metadata();
-        assert_eq!(legacy.title, "Firefly");
-        assert_eq!(legacy.year, Some(2002));
-        assert!(legacy.is_series);
-        assert_eq!(legacy.total_seasons, Some(1));
     }
 }

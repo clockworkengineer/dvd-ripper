@@ -14,21 +14,7 @@ use std::sync::{Arc, RwLock};
 /// descriptor bytes and IFO file headers.
 #[must_use]
 pub fn compute_optical_rosetta_hash(pvd_data: &[u8], ifo_header: &[u8]) -> String {
-    // 128-bit FNV-1a hash implementation
-    let mut h0: u64 = 0x6a09e667f3bcc908;
-    let mut h1: u64 = 0xbb67ae8584caa73b;
-
-    for (i, &byte) in pvd_data.iter().chain(ifo_header.iter()).enumerate() {
-        if i % 2 == 0 {
-            h0 ^= byte as u64;
-            h0 = h0.wrapping_mul(0x100000001b3);
-        } else {
-            h1 ^= byte as u64;
-            h1 = h1.wrapping_mul(0x100000001b3);
-        }
-    }
-
-    format!("{:016x}{:016x}", h0, h1)
+    crate::infrastructure::storage::hash::fnv1a_128_interleaved_hex(pvd_data, ifo_header)
 }
 
 /// Persistent and embedded implementation of [`RosettaStoneRegistry`].
@@ -149,25 +135,20 @@ impl LocalRosettaRegistry {
     }
 
     fn load_from_disk(&self, path: &Path) {
-        if path.exists()
-            && let Ok(data) = std::fs::read_to_string(path)
-            && let Ok(saved) = serde_json::from_str::<HashMap<String, RosettaDiscEntry>>(&data)
+        if let Some(saved) =
+            crate::infrastructure::storage::load_json_file::<HashMap<String, RosettaDiscEntry>>(
+                path,
+            )
         {
             let mut map = self.entries.write().unwrap();
-            for (k, v) in saved {
-                map.insert(k, v);
-            }
+            map.extend(saved);
         }
     }
 
     fn save_to_disk(&self) -> Result<()> {
         if let Some(ref path) = self.storage_path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
             let map = self.entries.read().unwrap();
-            let json = serde_json::to_string_pretty(&*map)?;
-            std::fs::write(path, json)?;
+            crate::infrastructure::storage::save_json_file(path, &*map)?;
         }
         Ok(())
     }

@@ -3,17 +3,17 @@
 //! Executes `makemkvcon` in robot mode (`-r --progress=-same`) for lossless `.mkv` remuxing
 //! with hardware-level optical decryption (AACS, BD+, CSS, structural obfuscation).
 
-use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 
-use crate::domain::entities::disc::DvdTitleInfo;
+use crate::domain::entities::disc::{DvdSource, DvdTitleInfo};
 use crate::domain::ports::transcoder::{ProgressObserver, TranscodeJob, Transcoder};
-use crate::infrastructure::ffmpeg::ChildGuard;
+use crate::infrastructure::engines::process::{OutputPipe, run_supervised_process_lines};
+use crate::infrastructure::storage::{ensure_parent_dir, has_extension_ci};
 
 /// Transcoder implementation powered by MakeMKV's `makemkvcon`.
 pub struct MakeMkvTranscoder {
@@ -98,29 +98,35 @@ impl MakeMkvTranscoder {
         None
     }
 
+    /// Returns true if `trimmed` already carries an explicit MakeMKV source URI prefix.
+    fn is_makemkv_uri(trimmed: &str) -> bool {
+        trimmed.starts_with("disc:")
+            || trimmed.starts_with("dev:")
+            || trimmed.starts_with("file:")
+            || trimmed.starts_with("iso:")
+    }
+
     /// Formats the source DVD/disc path for MakeMKV syntax:
     /// `iso:<path>`, `file:<path>`, `dev:<path>`, or `disc:0`.
     pub fn format_source_arg(source_dvd: &Path) -> String {
         let src_str = source_dvd.to_string_lossy();
-        let trimmed_src = src_str.trim();
-        if trimmed_src.ends_with(".iso") || trimmed_src.ends_with(".ISO") {
-            format!("iso:{}", trimmed_src)
-        } else if trimmed_src.contains("VIDEO_TS") || trimmed_src.contains("video_ts") {
-            format!("file:{}", trimmed_src)
-        } else {
-            let clean = trimmed_src.trim_end_matches('\\').trim_end_matches('/');
-            if (clean.len() == 2 && clean.ends_with(':')) || clean.starts_with("/dev/") {
-                format!("dev:{}", clean)
-            } else if clean.starts_with("disc:")
-                || clean.starts_with("dev:")
-                || clean.starts_with("file:")
-                || clean.starts_with("iso:")
-            {
-                clean.to_string()
-            } else if Path::new(clean).is_dir() {
-                format!("file:{}", clean)
-            } else {
-                "disc:0".to_string()
+        let trimmed = src_str.trim();
+        let clean = trimmed.trim_end_matches(['\\', '/']);
+        if Self::is_makemkv_uri(clean) {
+            return clean.to_string();
+        }
+        match DvdSource::parse(trimmed) {
+            DvdSource::IsoImage(_) => format!("iso:{}", trimmed),
+            DvdSource::DriveLetter(ch) => format!("dev:{}:", ch),
+            DvdSource::Device(_) => format!("dev:{}", clean),
+            DvdSource::Directory(_) => {
+                if trimmed.contains("VIDEO_TS") || trimmed.contains("video_ts") {
+                    format!("file:{}", trimmed)
+                } else if Path::new(clean).is_dir() {
+                    format!("file:{}", clean)
+                } else {
+                    "disc:0".to_string()
+                }
             }
         }
     }
@@ -175,7 +181,7 @@ impl MakeMkvTranscoder {
             let entry = raw_titles.entry(title_idx).or_default();
             match attr_id {
                 9 => {
-                    if let Some(secs) = crate::utils::parse_duration(val) {
+                    if let Some(secs) = crate::infrastructure::ffmpeg::parse_duration(val) {
                         entry.duration_secs = Some(secs);
                     }
                 }
@@ -227,11 +233,7 @@ impl MakeMkvTranscoder {
     ) -> Result<Vec<DvdTitleInfo>> {
         let src_str = source_dvd.to_string_lossy();
         let trimmed = src_str.trim();
-        let is_makemkv_uri = trimmed.starts_with("disc:")
-            || trimmed.starts_with("dev:")
-            || trimmed.starts_with("file:")
-            || trimmed.starts_with("iso:");
-        if !is_makemkv_uri && !source_dvd.exists() {
+        if !Self::is_makemkv_uri(trimmed) && !source_dvd.exists() {
             return Err(anyhow!(
                 "Optical source path does not exist: {}",
                 source_dvd.display()
@@ -242,40 +244,24 @@ impl MakeMkvTranscoder {
         let src_arg = Self::format_source_arg(source_dvd);
 
         let mut cmd = Command::new(&resolved_path);
-        crate::utils::configure_silent_command(&mut cmd);
+        crate::infrastructure::system::configure_silent_command(&mut cmd);
         cmd.arg("-r")
             .arg("--messages=-stdout")
             .arg("--progress=-stdout")
             .arg("info")
             .arg(&src_arg);
 
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::null());
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn makemkvcon at '{}'", resolved_path))?;
-
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture makemkvcon stdout"))?;
-        let reader = BufReader::new(stdout);
-
         let mut output_lines = Vec::new();
-        for line_res in reader.lines() {
-            if let Some(flag) = cancel_flag
-                && flag.load(Ordering::SeqCst)
-            {
-                let _ = child.kill();
-                break;
-            }
-            if let Ok(line) = line_res {
-                output_lines.push(line);
-            }
-        }
-        let _ = child.wait();
+        run_supervised_process_lines(
+            cmd,
+            "makemkvcon",
+            &resolved_path,
+            OutputPipe::Stdout,
+            None,
+            cancel_flag,
+            false,
+            |line| output_lines.push(line.to_string()),
+        )?;
 
         Ok(Self::parse_makemkv_info_lines(&output_lines))
     }
@@ -302,9 +288,7 @@ impl Transcoder for MakeMkvTranscoder {
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
         let out_dir = job.output_path.parent().unwrap_or(Path::new("."));
-        if !out_dir.exists() {
-            std::fs::create_dir_all(out_dir)?;
-        }
+        ensure_parent_dir(job.output_path)?;
 
         // Snapshot existing .mkv files in out_dir before running MakeMKV
         let existing_mkvs: std::collections::HashSet<std::path::PathBuf> =
@@ -314,18 +298,12 @@ impl Transcoder for MakeMkvTranscoder {
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("mkv"))
-                            .unwrap_or(false)
-                })
+                .filter(|p| p.is_file() && has_extension_ci(p, "mkv"))
                 .collect();
 
         // makemkvcon mkv disc:<id> or dev:<dev> or file:<path> <title_index> <dest_dir>
         let mut cmd = Command::new(&self.makemkv_path);
-        crate::utils::configure_silent_command(&mut cmd);
+        crate::infrastructure::system::configure_silent_command(&mut cmd);
 
         cmd.arg("-r")
             .arg("--messages=-stdout")
@@ -352,25 +330,6 @@ impl Transcoder for MakeMkvTranscoder {
             ));
         }
 
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::null());
-
-        let raw_child = cmd.spawn().with_context(|| {
-            format!(
-                "Failed to spawn makemkvcon ('{}'). Ensure MakeMKV is installed.",
-                self.makemkv_path
-            )
-        })?;
-        let mut child = ChildGuard::new(raw_child);
-
-        let stdout = child
-            .as_mut()
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture makemkvcon stdout"))?;
-        let reader = BufReader::new(stdout);
-
         let mut current_phase = "Initializing MakeMKV...".to_string();
         let mut is_saving = false;
         let mut max_saving_pct: f64 = 0.0;
@@ -379,17 +338,16 @@ impl Transcoder for MakeMkvTranscoder {
             obs.on_progress(0.0, "N/A", &current_phase);
         }
 
-        for line_res in reader.lines() {
-            if let Some(ref flag) = cancel_flag
-                && flag.load(Ordering::SeqCst)
-            {
-                let _ = child.as_mut().kill();
-                let _ = child.as_mut().wait();
-                return Err(anyhow!("MakeMKV operation cancelled by user."));
-            }
-
-            if let Ok(line) = line_res {
-                if let Some(phase) = Self::parse_operation_title(&line) {
+        run_supervised_process_lines(
+            cmd,
+            "makemkvcon",
+            &self.makemkv_path,
+            OutputPipe::Stdout,
+            None,
+            cancel_flag.as_deref(),
+            true,
+            |line| {
+                if let Some(phase) = Self::parse_operation_title(line) {
                     if phase.to_lowercase().contains("saving") {
                         is_saving = true;
                     }
@@ -415,7 +373,7 @@ impl Transcoder for MakeMkvTranscoder {
                     }
                 }
 
-                if let Some(pct) = Self::parse_progress_line(&line) {
+                if let Some(pct) = Self::parse_progress_line(line) {
                     if is_saving {
                         max_saving_pct = max_saving_pct.max(pct);
                         if let Some(obs) = observer {
@@ -427,31 +385,12 @@ impl Transcoder for MakeMkvTranscoder {
                 {
                     obs.on_log(&format!("[MakeMKV] {}", line));
                 }
-            }
-        }
-
-        let status = child
-            .as_mut()
-            .wait()
-            .context("Failed to wait on makemkvcon process")?;
-        child.disarm();
-
-        if !status.success() {
-            return Err(anyhow!(
-                "makemkvcon exited with non-zero code: {:?}",
-                status.code()
-            ));
-        }
+            },
+        )?;
 
         // MakeMKV outputs title00.mkv, title_t00.mkv, or <DISCLABEL>_t00.mkv into out_dir.
         // Identify newly created .mkv and rename to match job.output_path if specified.
-        let dest = if job
-            .output_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("mkv"))
-            .unwrap_or(false)
-        {
+        let dest = if has_extension_ci(job.output_path, "mkv") {
             job.output_path.to_path_buf()
         } else {
             job.output_path.with_extension("mkv")
@@ -463,10 +402,7 @@ impl Transcoder for MakeMkvTranscoder {
                 .map(|e| e.path())
                 .filter(|p| {
                     p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("mkv"))
-                            .unwrap_or(false)
+                        && has_extension_ci(p, "mkv")
                         && p != &dest
                         && p != job.output_path
                         && (!existing_mkvs.contains(p)
@@ -486,11 +422,7 @@ impl Transcoder for MakeMkvTranscoder {
                     for entry in fallback_entries.flatten() {
                         let path = entry.path();
                         if path.is_file()
-                            && path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|e| e.eq_ignore_ascii_case("mkv"))
-                                .unwrap_or(false)
+                            && has_extension_ci(&path, "mkv")
                             && path != dest
                             && path != job.output_path
                             && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
@@ -513,10 +445,6 @@ impl Transcoder for MakeMkvTranscoder {
                 // Clean up any stale partial mp4 / temporary file from previous failed attempts
                 if job.output_path.exists() && job.output_path != dest {
                     let _ = std::fs::remove_file(job.output_path);
-                }
-                let tmp_vob = job.output_path.with_extension("native_cells.tmp.vob");
-                if tmp_vob.exists() {
-                    let _ = std::fs::remove_file(&tmp_vob);
                 }
 
                 if let Err(e) = std::fs::rename(&target, &dest) {
