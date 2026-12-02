@@ -173,3 +173,110 @@ pub enum ProgressEvent {
     Success(PathBuf),
     Error(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rip_record_new_and_with_details() {
+        let basic = RipRecord::new("Aliens", "Movie", "/out/Aliens.mkv", "Completed");
+        assert_eq!(basic.title, "Aliens");
+        assert_eq!(basic.media_type, "Movie");
+        assert_eq!(basic.output_path, "/out/Aliens.mkv");
+        assert_eq!(basic.status, "Completed");
+        assert!(!basic.timestamp.is_empty());
+        assert!(basic.disc_label.is_none());
+        assert!(basic.year.is_none());
+        assert!(basic.subtitles_enabled.is_none());
+
+        let detailed = RipRecord::with_details(
+            "Blade Runner",
+            "Movie",
+            "/out/Blade Runner (1982).mkv",
+            "Completed",
+            Some("BLADE_RUNNER".to_string()),
+            Some(1982),
+            Some(7020.0),
+            Some(4_500_000_000),
+            Some("h265".to_string()),
+            Some("eng".to_string()),
+            Some(true),
+        );
+        assert_eq!(detailed.disc_label.as_deref(), Some("BLADE_RUNNER"));
+        assert_eq!(detailed.year, Some(1982));
+        assert_eq!(detailed.duration_secs, Some(7020.0));
+        assert_eq!(detailed.file_size_bytes, Some(4_500_000_000));
+        assert_eq!(detailed.video_codec.as_deref(), Some("h265"));
+        assert_eq!(detailed.audio_lang.as_deref(), Some("eng"));
+        assert_eq!(detailed.subtitles_enabled, Some(true));
+    }
+
+    #[test]
+    fn test_rip_record_serde_alias_and_skip_none() {
+        let basic = RipRecord::new("Inception", "Movie", "/out/Inception.mp4", "Completed");
+        let json = serde_json::to_string(&basic).unwrap();
+        assert!(!json.contains("disc_label"));
+        assert!(!json.contains("video_codec"));
+
+        let legacy_json = r#"{
+            "title_name": "Legacy Movie",
+            "media_type": "Movie",
+            "output_path": "/out/legacy.mp4",
+            "timestamp": "2025-01-01 12:00:00",
+            "status": "Success"
+        }"#;
+        let parsed: RipRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.title, "Legacy Movie");
+        assert_eq!(parsed.status, "Success");
+        assert!(parsed.year.is_none());
+    }
+
+    #[test]
+    fn test_job_status_progress_item_and_boxset_serde() {
+        let status = JobStatus::Failed("IO error".to_string());
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<JobStatus>(&status_json).unwrap(),
+            status
+        );
+
+        let progress = RipProgress {
+            percent: 42.5,
+            fps: "58.2".to_string(),
+            speed: "1.94x".to_string(),
+            eta_secs: Some(120),
+        };
+        let progress_json = serde_json::to_string(&progress).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RipProgress>(&progress_json).unwrap(),
+            progress
+        );
+
+        let minimal_job_json = r#"{
+            "id": "job_1",
+            "title": "Show",
+            "media_type": "TV",
+            "drive": "D:\\",
+            "status": "Queued",
+            "timestamp": "2026-01-01 00:00:00"
+        }"#;
+        let job: JobItem = serde_json::from_str(minimal_job_json).unwrap();
+        assert_eq!(job.progress, 0.0);
+        assert_eq!(job.priority, 0);
+        assert!(job.season.is_none());
+
+        let boxset = BoxSetRecord {
+            show_name: "Firefly".to_string(),
+            season: 1,
+            last_episode: 4,
+            total_discs_ripped: 1,
+            updated_at: "2026-01-01 00:00:00".to_string(),
+        };
+        let boxset_json = serde_json::to_string(&boxset).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BoxSetRecord>(&boxset_json).unwrap(),
+            boxset
+        );
+    }
+}

@@ -2312,4 +2312,107 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_window_bounds_sanitization_and_picker_start_dir() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        // Valid coordinates round cleanly (including negative secondary monitor)
+        assert_eq!(sanitize_window_pos(100.4, -200.6), Some([100.0, -201.0]));
+        assert_eq!(sanitize_window_pos(f32::NAN, 10.0), None);
+        assert_eq!(sanitize_window_pos(f32::INFINITY, 10.0), None);
+        assert_eq!(sanitize_window_pos(9000.0, 10.0), None);
+        assert_eq!(sanitize_window_pos(10.0, -5000.0), None);
+
+        // Window size respects min_dim and upper bounds
+        assert_eq!(
+            sanitize_window_size(1280.4, 720.6, 600.0),
+            Some([1280.0, 721.0])
+        );
+        assert_eq!(sanitize_window_size(400.0, 720.0, 600.0), None);
+        assert_eq!(sanitize_window_size(1280.0, f32::NAN, 600.0), None);
+        assert_eq!(sanitize_window_size(10000.0, 720.0, 600.0), None);
+
+        // Picker start dir resolves parent for files, self for dirs, None for missing
+        let dir = TestTempDir::new("gui_picker_start");
+        let file = dir.path().join("ffmpeg.exe");
+        std::fs::write(&file, b"stub").unwrap();
+        assert_eq!(resolve_picker_start_dir(dir.path()), Some(dir.path()));
+        assert_eq!(resolve_picker_start_dir(&file), Some(dir.path()));
+        assert_eq!(
+            resolve_picker_start_dir(&dir.path().join("does_not_exist.exe")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_disc_format_detected_coerces_incompatible_engine() {
+        let mut app = DvdRipperApp::default();
+        app.input_drive = "E:\\".to_string();
+        app.engine = "ffmpeg".to_string();
+
+        // Inserting an AACS-encrypted Blu-ray disables DVD-only FFmpeg and switches engine
+        let _ = app.event_tx.send(ProgressEvent::DiscFormatDetected {
+            format: crate::dvd::OpticalDiscFormat::BluRay,
+            volume_label: Some("DUNE_PART_TWO".to_string()),
+            drive_path: "E:\\".to_string(),
+            is_encrypted: true,
+        });
+        app.process_events();
+
+        assert_eq!(
+            app.detected_disc_format,
+            crate::dvd::OpticalDiscFormat::BluRay
+        );
+        assert!(app.disc_is_encrypted);
+        assert_ne!(app.engine, "ffmpeg");
+        assert!(crate::infrastructure::engines::is_engine_relevant_for_disc(
+            &app.engine,
+            crate::dvd::OpticalDiscFormat::BluRay,
+            true
+        ));
+
+        // Inserting an Audio CD coerces MakeMKV to a CD-compatible engine
+        app.engine = "makemkv".to_string();
+        let _ = app.event_tx.send(ProgressEvent::DiscFormatDetected {
+            format: crate::dvd::OpticalDiscFormat::AudioCd,
+            volume_label: None,
+            drive_path: "E:\\".to_string(),
+            is_encrypted: false,
+        });
+        app.process_events();
+        assert_eq!(
+            app.detected_disc_format,
+            crate::dvd::OpticalDiscFormat::AudioCd
+        );
+        assert!(crate::infrastructure::engines::is_engine_relevant_for_disc(
+            &app.engine,
+            crate::dvd::OpticalDiscFormat::AudioCd,
+            false
+        ));
+    }
+
+    #[test]
+    fn test_build_encoding_options_trims_and_preserves_fields() {
+        let mut app = DvdRipperApp::default();
+        app.codec = "hevc".to_string();
+        app.audio_lang = "  eng  ".to_string();
+        app.sub_lang = "   ".to_string();
+        app.audio_track_str = " 2 ".to_string();
+        app.webhook_url = "  https://hooks.example.com/rip  ".to_string();
+        app.deinterlace = true;
+        app.mkv = true;
+
+        let opts = app.build_encoding_options();
+        assert_eq!(opts.codec, "hevc");
+        assert_eq!(opts.audio_lang.as_deref(), Some("eng"));
+        assert_eq!(opts.sub_lang, None);
+        assert_eq!(opts.audio_track, Some(2));
+        assert_eq!(
+            opts.webhook_url.as_deref(),
+            Some("https://hooks.example.com/rip")
+        );
+        assert!(opts.deinterlace);
+        assert!(opts.mkv);
+    }
 }

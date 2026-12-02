@@ -807,4 +807,119 @@ mod tests {
         registry.register(Box::new(CustomDummyFactory));
         assert!(registry.find_factory("custom-mock").is_some());
     }
+
+    #[test]
+    fn test_build_transcoder_for_disc_explicit_and_dvd_auto() {
+        let registry = TranscoderRegistry::default();
+        let cfg = EngineConfig {
+            ffmpeg_bin: "ffmpeg".to_string(),
+            handbrake_bin: "nonexistent_hb_xyz".to_string(),
+            makemkv_bin: "nonexistent_mkv_xyz".to_string(),
+        };
+
+        // Explicit engine selection returns single canonical ID
+        let (_, names) = registry
+            .build_transcoder_for_disc(
+                "native-ifo",
+                OpticalDiscFormat::DvdVideo,
+                false,
+                &cfg,
+                TranscodeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(names, vec!["native"]);
+
+        // DVD auto mode always starts with ffmpeg + native_ifo
+        let (_, dvd_names) = registry
+            .build_transcoder_for_disc(
+                "auto",
+                OpticalDiscFormat::DvdVideo,
+                false,
+                &cfg,
+                TranscodeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(dvd_names, vec!["ffmpeg", "native_ifo"]);
+
+        // Blu-ray auto mode without MakeMKV/HandBrake returns a helpful error
+        let bd_err = registry
+            .build_transcoder_for_disc(
+                "auto",
+                OpticalDiscFormat::BluRay,
+                true,
+                &cfg,
+                TranscodeOptions::default(),
+            )
+            .err()
+            .expect("expected Blu-ray auto mode to fail when no BD engine is installed");
+        assert!(
+            bd_err
+                .to_string()
+                .contains("No Blu-ray compatible transcoder")
+        );
+    }
+
+    #[test]
+    fn test_build_transcoder_for_disc_bluray_auto_routing_with_mock_factories() {
+        use crate::domain::ports::testing::MockTranscoder;
+
+        struct StubFactory(&'static str);
+        impl TranscoderFactory for StubFactory {
+            fn engine_id(&self) -> &'static str {
+                self.0
+            }
+            fn is_available(&self, _cfg: &EngineConfig) -> bool {
+                true
+            }
+            fn create(
+                &self,
+                _cfg: &EngineConfig,
+                _opts: TranscodeOptions,
+            ) -> Result<Arc<dyn Transcoder>> {
+                Ok(Arc::new(MockTranscoder::new()))
+            }
+        }
+
+        let mut registry = TranscoderRegistry::new();
+        registry.register(Box::new(StubFactory("makemkv")));
+        registry.register(Box::new(StubFactory("makemkv+ffmpeg")));
+        registry.register(Box::new(StubFactory("handbrake")));
+
+        let cfg = EngineConfig::default();
+
+        // Encrypted Blu-ray, lossless (!transcode): makemkv only (handbrake skipped)
+        let opts_lossless = TranscodeOptions {
+            transcode: false,
+            ..Default::default()
+        };
+        let (_, enc_names) = registry
+            .build_transcoder_for_disc("auto", OpticalDiscFormat::BluRay, true, &cfg, opts_lossless)
+            .unwrap();
+        assert_eq!(enc_names, vec!["makemkv"]);
+
+        // Unencrypted Blu-ray, transcode enabled: makemkv+ffmpeg then handbrake
+        let opts_transcode = TranscodeOptions {
+            transcode: true,
+            ..Default::default()
+        };
+        let (_, plain_names) = registry
+            .build_transcoder_for_disc(
+                "auto",
+                OpticalDiscFormat::BluRay,
+                false,
+                &cfg,
+                opts_transcode,
+            )
+            .unwrap();
+        assert_eq!(plain_names, vec!["makemkv+ffmpeg", "handbrake"]);
+
+        // Empty registry error path
+        let empty = TranscoderRegistry::new();
+        assert!(!empty.is_available("ffmpeg", &cfg));
+        assert!(
+            empty
+                .create_transcoder("unknown", &cfg, TranscodeOptions::default())
+                .is_err()
+        );
+    }
 }

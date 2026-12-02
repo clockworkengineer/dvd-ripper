@@ -115,4 +115,60 @@ mod tests {
         let cmd2 = build_ffmpeg_command(&args, Path::new("D:\\"), Path::new("out.mp4"), 2);
         assert_eq!(cmd2.get_program(), "ffmpeg");
     }
+
+    fn collect_args(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn test_apply_standard_transcode_encoding_stream_copy_variants() {
+        // Combined copy when profile = archival and use_combined_stream_copy = true
+        let mut cmd = Command::new("ffmpeg");
+        let opts = TranscodeOptions {
+            profile: "archival".to_string(),
+            transcode: false,
+            ..Default::default()
+        };
+        apply_standard_transcode_encoding(&mut cmd, &opts, true);
+        assert_eq!(collect_args(&cmd), vec!["-c", "copy"]);
+
+        // Split copy when codec = "copy" and use_combined_stream_copy = false
+        let mut cmd_split = Command::new("ffmpeg");
+        let opts_copy = TranscodeOptions {
+            codec: "copy".to_string(),
+            transcode: true,
+            ..Default::default()
+        };
+        apply_standard_transcode_encoding(&mut cmd_split, &opts_copy, false);
+        assert_eq!(
+            collect_args(&cmd_split),
+            vec!["-c:v", "copy", "-c:a", "copy"]
+        );
+    }
+
+    #[test]
+    fn test_apply_standard_transcode_encoding_software_crf_and_loudnorm() {
+        let mut cmd = Command::new("ffmpeg");
+        let opts = TranscodeOptions {
+            codec: "hevc".to_string(),
+            preset: "slow".to_string(),
+            crf: Some(99), // should clamp to 51
+            hwaccel: "none".to_string(),
+            normalize_audio: true,
+            transcode: true,
+            ..Default::default()
+        };
+        apply_standard_transcode_encoding(&mut cmd, &opts, true);
+        let argv = collect_args(&cmd);
+        assert!(argv.windows(2).any(|w| w == ["-c:v", "libx265"]));
+        assert!(argv.windows(2).any(|w| w == ["-preset", "slow"]));
+        assert!(argv.windows(2).any(|w| w == ["-crf", "51"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
+        );
+        assert!(argv.windows(2).any(|w| w == ["-c:a", "aac"]));
+    }
 }

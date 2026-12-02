@@ -1267,4 +1267,117 @@ mod tests {
         assert_eq!(post_ctx.episode, Some(4));
         assert!(post_ctx.nfo_enabled);
     }
+
+    #[test]
+    fn test_resolve_effective_transcode_combinations() {
+        // Explicit transcode flag always enables transcoding
+        assert!(resolve_effective_transcode(
+            true, "makemkv", "archival", "copy"
+        ));
+        // Hybrid makemkv+ffmpeg (and aliases) always enables transcoding
+        assert!(resolve_effective_transcode(
+            false,
+            "makemkv+ffmpeg",
+            "archival",
+            "copy"
+        ));
+        assert!(resolve_effective_transcode(
+            false,
+            "makemkv-compress",
+            "archival",
+            "copy"
+        ));
+        // Archival profile or copy codec without transcode flag stays lossless
+        assert!(!resolve_effective_transcode(
+            false, "ffmpeg", "archival", "h264"
+        ));
+        assert!(!resolve_effective_transcode(
+            false, "ffmpeg", "balanced", "copy"
+        ));
+        assert!(!resolve_effective_transcode(
+            false, "makemkv", "ARCHIVAL", "COPY"
+        ));
+        // Non-archival profile + non-copy codec enables transcoding
+        assert!(resolve_effective_transcode(
+            false, "ffmpeg", "balanced", "h264"
+        ));
+        assert!(resolve_effective_transcode(
+            false,
+            "handbrake",
+            "high",
+            "hevc"
+        ));
+    }
+
+    #[test]
+    fn test_encoding_and_transcode_options_macro_roundtrip() {
+        let mut src = Args::default();
+        src.transcode = true;
+        src.codec = "av1".to_string();
+        src.preset = "veryslow".to_string();
+        src.crf = Some(23);
+        src.profile = "compact".to_string();
+        src.hwaccel = "nvenc".to_string();
+        src.hwaccel_fallback = true;
+        src.deinterlace = true;
+        src.deinterlace_algo = Some("bwdif".to_string());
+        src.auto_crop = true;
+        src.denoise = true;
+        src.detelecine = true;
+        src.dual_audio = true;
+        src.audio_lang = Some("jpn".to_string());
+        src.auto_audio_pref = Some("dts,ac3".to_string());
+        src.all_audio = true;
+        src.audio_track = Some(2);
+        src.audio_title = Some("Japanese 5.1".to_string());
+        src.audio_downmix = Some("stereo".to_string());
+        src.normalize_audio = true;
+        src.norm_target = Some(-16);
+        src.subtitles = true;
+        src.sub_lang = Some("eng".to_string());
+        src.sub_format = Some("srt".to_string());
+        src.ocr = true;
+        src.sub_burnin = true;
+        src.sub_forced_only = true;
+        src.sub_default = true;
+        src.start_chapter = Some(2);
+        src.end_chapter = Some(8);
+        src.split_chapters = true;
+        src.angle = Some(2);
+        src.mkv = true;
+        src.tonemap = Some("hable".to_string());
+        src.target_size_mb = Some(4096);
+        src.ignore_errors = true;
+        src.sector_retries = 5;
+
+        // EncodingOptions round-trip
+        let enc = src.build_encoding_options();
+        let mut dst_enc = Args::default();
+        dst_enc.apply_encoding_options(enc);
+        assert_eq!(dst_enc.codec, "av1");
+        assert_eq!(dst_enc.crf, Some(23));
+        assert_eq!(dst_enc.deinterlace_algo.as_deref(), Some("bwdif"));
+        assert_eq!(dst_enc.audio_title.as_deref(), Some("Japanese 5.1"));
+        assert_eq!(dst_enc.tonemap.as_deref(), Some("hable"));
+        assert_eq!(dst_enc.sector_retries, 5);
+        assert!(dst_enc.sub_burnin);
+        assert!(dst_enc.sub_forced_only);
+        assert!(dst_enc.sub_default);
+        assert!(dst_enc.dual_audio);
+
+        // TranscodeOptions round-trip
+        let trans: crate::domain::ports::transcoder::TranscodeOptions = (&src).into();
+        let dst_trans = Args::from(&trans);
+        assert_eq!(dst_trans.codec, "av1");
+        assert_eq!(dst_trans.preset, "veryslow");
+        assert_eq!(dst_trans.crf, Some(23));
+        assert_eq!(dst_trans.audio_track, Some(2));
+        assert_eq!(dst_trans.auto_audio_pref.as_deref(), Some("dts,ac3"));
+        assert_eq!(dst_trans.sub_format.as_deref(), Some("srt"));
+        assert_eq!(dst_trans.start_chapter, Some(2));
+        assert_eq!(dst_trans.end_chapter, Some(8));
+        assert_eq!(dst_trans.target_size_mb, Some(4096));
+        assert!(dst_trans.split_chapters);
+        assert!(dst_trans.ignore_errors);
+    }
 }

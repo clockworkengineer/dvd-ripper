@@ -198,4 +198,61 @@ mod tests {
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].drive, "F:\\");
     }
+
+    #[test]
+    fn test_drive_pool_cancel_flags_and_cancel_all_and_list() {
+        let pool = DrivePool::new();
+        let d = Path::new("D:\\");
+        let e = Path::new("E:\\");
+
+        assert!(!pool.cancel(d));
+
+        let flag_d = pool.get_or_create_cancel_flag(d);
+        assert!(!flag_d.load(Ordering::SeqCst));
+        flag_d.store(true, Ordering::SeqCst);
+
+        // Calling get_or_create_cancel_flag again must NOT reset an already-set flag
+        let flag_d_again = pool.get_or_create_cancel_flag(d);
+        assert!(flag_d_again.load(Ordering::SeqCst));
+
+        let flag_e = pool.register(e);
+        assert!(!flag_e.load(Ordering::SeqCst));
+
+        let mut cancelled = pool.cancel_all_and_list();
+        cancelled.sort();
+        assert_eq!(cancelled, vec!["D:\\".to_string(), "E:\\".to_string()]);
+        assert!(flag_e.load(Ordering::SeqCst));
+
+        // Reset flag_e and verify cancel_all sets it again
+        flag_e.store(false, Ordering::SeqCst);
+        pool.cancel_all();
+        assert!(flag_e.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_drive_pool_handles_and_auto_insert_status() {
+        let pool = DrivePool::new();
+        assert!(pool.get_drive_status("G:\\").is_none());
+
+        // update_drive_status creates an entry if absent
+        pool.update_drive_status("G:\\", |st| {
+            st.status = "Probing".to_string();
+            st.progress = 12.5;
+        });
+
+        let statuses_handle = pool.statuses_handle();
+        {
+            let guard = statuses_handle.lock().unwrap();
+            assert_eq!(guard.get("G:\\").unwrap().status, "Probing");
+        }
+
+        let _ = pool.register(Path::new("G:\\"));
+        let active_handle = pool.active_drives_handle();
+        assert!(
+            active_handle
+                .lock()
+                .unwrap()
+                .contains_key(Path::new("G:\\"))
+        );
+    }
 }

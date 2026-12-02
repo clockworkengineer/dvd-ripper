@@ -202,4 +202,39 @@ mod tests {
         assert_eq!(loaded.title_number, Some(1));
         assert_eq!(loaded.volume_label.as_deref(), Some("ALIENS_SE"));
     }
+
+    #[test]
+    fn test_cached_entry_conversion_and_sentinel_guard() {
+        let cache = DiskFingerprintCache::new();
+
+        // Empty and UNKNOWN-label sentinel hashes are intentionally ignored
+        assert!(cache.lookup_entry("").is_none());
+        assert!(cache.lookup_entry("disc_08c643c98b44bb79").is_none());
+        assert!(cache.save("", &FilmMetadata::default()).is_ok());
+        assert!(
+            cache
+                .save("disc_08c643c98b44bb79", &FilmMetadata::default())
+                .is_ok()
+        );
+
+        let entry = CachedDiscEntry {
+            fingerprint: "disc_custom_tv".to_string(),
+            volume_label: Some("FIREFLY_D1".to_string()),
+            metadata: FilmMetadata {
+                title: "Firefly".to_string(),
+                year: Some(2002),
+                total_seasons: Some(1),
+                ..Default::default()
+            },
+            title_number: Some(2),
+            is_tv: true,
+            season: Some(1),
+            cached_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let legacy = entry.to_imdb_metadata();
+        assert_eq!(legacy.title, "Firefly");
+        assert_eq!(legacy.year, Some(2002));
+        assert!(legacy.is_series);
+        assert_eq!(legacy.total_seasons, Some(1));
+    }
 }

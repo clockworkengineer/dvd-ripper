@@ -89,4 +89,57 @@ mod tests {
         pipeline.process(&ctx).unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn test_pipeline_order_and_fault_isolation() {
+        use std::sync::Mutex;
+
+        struct RecordingProcessor {
+            label: &'static str,
+            fail: bool,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl PostProcessor for RecordingProcessor {
+            fn process(&self, _ctx: &PostProcessContext) -> Result<()> {
+                self.log.lock().unwrap().push(self.label);
+                if self.fail {
+                    Err(anyhow::anyhow!("simulated {} failure", self.label))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = PostProcessingPipeline::empty();
+        pipeline.add_processor(Box::new(RecordingProcessor {
+            label: "first",
+            fail: false,
+            log: log.clone(),
+        }));
+        pipeline.add_processor(Box::new(RecordingProcessor {
+            label: "failing_second",
+            fail: true,
+            log: log.clone(),
+        }));
+        pipeline.add_processor(Box::new(RecordingProcessor {
+            label: "third",
+            fail: false,
+            log: log.clone(),
+        }));
+
+        let ctx = PostProcessContext::new(
+            Some(PathBuf::from("movie.mkv")),
+            "Fault Isolation",
+            PathBuf::from("D:\\"),
+        );
+
+        // Pipeline must complete Ok(()) and still execute "third" after "failing_second" errors
+        pipeline.process(&ctx).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["first", "failing_second", "third"]
+        );
+    }
 }

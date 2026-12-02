@@ -83,4 +83,46 @@ mod tests {
         // Test default path resolution (None)
         let _ = repo.load_history(None);
     }
+
+    #[test]
+    fn test_json_history_repo_order_corrupt_file_and_idempotent_clear() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let dir = TestTempDir::new("json_hist_edge");
+        let file = dir.path().join("history.json");
+        let repo = JsonHistoryRepository::new();
+
+        // Clearing a non-existent file is idempotent
+        assert!(repo.clear_history(Some(&file)).is_ok());
+
+        // Corrupted JSON degrades gracefully to empty history
+        fs::write(&file, "{ not valid json !!!").unwrap();
+        assert!(repo.load_history(Some(&file)).is_empty());
+
+        // Appending preserves newest-first ordering
+        repo.append_record(
+            &RipRecord::new("Older", "Movie", "/old.mkv", "Ok"),
+            Some(&file),
+        )
+        .unwrap();
+        repo.append_record(
+            &RipRecord::new("Newer", "Movie", "/new.mkv", "Ok"),
+            Some(&file),
+        )
+        .unwrap();
+        let loaded = repo.load_history(Some(&file));
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].title, "Newer");
+        assert_eq!(loaded[1].title, "Older");
+
+        // save_history overwrites cleanly
+        repo.save_history(
+            &[RipRecord::new("Replaced", "TV", "/rep.mkv", "Ok")],
+            Some(&file),
+        )
+        .unwrap();
+        let replaced = repo.load_history(Some(&file));
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].title, "Replaced");
+    }
 }

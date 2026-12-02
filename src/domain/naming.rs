@@ -418,4 +418,115 @@ mod tests {
         assert!(path_str.contains("Season 01"));
         assert!(path_str.ends_with("Breaking Bad - S01E01 - Pilot.mp4"));
     }
+
+    #[test]
+    fn test_format_media_stem_edge_cases() {
+        assert_eq!(
+            format_media_stem(None, Some(1999), "DVD_Rip"),
+            "DVD_Rip (1999)"
+        );
+        assert_eq!(format_media_stem(Some("   "), None, "DVD_Rip"), "DVD_Rip");
+        // Avoid duplicating year if already embedded
+        assert_eq!(
+            format_media_stem(Some("The Matrix (1999)"), Some(1999), "DVD_Rip"),
+            "The Matrix (1999)"
+        );
+        // Ignore implausible years before 1888
+        assert_eq!(
+            format_media_stem(Some("Early Film"), Some(1800), "DVD_Rip"),
+            "Early Film"
+        );
+        // Sanitize illegal path characters
+        let clean = format_media_stem(Some("Star Wars: A New Hope?"), Some(1977), "DVD_Rip");
+        assert!(!clean.contains(':'));
+        assert!(!clean.contains('?'));
+        assert!(clean.ends_with("(1977)"));
+    }
+
+    #[test]
+    fn test_resolve_container_extension_precedence() {
+        let mut spec = OutputNamingSpec {
+            out_dir: ".".to_string(),
+            films_dir: "Films".to_string(),
+            tv_dir: "TV".to_string(),
+            explicit_output: None,
+            mkv: false,
+            iso: false,
+            no_overwrite: false,
+        };
+        assert_eq!(resolve_container_extension(&spec), "mp4");
+        spec.mkv = true;
+        assert_eq!(resolve_container_extension(&spec), "mkv");
+        spec.iso = true;
+        assert_eq!(resolve_container_extension(&spec), "iso");
+    }
+
+    #[test]
+    fn test_folder_matchers_and_display_helpers() {
+        assert!(!is_named_folder(Path::new("/media/Films"), "   "));
+        assert!(is_named_films(Path::new("/media/films/")));
+        assert!(is_named_films_custom(Path::new("C:\\Movies\\"), "Movies"));
+        assert!(is_named_tv(Path::new("/media/TV Shows")));
+        assert!(is_named_tv_custom(Path::new("D:/Series/"), "Series"));
+
+        assert_eq!(format_episode_code(1, 5), "S01E05");
+        assert_eq!(format_episode_code(12, 100), "S12E100");
+        assert_eq!(
+            format_episode_name("The Office", 2, 3),
+            "The Office - S02E03"
+        );
+        assert_eq!(
+            format_episode_name_with_title("The Office", 1, 2, Some("   ")),
+            "The Office - S01E02"
+        );
+        assert_eq!(
+            format_episode_name_with_title("The Office", 1, 2, Some("Diversity Day")),
+            "The Office - S01E02 - Diversity Day"
+        );
+
+        assert_eq!(
+            format_media_display_title("Firefly", Some(2002), Some((1, 1))),
+            "Firefly - S01E01"
+        );
+        assert_eq!(
+            format_media_display_title("Aliens", Some(1986), None),
+            "Aliens (1986)"
+        );
+        assert_eq!(
+            format_media_display_title("Untitled", None, None),
+            "Untitled"
+        );
+    }
+
+    #[test]
+    fn test_custom_folder_fallbacks_and_explicit_output_override() {
+        assert_eq!(
+            format_tv_season_folder_custom("Firefly", Some(2002), 1, "  "),
+            PathBuf::from("TV").join("Firefly (2002)").join("Season 01")
+        );
+        assert_eq!(
+            format_movie_folder_custom("Aliens", Some(1986), " "),
+            PathBuf::from("Films").join("Aliens (1986)")
+        );
+        assert_eq!(resolve_films_root("."), PathBuf::from("Films"));
+        assert_eq!(resolve_tv_root(""), PathBuf::from("TV"));
+
+        let spec = OutputNamingSpec {
+            out_dir: ".".to_string(),
+            films_dir: "".to_string(),
+            tv_dir: "".to_string(),
+            explicit_output: Some("  /custom/explicit.mkv  ".to_string()),
+            mkv: true,
+            iso: false,
+            no_overwrite: false,
+        };
+        assert_eq!(
+            resolve_movie_output_path(&spec, Some("Ignored"), Some(2020)),
+            PathBuf::from("/custom/explicit.mkv")
+        );
+        assert_eq!(
+            resolve_tv_episode_output_path(&spec, "Ignored", Some(2020), 1, 1, None),
+            PathBuf::from("/custom/explicit.mkv")
+        );
+    }
 }

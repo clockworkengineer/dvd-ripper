@@ -136,4 +136,44 @@ mod tests {
             "custom_bin_xyz".to_string()
         );
     }
+
+    #[test]
+    fn test_external_binary_spec_existing_file_and_exit_code_acceptance() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let dir = TestTempDir::new("bin_resolver");
+        let fake_exe = dir.path().join("my_tool.exe");
+        std::fs::write(&fake_exe, b"stub").unwrap();
+        let fake_str = fake_exe.to_string_lossy().to_string();
+
+        let spec = ExternalBinarySpec {
+            default_aliases: &["definitely_nonexistent_cli_xyz"],
+            windows_subpaths: &[r"NonExistentApp\tool.exe"],
+            macos_paths: &["/Applications/NonExistentTool"],
+            unix_paths: &["/usr/bin/definitely_nonexistent_cli_xyz"],
+            probe_args: &["--version"],
+            accepted_exit_codes: &[],
+        };
+        assert_eq!(spec.resolve_path(&format!("  {}  ", fake_str)), fake_str);
+        assert_eq!(spec.resolve_path("   "), "");
+
+        #[cfg(target_os = "windows")]
+        {
+            let accept_exit_1 = ExternalBinarySpec {
+                default_aliases: &["cmd"],
+                windows_subpaths: &[],
+                macos_paths: &[],
+                unix_paths: &[],
+                probe_args: &["/C", "exit", "1"],
+                accepted_exit_codes: &[1],
+            };
+            assert!(accept_exit_1.check_binary("cmd"));
+
+            let reject_exit_1 = ExternalBinarySpec {
+                accepted_exit_codes: &[],
+                ..accept_exit_1
+            };
+            assert!(!reject_exit_1.check_binary("cmd"));
+        }
+    }
 }

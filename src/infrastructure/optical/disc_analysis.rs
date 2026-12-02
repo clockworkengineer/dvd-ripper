@@ -498,4 +498,111 @@ mod tests {
         assert_eq!(rep.ifo_count, 0);
         assert!(!rep.diagnostic_notes.is_empty());
     }
+
+    #[test]
+    fn test_detect_optical_disc_format_and_aacs() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        // 1. Empty directory -> Unknown
+        let empty = TestTempDir::new("disc_fmt_unknown");
+        assert_eq!(
+            detect_optical_disc_format(empty.path()),
+            OpticalDiscFormat::Unknown
+        );
+        assert!(!detect_bluray_aacs(empty.path()));
+
+        // 2. DVD-Video (VIDEO_TS)
+        let dvd = TestTempDir::new("disc_fmt_dvd");
+        std::fs::create_dir_all(dvd.path().join("VIDEO_TS")).unwrap();
+        assert_eq!(
+            detect_optical_disc_format(dvd.path()),
+            OpticalDiscFormat::DvdVideo
+        );
+
+        // 3. Blu-ray (BDMV + AACS)
+        let bd = TestTempDir::new("disc_fmt_bd");
+        std::fs::create_dir_all(bd.path().join("BDMV")).unwrap();
+        std::fs::write(bd.path().join("BDMV").join("index.bdmv"), b"INDX").unwrap();
+        assert_eq!(
+            detect_optical_disc_format(bd.path()),
+            OpticalDiscFormat::BluRay
+        );
+        assert!(!detect_bluray_aacs(bd.path()));
+        std::fs::create_dir_all(bd.path().join("AACS")).unwrap();
+        assert!(detect_bluray_aacs(bd.path()));
+
+        // 4. Audio CD (.cda)
+        let cd = TestTempDir::new("disc_fmt_cdda");
+        std::fs::write(cd.path().join("Track01.cda"), b"RIFF").unwrap();
+        assert_eq!(
+            detect_optical_disc_format(cd.path()),
+            OpticalDiscFormat::AudioCd
+        );
+    }
+
+    #[test]
+    fn test_inspect_disc_copy_protection_dvd_and_bluray_topologies() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        // DVD-Video with CSS indicator bit set in VIDEO_TS.IFO
+        let dvd = TestTempDir::new("disc_prot_dvd");
+        let vts = dvd.path().join("VIDEO_TS");
+        std::fs::create_dir_all(&vts).unwrap();
+        let mut ifo_bytes = vec![0u8; 2048];
+        ifo_bytes[0x0014] = 0x01; // CSS indicator
+        std::fs::write(vts.join("VIDEO_TS.IFO"), &ifo_bytes).unwrap();
+        std::fs::write(vts.join("VTS_01_1.VOB"), vec![0u8; 4096]).unwrap();
+
+        let dvd_report = inspect_disc_copy_protection(dvd.path());
+        assert!(dvd_report.has_css_indicators);
+        assert_eq!(dvd_report.ifo_count, 1);
+        assert_eq!(dvd_report.vob_count, 1);
+        assert_eq!(dvd_report.total_bytes, 2048 + 4096);
+        assert!(
+            dvd_report
+                .diagnostic_notes
+                .iter()
+                .any(|n| n.contains("suspiciously small"))
+        );
+
+        // Blu-ray with BDMV/STREAM + AACS
+        let bd = TestTempDir::new("disc_prot_bd");
+        std::fs::create_dir_all(bd.path().join("BDMV").join("STREAM")).unwrap();
+        std::fs::create_dir_all(bd.path().join("AACS")).unwrap();
+        std::fs::write(
+            bd.path().join("BDMV").join("STREAM").join("00001.m2ts"),
+            vec![0u8; 1024],
+        )
+        .unwrap();
+
+        let bd_report = inspect_disc_copy_protection(bd.path());
+        assert!(bd_report.has_css_indicators);
+        assert_eq!(bd_report.vob_count, 1);
+        assert_eq!(bd_report.total_bytes, 1024);
+        assert!(
+            bd_report
+                .diagnostic_notes
+                .iter()
+                .any(|n| n.contains("AACS copy protection"))
+        );
+    }
+
+    #[test]
+    fn test_compute_disc_fingerprint_determinism() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let dvd = TestTempDir::new("disc_fp_det");
+        let vts = dvd.path().join("VIDEO_TS");
+        std::fs::create_dir_all(&vts).unwrap();
+        std::fs::write(vts.join("VIDEO_TS.IFO"), b"DVDVIDEO-VMG-V1").unwrap();
+
+        let fp1 = compute_disc_fingerprint(dvd.path().to_str().unwrap());
+        let fp2 = compute_disc_fingerprint(dvd.path().to_str().unwrap());
+        assert_eq!(fp1, fp2);
+        assert!(fp1.starts_with("disc_"));
+
+        std::fs::write(vts.join("VIDEO_TS.IFO"), b"DVDVIDEO-VMG-V2-CHANGED").unwrap();
+        let fp3 = compute_disc_fingerprint(dvd.path().to_str().unwrap());
+        assert_ne!(fp1, fp3);
+    }
 }

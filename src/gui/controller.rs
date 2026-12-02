@@ -1118,4 +1118,73 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         while let Some(_ev) = controller.poll_event() {}
     }
+
+    #[test]
+    fn test_probe_and_emit_disc_format_dvd_and_bluray_aacs() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let container = AppContainer::build_production("ffmpeg");
+
+        // 1. DVD-Video directory
+        let dvd_dir = TestTempDir::new("ctrl_probe_dvd");
+        std::fs::create_dir_all(dvd_dir.path().join("VIDEO_TS")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fmt, encrypted, _) =
+            probe_and_emit_disc_format(&tx, &container, dvd_dir.path(), false);
+        assert_eq!(fmt, crate::dvd::OpticalDiscFormat::DvdVideo);
+        assert!(!encrypted);
+        match rx.try_recv().unwrap() {
+            ProgressEvent::DiscFormatDetected {
+                format,
+                is_encrypted,
+                ..
+            } => {
+                assert_eq!(format, crate::dvd::OpticalDiscFormat::DvdVideo);
+                assert!(!is_encrypted);
+            }
+            other => panic!("Unexpected event: {:?}", other),
+        }
+
+        // 2. AACS-encrypted Blu-ray directory
+        let bd_dir = TestTempDir::new("ctrl_probe_bd");
+        std::fs::create_dir_all(bd_dir.path().join("BDMV")).unwrap();
+        std::fs::create_dir_all(bd_dir.path().join("AACS")).unwrap();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (fmt2, encrypted2, _) =
+            probe_and_emit_disc_format(&tx2, &container, bd_dir.path(), false);
+        assert_eq!(fmt2, crate::dvd::OpticalDiscFormat::BluRay);
+        assert!(encrypted2);
+        match rx2.try_recv().unwrap() {
+            ProgressEvent::DiscFormatDetected {
+                format,
+                is_encrypted,
+                ..
+            } => {
+                assert_eq!(format, crate::dvd::OpticalDiscFormat::BluRay);
+                assert!(is_encrypted);
+            }
+            other => panic!("Unexpected event: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_send_rip_failure_cancelled_vs_error() {
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let not_cancelled = AtomicBool::new(false);
+        send_rip_failure(&tx, &not_cancelled, "FFmpeg exited with code 1");
+        match rx.try_recv().unwrap() {
+            ProgressEvent::Error(msg) => assert_eq!(msg, "FFmpeg exited with code 1"),
+            other => panic!("Unexpected event: {:?}", other),
+        }
+
+        let cancelled = AtomicBool::new(true);
+        send_rip_failure(&tx, &cancelled, "broken pipe");
+        match rx.try_recv().unwrap() {
+            ProgressEvent::Error(msg) => {
+                assert_eq!(msg, "Ripping process cancelled by user.");
+            }
+            other => panic!("Unexpected event: {:?}", other),
+        }
+    }
 }

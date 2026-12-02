@@ -154,4 +154,61 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp);
     }
+
+    #[test]
+    fn test_quick_xml_escape_all_entities() {
+        assert_eq!(
+            quick_xml_escape(r#"A & B < "C" > 'D'"#),
+            "A &amp; B &lt; &quot;C&quot; &gt; &apos;D&apos;"
+        );
+        assert_eq!(quick_xml_escape("Plain Text 123"), "Plain Text 123");
+    }
+
+    #[test]
+    fn test_generate_nfo_tvshow_escaping_tags_and_minimal_fields() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let temp = TestTempDir::new("nfo_tv_escape");
+        let tv_video = temp.path().join("Show.mkv");
+        generate_nfo_file_detailed(
+            &tv_video,
+            "Law & Order: <Special>",
+            Some(1999),
+            Some("Plot with \"quotes\" & 'apostrophes'"),
+            Some("8.2"),
+            Some("Dick <Wolf>"),
+            "TV Series",
+            Some("Crime, , Drama & Mystery, "),
+        )
+        .unwrap();
+
+        let tv_nfo = std::fs::read_to_string(temp.path().join("Show.nfo")).unwrap();
+        assert!(tv_nfo.contains("<tvshow>"));
+        assert!(tv_nfo.contains("</tvshow>"));
+        assert!(tv_nfo.contains("<title>Law &amp; Order: &lt;Special&gt;</title>"));
+        assert!(tv_nfo.contains("<director>Dick &lt;Wolf&gt;</director>"));
+        assert!(tv_nfo.contains("<tag>Crime</tag>"));
+        assert!(tv_nfo.contains("<tag>Drama &amp; Mystery</tag>"));
+        assert!(!tv_nfo.contains("<tag></tag>"));
+
+        // Minimal movie omits absent optional tags
+        let min_video = temp.path().join("Minimal.mp4");
+        generate_nfo_file_detailed(
+            &min_video,
+            "Bare Title",
+            None,
+            None,
+            None,
+            None,
+            "Movie",
+            None,
+        )
+        .unwrap();
+        let min_nfo = std::fs::read_to_string(temp.path().join("Minimal.nfo")).unwrap();
+        assert!(min_nfo.contains("<movie>"));
+        assert!(min_nfo.contains("<title>Bare Title</title>"));
+        assert!(!min_nfo.contains("<year>"));
+        assert!(!min_nfo.contains("<plot>"));
+        assert!(!min_nfo.contains("<tag>"));
+    }
 }

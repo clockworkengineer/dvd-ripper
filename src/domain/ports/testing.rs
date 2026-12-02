@@ -916,10 +916,153 @@ mod tests {
         assert_eq!(drive.get_path(), Path::new("D:\\"));
         assert_eq!(drive.read_volume_label(), Some("INCEPTION".to_string()));
         assert_eq!(drive.compute_fingerprint(), "fp_inception_999");
+        assert_eq!(drive.probe_count(), 0);
         assert_eq!(drive.probe_titles().len(), 2);
+        assert_eq!(drive.probe_count(), 1);
         assert_eq!(drive.eject_count(), 0);
 
         drive.eject().unwrap();
         assert_eq!(drive.eject_count(), 1);
+    }
+
+    #[test]
+    fn test_in_memory_history_newest_first_order() {
+        let repo = InMemoryHistoryRepository::new();
+        repo.append_record(&RipRecord::new("First", "Movie", "/a.mkv", "Ok"), None)
+            .unwrap();
+        repo.append_record(&RipRecord::new("Second", "Movie", "/b.mkv", "Ok"), None)
+            .unwrap();
+        let records = repo.load_history(None);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].title, "Second");
+        assert_eq!(records[1].title, "First");
+    }
+
+    #[test]
+    fn test_temp_dir_raii_and_uniqueness() {
+        let dir1 = TestTempDir::new("unit_check");
+        let dir2 = TestTempDir::new("unit_check");
+        assert_ne!(dir1.path(), dir2.path());
+        assert!(dir1.path().exists());
+        assert!(dir2.path().exists());
+        let saved_path = dir1.path().to_path_buf();
+        drop(dir1);
+        assert!(!saved_path.exists());
+    }
+
+    #[test]
+    fn test_mock_tray_transcoder_metadata_and_prober() {
+        let tray = MockTrayController::new();
+        assert!(!tray.was_ejected());
+        assert!(!tray.was_closed());
+        assert!(!tray.was_spundown());
+        tray.eject_tray(Path::new("D:\\")).unwrap();
+        tray.close_tray(Path::new("D:\\")).unwrap();
+        tray.spindown(Path::new("E:\\")).unwrap();
+        assert!(tray.was_ejected());
+        assert!(tray.was_closed());
+        assert!(tray.was_spundown());
+        assert_eq!(tray.spindown_drives(), vec![PathBuf::from("E:\\")]);
+
+        let transcoder = MockTranscoder::with_sample_progress();
+        let observer = RecordingProgressObserver::new();
+        let job = TranscodeJob {
+            source_dvd: Path::new("D:\\"),
+            title_number: 1,
+            output_path: Path::new("out.mkv"),
+            display_title: "Sample",
+            expected_duration_secs: Some(60.0),
+        };
+        transcoder.transcode(&job, Some(&observer), None).unwrap();
+        assert_eq!(transcoder.calls(), vec!["Sample".to_string()]);
+        assert_eq!(observer.progress_updates().len(), 2);
+        assert_eq!(observer.logs(), vec!["Mock transcode step".to_string()]);
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        assert!(transcoder.transcode(&job, None, Some(cancel)).is_err());
+        assert!(
+            MockTranscoder::failing()
+                .transcode(&job, None, None)
+                .is_err()
+        );
+
+        let meta = MockMetadataProvider::new()
+            .with_candidates(vec![SearchCandidate {
+                title: "Dune".to_string(),
+                year: Some(2021),
+                imdb_id: "tt1160419".to_string(),
+                type_field: "movie".to_string(),
+                poster_url: None,
+            }])
+            .with_details(FilmMetadata {
+                title: "Dune".to_string(),
+                year: Some(2021),
+                ..Default::default()
+            });
+        assert_eq!(meta.search("Dune").unwrap().len(), 1);
+        assert_eq!(
+            meta.get_details_by_title_and_year("Dune", Some(2021))
+                .unwrap()
+                .unwrap()
+                .title,
+            "Dune"
+        );
+
+        let archiver = MockIsoArchiver::new();
+        let obs = RecordingProgressObserver::new();
+        let bytes = archiver
+            .dump_disc_to_iso(
+                Path::new("D:\\"),
+                Path::new("disc.iso"),
+                Some("D"),
+                Some(&obs),
+                None,
+            )
+            .unwrap();
+        assert_eq!(bytes, 4_700_000_000);
+        assert_eq!(archiver.calls().len(), 1);
+        assert_eq!(obs.progress_updates().len(), 1);
+
+        let prober = MockStreamProber::new().with_chapters(vec![
+            Chapter {
+                index: 1,
+                start_secs: 0.0,
+                end_secs: 300.0,
+                title: "Intro".to_string(),
+            },
+            Chapter {
+                index: 2,
+                start_secs: 300.0,
+                end_secs: 900.0,
+                title: "Main".to_string(),
+            },
+        ]);
+        let details = prober.probe_stream_details(Path::new("D:\\"), 1);
+        assert_eq!(details.duration_secs, 900.0);
+        assert_eq!(details.chapters.len(), 2);
+    }
+
+    #[test]
+    fn test_in_memory_job_queue_repository_operations() {
+        use crate::domain::ports::JobQueueRepository;
+
+        let queue = InMemoryJobQueueRepository::new();
+        assert_eq!(queue.name(), "InMemoryJobQueueRepository");
+        let id1 = queue.add_job("Movie 1", "Movie", "D:\\");
+        let id2 = queue.add_job_with_details("Show", "TV", "E:\\", Some(2), Some(1), Some(3));
+        assert_eq!(queue.list_jobs().len(), 2);
+
+        assert!(!queue.move_job_up(&id1));
+        assert!(queue.move_job_up(&id2));
+        assert_eq!(queue.list_jobs()[0].id, id2);
+        assert!(queue.move_job_down(&id2));
+        assert_eq!(queue.list_jobs()[0].id, id1);
+
+        assert!(queue.update_job_status(&id1, "Done", 100.0));
+        assert_eq!(queue.next_ready_job().unwrap().id, id2);
+        assert!(queue.remove_job(&id1));
+        assert!(!queue.remove_job("nonexistent"));
+        queue.clear_queue();
+        assert!(queue.list_jobs().is_empty());
     }
 }

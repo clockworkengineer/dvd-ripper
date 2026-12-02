@@ -168,3 +168,124 @@ pub fn generate_m3u8_playlist(tracks: &[(String, f64, PathBuf)]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd_args(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn test_build_multi_disc_concat_list_escapes_single_quotes() {
+        let parts = vec![
+            PathBuf::from("/rips/LOTR_Disc1.mkv"),
+            PathBuf::from("/rips/King's_Return_Disc2.mkv"),
+        ];
+        let manifest = build_multi_disc_concat_list(&parts);
+        assert_eq!(
+            manifest,
+            "file '/rips/LOTR_Disc1.mkv'\nfile '/rips/King'\\''s_Return_Disc2.mkv'\n"
+        );
+    }
+
+    #[test]
+    fn test_merge_multi_disc_files_validation_errors() {
+        let one = vec![PathBuf::from("part1.mkv")];
+        let err_count =
+            merge_multi_disc_files("ffmpeg", &one, Path::new("merged.mkv")).unwrap_err();
+        assert!(err_count.to_string().contains("At least 2"));
+
+        let missing = vec![
+            PathBuf::from("Z:\\NoSuchDir\\part1.mkv"),
+            PathBuf::from("Z:\\NoSuchDir\\part2.mkv"),
+        ];
+        let err_missing =
+            merge_multi_disc_files("ffmpeg", &missing, Path::new("merged.mkv")).unwrap_err();
+        assert!(err_missing.to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn test_build_bluray_ffmpeg_command_flags() {
+        let args = Args {
+            ffmpeg: "custom_ffmpeg".to_string(),
+            angle: Some(2),
+            all_audio: true,
+            subtitles: true,
+            chapters: true,
+            profile: "archival".to_string(),
+            transcode: false,
+            ..Default::default()
+        };
+        let cmd = build_bluray_ffmpeg_command(
+            &args,
+            Path::new("E:\\"),
+            42,
+            Path::new("C:\\Out\\movie.mkv"),
+        );
+        assert_eq!(cmd.get_program(), "custom_ffmpeg");
+        let argv = cmd_args(&cmd);
+        assert!(argv.windows(2).any(|w| w == ["-playlist", "42"]));
+        assert!(argv.windows(2).any(|w| w == ["-angle", "2"]));
+        assert!(argv.iter().any(|a| a == "bluray:E:\\"));
+        assert!(argv.windows(2).any(|w| w == ["-map", "0:a?"]));
+        assert!(argv.windows(2).any(|w| w == ["-map", "0:s?"]));
+        assert!(argv.windows(2).any(|w| w == ["-map_chapters", "0"]));
+        assert!(argv.windows(2).any(|w| w == ["-c", "copy"]));
+
+        // Non-archival software transcode emits video & audio encoder flags
+        let transcode_args = Args {
+            transcode: true,
+            codec: "hevc".to_string(),
+            profile: "balanced".to_string(),
+            hwaccel: "none".to_string(),
+            ..Default::default()
+        };
+        let cmd_enc = build_bluray_ffmpeg_command(
+            &transcode_args,
+            Path::new("E:\\"),
+            1,
+            Path::new("C:\\Out\\movie.mp4"),
+        );
+        let enc_argv = cmd_args(&cmd_enc);
+        assert!(enc_argv.windows(2).any(|w| w == ["-map", "0:a:0?"]));
+        assert!(enc_argv.windows(2).any(|w| w == ["-c:v", "libx265"]));
+    }
+
+    #[test]
+    fn test_build_audio_cd_track_command_and_m3u8_playlist() {
+        let cmd = build_audio_cd_track_command(
+            "ffmpeg",
+            Path::new("D:\\Track01.cda"),
+            1,
+            "  Dark Side  ",
+            "   ",
+            Path::new("C:\\Music\\01.flac"),
+        );
+        let argv = cmd_args(&cmd);
+        assert!(argv.iter().any(|a| a == "-vn"));
+        assert!(argv.windows(2).any(|w| w == ["-c:a", "flac"]));
+        assert!(argv.windows(2).any(|w| w == ["-metadata", "track=1"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-metadata", "album=Dark Side"])
+        );
+        // Blank track title is omitted
+        assert!(!argv.iter().any(|a| a.starts_with("title=")));
+
+        let playlist = generate_m3u8_playlist(&[
+            (
+                "Speak to Me".to_string(),
+                67.6,
+                PathBuf::from("C:\\Music\\01.flac"),
+            ),
+            ("Invalid".to_string(), -5.0, PathBuf::from("02.flac")),
+        ]);
+        assert!(playlist.starts_with("#EXTM3U\n"));
+        assert!(playlist.contains("#EXTINF:68,Speak to Me\n01.flac\n"));
+        assert!(playlist.contains("#EXTINF:0,Invalid\n02.flac\n"));
+    }
+}

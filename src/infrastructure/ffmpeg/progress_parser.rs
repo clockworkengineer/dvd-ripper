@@ -94,4 +94,30 @@ mod tests {
         assert_eq!(metrics.bitrate, Some("92.7kbits/s"));
         assert_eq!(metrics.time_secs, Some(90.5));
     }
+
+    #[test]
+    fn test_parse_progress_edge_cases() {
+        // Unrelated log line returns None
+        assert!(parse_ffmpeg_progress_line("Input #0, mpeg, from 'VTS_01_1.VOB':").is_none());
+        assert!(parse_ffmpeg_progress_bytes(b"").is_none());
+
+        // Time-only line (no fps=) still parses
+        let time_only =
+            parse_ffmpeg_progress_line("size= 512kB time=00:00:12.25 speed=1.0x").unwrap();
+        assert_eq!(time_only.fps, None);
+        assert_eq!(time_only.time_secs, Some(12.25));
+        assert_eq!(time_only.speed.as_deref(), Some("1.0x"));
+
+        // Non-numeric fps yields None for fps without failing the whole parse
+        let bad_fps = parse_ffmpeg_progress_bytes(b"fps=N/A time=00:00:05.00\r\n").unwrap();
+        assert_eq!(bad_fps.fps, None);
+        assert_eq!(bad_fps.time_secs, Some(5.0));
+
+        // Direct KV extraction handles leading spaces and CRLF
+        assert_eq!(
+            extract_kv_field_bytes(b"speed=   3.25x\r\n", b"speed="),
+            Some("3.25x")
+        );
+        assert_eq!(extract_kv_field_bytes(b"frame=10", b"speed="), None);
+    }
 }
