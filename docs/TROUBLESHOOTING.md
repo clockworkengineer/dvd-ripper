@@ -1,250 +1,194 @@
 # DVD Ripper Troubleshooting & Diagnostic Guide
 
-This guide details common diagnostic workflows, hardware throughput bottlenecks, copy protection errors, disk space safeguards, and video quality tuning for `dvd-ripper`.
+This guide covers common diagnostic workflows, optical throughput bottlenecks, DVD copy protection, Blu-ray/AACS requirements, disk space safeguards, scratch recovery, and logging for `dvd-ripper`.
 
 ---
 
 ## 1. Optical Drive Throughput & RipLock Diagnostics
 
-### Symptom: Slow Ripping Read Speed (< 4 MB/s or < 2x Speed)
-Commercial DVD drives often ship with firmware **RipLock** enabled, restricting optical disc read speeds to 2x (approx. 2.7 MB/s) during video playback.
+### Symptom: Slow Ripping Read Speed (< 4 MB/s)
+Many commercial drives ship with **RipLock** firmware limiting DVD-Video reads to ~2x (~2.7 MB/s).
 
 ### Diagnostic Command
-Run the built-in Optical Drive Read Speed Benchmark:
+Run the built-in 10-second optical read speed benchmark (positional `[INPUT]`):
 
 ```bash
-dvd-ripper --input D:\ --benchmark
+dvd-ripper --cli D:\ --benchmark
 ```
 
-### Expected Output
-- **High Performance (16x+ Speed)**: `>= 15.0 MB/s` (Ideal for fast batch ripping).
-- **Standard Read Speed (8x Speed)**: `8.0 – 15.0 MB/s`.
-- **RipLocked / Bottlenecked (< 4x Speed)**: `< 4.0 MB/s`.
+### Benchmark Rating Tiers (`format_drive_speed_rating`)
+- **High Performance (16x+ Speed)**: `>= 15.0 MB/s`
+- **Standard DVD Read Speed (8x Speed)**: `8.0 – 14.99 MB/s`
+- **Moderate Speed (4x Speed)**: `4.0 – 7.99 MB/s`
+- **Slow / Potential RipLock or Bus Bottleneck (< 4x)**: `< 4.0 MB/s`
 
 ### Solutions
-1. **Flash Unlocked Firmware**: Flash your optical drive with LibreDrive or MCSE unlocked firmware to remove RipLock read limits.
-2. **Check USB/SATA Cables**: Ensure external USB drives use USB 3.0 ports (blue ports) rather than USB 2.0 hubs.
+1. **Check USB/SATA Connection**: Connect external optical drives directly to a USB 3.0 port instead of an unpowered USB 2.0 hub.
+2. **Drive Firmware**: On supported drives, LibreDrive-compatible firmware removes RipLock throttling.
 
 ---
 
-## 2. Copy Protection (CSS/CPPM) & libdvdcss Errors
+## 2. Blu-ray (`BDMV`) & AACS Troubleshooting
 
-### Symptom: FFmpeg cannot rip encrypted DVD ("CSS support is unavailable")
-Commercial encrypted DVDs require `libdvdcss` to decrypt scrambled sector keys during extraction.
+### Symptom: `FFmpeg`, `Native IFO`, or `HandBrake` is disabled or rejected on a Blu-ray disc
+`dvd-ripper` inspects optical drives for `BDMV` and `AACS` structures and automatically enforces disc/engine compatibility:
+- **`ffmpeg`** and **`native`** are **DVD-Video (`VIDEO_TS`) only** and cannot demux Blu-ray `BDMV` playlists.
+- **`handbrake`** supports unencrypted Blu-ray (`BDMV`), but **cannot decrypt commercial AACS / BD+ discs** and is automatically disabled when `/AACS` is detected.
+- **DVD-only GUI utilities** (`📸 Preview`, `🎯 Auto-CRF (SSIM)`, `🎬 Preview 10s Sample`, and `▶ Run 10s Benchmark`) rely on FFmpeg's `dvdvideo` demuxer and are intentionally disabled while a Blu-ray disc is loaded.
 
-### Solution:
-Install `libdvdcss` using your operating system package manager:
+### Solutions
+1. **Install MakeMKV (`makemkvcon`)**: Required for commercial AACS/BD+ Blu-ray decryption. Configure its path in **`⚙️ Settings → 🚀 Ripping & Transcoding Engine`** or pass `--makemkv <PATH>`.
+2. **Use `auto`, `makemkv`, or `makemkv+ffmpeg`**:
+   ```bash
+   # Lossless 1:1 Blu-ray MKV extraction
+   dvd-ripper --cli D:\ --engine makemkv --out-dir "D:\Films"
+
+   # Decrypt Blu-ray with MakeMKV, then compress with FFmpeg (HEVC)
+   dvd-ripper --cli D:\ --engine makemkv+ffmpeg --codec hevc --crf 20 --preset medium --out-dir "D:\Films"
+   ```
+3. **Verify Free Disk Space**: Blu-ray rips require significantly more temporary and destination space (the GUI disk gauge estimates **45 GB** for Blu-ray vs. **10 GB** for DVD).
+
+See [Blu-ray & Optical Formats](BLURAY_AND_OPTICAL_FORMATS.md) for full BDMV/AACS pipeline details.
+
+---
+
+## 3. DVD Copy Protection (CSS/CPPM), `libdvdcss` & ARccOS Errors
+
+### Symptom: FFmpeg fails to decrypt an encrypted DVD
+Install `libdvdcss` for your OS:
 - **macOS**: `brew install libdvdcss`
 - **Linux (Debian/Ubuntu)**: `sudo apt install libdvd-pkg && sudo dpkg-reconfigure libdvd-pkg`
-- **Windows**: `choco install libdvdcss` or place `libdvdcss-2.dll` in your system `PATH`.
+- **Windows**: `choco install libdvdcss` or place `libdvdcss-2.dll` in `C:\Windows\System32` or beside `ffmpeg.exe`.
 
-For full cross-platform instructions, see **[FFmpeg & libdvdcss Installation Guide](DEPENDENCIES_INSTALLATION.md)**.
+Verify FFmpeg includes the `dvdvideo` demuxer (`ffmpeg -demuxers | grep dvdvideo`). See [Dependencies Installation](DEPENDENCIES_INSTALLATION.md).
+
+### Symptom: FFmpeg exits with `Invalid IFO for title 0 (VIDEO_TS.IFO)` or hangs on ARccOS bad sectors
+Commercial DVDs with Sony ARccOS or Macrovision RipGuard intentionally place unreadable sectors in unreferenced gaps between Program Chain cells.
+
+### Solutions
+1. **Use Auto-Fallback (`--engine auto`, default)**: Automatically cascades `ffmpeg → native → handbrake → makemkv / makemkv+ffmpeg` on DVD-Video discs.
+2. **Force Pure Rust Native IFO Extractor (`--engine native`)**:
+   ```bash
+   dvd-ripper --cli D:\ --engine native --search "Movie Title"
+   ```
+   `native` parses `VTS_PGCITI` directly (with `.BUP` fallback) and reads only sectors referenced by the movie's Program Chain.
+3. **Fault-Tolerant Demuxing & ISO Sector Rescue**:
+   - `--ignore-errors` is **enabled by default (`true`)** to tolerate minor packet/sector errors (`-err_detect ignore_err -fflags +genpts+discardcorrupt`).
+   - For archival 1:1 ISO dumps of scratched discs, increase `--sector-retries` (default `2`) to tune the 2-pass sector rescue engine (which also writes a `.iso.map` rescue mapfile):
+     ```bash
+     dvd-ripper --cli D:\ --iso --sector-retries 5 --out-dir "E:\ISO_Backups"
+     ```
+4. **Use MakeMKV for Stubborn Discs**:
+   ```bash
+   dvd-ripper --cli D:\ --engine makemkv
+   ```
+
+See [Copy Protection & Bad Sectors](COPY_PROTECTION_AND_BAD_SECTORS.md) and [ISO Archival & Sector Rescue](ISO_ARCHIVAL_AND_SECTOR_RESCUE.md).
 
 ---
 
-### Symptom: FFmpeg exits with `Invalid IFO for title 0 (VIDEO_TS.IFO)`
-On commercial discs with Sony ARccOS or corrupted root tables, FFmpeg's `libdvdread` demuxer aborts with:
-```text
-[in#0] libdvdread: Invalid IFO for title 0 (VIDEO_TS.IFO).
-[in#0] libdvdread: Invalid IFO for title 0 (VIDEO_TS.BUP).
-[in#0] Error opening input: Generic error in an external library
-```
-
-### Solutions:
-1. **Rely on Auto-Fallback (`--engine auto`)**:
-   `dvd-ripper` automatically catches FFmpeg demuxer errors and triggers fallback to the pure Rust **Native IFO Extractor** (`native_ifo`), which reads `.BUP` backup tables and directly parses title sets without touching the corrupted root table:
-   ```text
-   [Auto Engine Fallback] Primary engine encountered an error. Falling back to engine 'native_ifo' (2/2)...
-   ```
-2. **Force Native IFO Extractor via CLI or GUI**:
-   ```bash
-   dvd-ripper --cli D: --engine native --search "Movie Title"
-   ```
-3. **Use MakeMKV for Heavily Encrypted Discs**:
-   ```bash
-   dvd-ripper --cli D: --engine makemkv
-   ```
-
----
-
-### Symptom: Ripping hangs or produces I/O Errors at specific chapters (e.g. stops at 62.8%)
-Commercial DVDs use deliberate bad sector structures (Sony ARccOS / Macrovision RipGuard) positioned in unreferenced gaps between chapters to cause digital read head locks.
-
-### Solutions:
-1. **Switch to Native IFO Engine (`--engine native`)**:
-   The native extractor only extracts logical sectors explicitly referenced by the Program Chain (`VTS_PGCITI`), completely jumping over unreferenced bad sector traps.
-2. **Enable Scratched Disc Fault Tolerance**:
-   ```bash
-   dvd-ripper --cli D: --ignore-errors
-   ```
-3. See **[Copy Protection, Bad Sectors, and Disc Recovery Guide](COPY_PROTECTION_AND_BAD_SECTORS.md)** for in-depth diagnostic details.
-
----
-
-## 3. Enterprise Disk Space Guard Alerts
+## 4. Disk Space Guard Alerts
 
 ### Symptom: Ripping aborts with `Disk Space Guard Safeguard Triggered`
-Before initiating ripping jobs, `dvd-ripper` inspects available free disk space on the target destination partition.
-
-### Error Message
 ```text
 Disk Space Guard Safeguard Triggered: Only 4.50 GB free space available in 'C:\Films', but minimum threshold is 10 GB.
 ```
 
 ### Solutions
-1. **Adjust Minimum Threshold**: Lower `--min-free-gb` if operating on small partitions:
+1. **Lower Threshold**: Adjust `--min-free-gb` (or `Minimum Free Disk Space Guard` in **`⚙️ Settings → 📁 Storage & Paths`**):
    ```bash
-   dvd-ripper --input D:\ --search "Aliens" --min-free-gb 5
+   dvd-ripper --cli D:\ --search "Aliens" --min-free-gb 5
    ```
-2. **Specify External Output Directory**: Point `--out-dir` to an external hard drive or NAS share with ample free space:
+2. **Use a Larger Volume or Fallback Directory**:
    ```bash
-   dvd-ripper --input D:\ --search "Aliens" --out-dir "E:\Films"
+   dvd-ripper --cli D:\ --search "Aliens" --out-dir "E:\Media" --fallback-out-dir "F:\Overflow"
    ```
 
 ---
 
-## 4. Video Interlacing Comb Artifacts
+## 5. Video Interlacing Comb Artifacts & NTSC 3:2 Pulldown Judder
 
-### Symptom: Horizontal jagged lines or comb artifacts on fast motion
-Standard-definition DVDs (NTSC 480i / PAL 576i) store video using interlaced fields.
-
-### Solution
-Enable motion-adaptive deinterlacing (`--deinterlace`) using the `bwdif` algorithm:
-
-```bash
-dvd-ripper --input D:\ --search "Dr Who" --transcode --deinterlace --deinterlace-algo bwdif
-```
-
----
-
-## 5. Network Notifications & Webhook Failures
-
-### Discord / Slack / Webhook HTTP 400 Errors
-- Ensure `--webhook-url` contains the full HTTPS webhook endpoint URL (e.g. `https://discord.com/api/webhooks/...`).
-
-### Home Assistant MQTT Disconnections
-- Ensure your MQTT broker URI includes the protocol scheme: `--mqtt-broker mqtt://192.168.1.50:1883`.
-
----
-
-## 6. Optical Drive Freezes on Damaged / Corrupted Sectors
-
-### Symptom: Ripping stalls for minutes at a specific point on scratched discs
-When optical drive lasers encounter physical scratches or oxidized disc sectors:
-- FFmpeg's `dvdnav` demuxer outputs:
-  ```text
-  [in#0/dvdvideo] Unable to read next block of PGC (title=2 pgc=2 pg=4 cell=4)
-  [in#0/dvdvideo] dvdnav error: Error reading from DVD.
+- **Interlaced 480i/576i video (horizontal comb lines)**: Enable motion-adaptive deinterlacing:
+  ```bash
+  dvd-ripper --cli D:\ --search "Dr Who" --transcode --deinterlace --deinterlace-algo bwdif
   ```
-- Windows `cdrom.sys` blocks synchronously for 10–30 seconds per sector during hardware retry attempts.
+- **Telecined 29.97fps NTSC film (3:2 pulldown judder)**: Use Inverse Telecine (`--detelecine` / `--ivtc`) instead of deinterlacing:
+  ```bash
+  dvd-ripper --cli D:\ --search "The Matrix" --transcode --ivtc
+  ```
 
-### Built-in Protections & Solutions:
-1. **Instant Cancellation**:
-   - The sector reader checks atomic cancellation flags before every single 2 KB sector read.
-   - Click **⏹ Cancel Ripping** in the GUI or press `Ctrl+C` in the CLI to abort immediately without waiting for hardware drive timeouts.
-2. **Automatic Circuit Breakers**:
-   - **Sector Short-Circuit**: If 2 consecutive single-sector reads fail in a 64 KB block, the engine skips the remaining 30 sectors and pads with zeroed filler to avoid minutes of optical drive thrashing.
-   - **8-Block Bailout**: If 8 consecutive 64 KB blocks fail (~512 KB), the Native IFO engine aborts with a clear message and passes control to **MakeMKV** in the automatic cascade.
-3. **Throttling Drive Speed**:
-   - Set spindle speed to **Silent (4x)** in GUI settings or pass `--acoustic-profile silent`. Lower rotational speed substantially improves tracking over warped or scratched discs.
-4. For full details on scratch recovery, see **[Optical Disc Scratch & Error Recovery Guide](OPTICAL_DISC_SCRATCH_AND_ERROR_RECOVERY.md)**.
+See [Telecine & IVTC Cadence](TELECINE_AND_IVTC_CADENCE.md) and [Pro Video Pipeline & Auto-CRF](PRO_VIDEO_PIPELINE_AND_AUTO_CRF.md).
 
 ---
 
-## 7. External Engine Binary Discovery & Execution
+## 6. Network Notifications, Webhooks & MQTT Disconnections
+
+- **Discord / Slack / Ntfy / Gotify / Telegram Webhooks**: Ensure `--webhook-url` starts with `http://` or `https://`. If your receiver checks secrets, pass `--webhook-secret <SECRET>` (sent via `Authorization: Bearer` and `X-Webhook-Secret`).
+- **Home Assistant MQTT**: Pass `--mqtt-broker` as **`host:port` without a `mqtt://` scheme**, e.g.:
+  ```bash
+  dvd-ripper --daemon --mqtt-broker 192.168.1.50:1883
+  ```
+
+See [Notifications & Smart Home](NOTIFICATIONS_AND_SMART_HOME.md).
+
+---
+
+## 7. Optical Drive Freezes on Scratched Sectors
+
+When a laser hits physical scratches:
+1. **Cooperative Cancellation**: Click **`⏹ Cancel Ripping`** (or press `Esc` in GUI / `Ctrl+C` in CLI) to abort immediately via the atomic cancellation flag.
+2. **Native IFO Circuit Breakers**:
+   - Skips unreadable sectors after repeated failures inside a 64 KB block rather than hanging indefinitely.
+   - Bails out after 8 consecutive failed 64 KB blocks so `auto` mode can fall back to `handbrake` or `makemkv`.
+3. **Reduce Spindle Speed via CLI, Config, or REST API**:
+   Lowering rotational speed (`silent` = 4x) improves tracking on warped or scratched discs. Set it via CLI (`--acoustic-profile silent`), `dvd-ripper.toml` (`acoustic_profile = "silent"`), or the Web Dashboard / REST API (`POST /api/acoustic?profile=silent`). *(Acoustic profile controls are not exposed in the Desktop GUI.)*
+
+See [Optical Disc Scratch & Error Recovery](OPTICAL_DISC_SCRATCH_AND_ERROR_RECOVERY.md) and [Acoustic & Thermal Management](ACOUSTIC_AND_THERMAL_MANAGEMENT.md).
+
+---
+
+## 8. External Engine Binary Discovery (`makemkvcon` / `HandBrakeCLI`)
 
 ### Symptom: `Failed to spawn makemkvcon` or `Failed to spawn HandBrakeCLI`
-Occurs if third-party binaries are selected or required by the fallback cascade but are not located in standard search paths.
-
-### Solutions:
-1. **Automatic Discovery Paths**:
-   - `dvd-ripper` automatically searches standard system locations:
-     - **Windows**: `C:\Program Files (x86)\MakeMKV\makemkvcon64.exe`, `C:\Program Files\MakeMKV\makemkvcon64.exe`, `C:\Program Files\HandBrake\HandBrakeCLI.exe`.
-     - **macOS**: `/Applications/MakeMKV.app/Contents/MacOS/makemkvcon`, `/opt/homebrew/bin/makemkvcon`.
-     - **Linux**: `/usr/bin/makemkvcon`, `/usr/local/bin/makemkvcon`.
-2. **Set Custom Binary Location via GUI**:
-   - Switch to the **⚙️ Settings** tab.
-   - Under **Engine & Binary Overrides**, click **`📂 Browse...`** next to **HandBrakeCLI Path** or **MakeMKV Path** to locate your executable. Changes are auto-saved to `config.toml`.
-3. **Specify via CLI**:
-   - Pass `--makemkv "C:\Path\To\makemkvcon64.exe"` or `--handbrake "C:\Path\To\HandBrakeCLI.exe"`.
-
----
-
-## 8. Diagnostic File Logging & Real-Time Log Viewer
-
-### Symptom: Diagnosing unattended crashes or inspecting transcoder command flags
-To view all FFmpeg stdout/stderr diagnostics, sector retry logs, and queue dispatch events:
-
-1. **Open via GUI**:
-   - Navigate to the **⚙️ Settings** tab.
-   - Scroll to **📝 Application Logging**.
-   - Verify **Enable Logging to File** is checked.
-   - Click **`📄 Open Log File`** to immediately open the runtime log file in your system's default text editor.
-2. **Access Directly on Disk**:
-   - Windows: `%USERPROFILE%\.dvd-ripper\dvd-ripper.log`
-   - Linux / macOS: `~/.dvd-ripper/dvd-ripper.log`
-3. See **[Persistent Ripping History & Logging Guide](RIPPING_HISTORY_AND_LOGGING.md)** for full logging configuration options.
-
----
-
-## 9. MakeMKV Robot Mode & TV Episode Extraction Diagnostics
-
-### Symptom: MakeMKV progress reporting stalls or jumps abruptly
-Occurs when `makemkvcon` is executed with multiplexed stdout/stderr streams (`--progress=-same`), creating Windows pipe deadlocks.
-
-### Solutions:
-1. `dvd-ripper` now executes `makemkvcon` with dedicated stdout streams:
+1. **Set Custom Path in GUI**: Open **`⚙️ Settings`** → **`🚀 Ripping & Transcoding Engine`**, select the relevant engine chip (`auto`, `handbrake`, `makemkv`, or `makemkv+ffmpeg`), and click **`📂 Browse...`** beside `HandBrakeCLI Path:` or `MakeMKV (makemkvcon) Path:`.
+2. **Pass Explicitly via CLI**:
    ```bash
-   makemkvcon -r --messages=-stdout --progress=-stdout mkv dev:D: 0 "C:\Media\DVD Rips"
+   dvd-ripper --cli D:\ --engine makemkv --makemkv "C:\Program Files (x86)\MakeMKV\makemkvcon64.exe"
    ```
-2. Progress lines are parsed via zero-allocation split-iterators (`PRGV:first,second,max`), ensuring steady 0.0% to 100.0% progress display.
-3. For full details on the IPC protocol, see **[MakeMKV Integration Guide](MAKEMKV_INTEGRATION_GUIDE.md)**.
-
-### Symptom: TV episodes ripped with MakeMKV have conflicting filenames
-MakeMKV generates generic filenames (`title00.mkv`, `title_t00.mkv`). `dvd-ripper` automatically identifies newly generated files by matching file modification timestamps against job start times, removes any stale `.native_cells.tmp.vob` files, and atomically renames the output to standard Plex/Jellyfin TV naming (`<Show> - S<SS>E<EE> - <Title>.mkv`).
 
 ---
 
-## 10. REST API Concurrency & Timeout Diagnostics
+## 9. Diagnostic File Logging (`dvd-ripper.log`)
 
-### Symptom: REST API returns `HTTP/1.1 503 Service Unavailable`
-The embedded web server implements a connection concurrency limiter (`MAX_CONCURRENT_API_CONNECTIONS = 32`).
+File logging is **disabled by default (`file_log_enabled = false`)** in the Desktop GUI. To capture full diagnostics:
+1. Open **`⚙️ Settings`** → **`📝 Application Logging`**.
+2. Check **`Enable Logging to File`**.
+3. Click **`📄 Open Log File`** to open `~/.dvd-ripper/dvd-ripper.log` (`%USERPROFILE%\.dvd-ripper\dvd-ripper.log` on Windows) in your default editor.
 
-### Solution:
-- Ensure client scripts, Home Assistant automations, or monitoring probes do not create unbounded concurrent connections without closing sockets.
-- Implement HTTP connection pooling or reuse connections with HTTP Keep-Alive.
-
-### Symptom: API requests aborted with connection reset / timeout
-To prevent Slowloris resource exhaustion attacks, client sockets enforce strict 10-second read and write timeouts. Ensure clients send request bodies without multi-second delays.
+See [Ripping History & Logging](RIPPING_HISTORY_AND_LOGGING.md).
 
 ---
 
-## 11. Client Desktop Window Does Not Appear on Launch
+## 10. MakeMKV Progress Reporting & Large Output Files
 
-### Symptom: Application process starts and exits silently without displaying a window
-On Windows, `dvd-ripper` specifies `#![windows_subsystem = "windows"]` to prevent an empty command prompt window from popping up. If the binary was compiled without the `gui` feature flag (e.g. `cargo build --no-default-features --features cli`), `main()` falls through directly to the headless CLI runner, attempts to open the default optical drive, and exits without showing a window.
-
-### Solution:
-1. **Rebuild with GUI Feature**: Ensure `default = ["cli", "gui"]` is active, or explicitly compile with GUI support:
-   ```bash
-   cargo build --release
-   ```
-2. **Verify Desktop Binary Size**: The full graphical desktop binary is ~7 MB; a headless CLI-only binary is ~3 MB.
-3. **Window Coordinate Reset**: If the window was saved at coordinates on a disconnected secondary monitor, edit `~/.dvd-ripper/config.toml` and reset `window_pos_x = 100.0` and `window_pos_y = 100.0`, or delete the window coordinate keys.
-
----
-
-## 12. MakeMKV Rips Produce Excessively Large Output Files (4–8 GB)
-
-### Symptom: MakeMKV successfully bypasses copy protection, but the resulting `.mkv` files are massive
-Pure MakeMKV (`--engine makemkv`) performs 1:1 lossless stream copying without re-encoding, preserving the raw, uncompressed DVD MPEG-2 video bitstream (typically 4–8 GB per movie or 1.5–3 GB per 45-min TV episode).
-
-### Solution:
-Switch to the **MakeMKV + FFmpeg Two-Stage Hybrid Pipeline**:
-- **From GUI**: Open **⚙️ Settings**, change **Active Engine** to **"MakeMKV + FFmpeg (Decrypt & Compress)"**.
-- **From CLI**: Run with `--engine makemkv+ffmpeg`:
+- **Large 4–8 GB (DVD) or 20–45 GB (Blu-ray) MKVs**: Pure `--engine makemkv` performs 1:1 lossless remuxing. To decrypt and compress in one workflow, select **`🔀 MakeMKV + FFmpeg`** in the Transcoder chip bar (or `--engine makemkv+ffmpeg`):
   ```bash
-  dvd-ripper --cli D: --engine makemkv+ffmpeg --codec hevc --crf 20 --preset slow
+  dvd-ripper --cli D:\ --engine makemkv+ffmpeg --codec hevc --crf 20 --preset medium
   ```
-- **How it Works**: Stage 1 uses MakeMKV to decrypt and extract the stream to an intermediate file; Stage 2 compresses it with FFmpeg using your chosen codec (H.264, HEVC, AV1) down to ~1–1.5 GB; Stage 3 automatically deletes the multi-gigabyte intermediate file.
+- **Robot Mode IPC**: `dvd-ripper` runs `makemkvcon -r --messages=-stdout --progress=-stdout ...` to avoid Windows stderr pipe deadlocks and parses `PRGV:` progress lines cleanly. See [MakeMKV Integration Guide](MAKEMKV_INTEGRATION_GUIDE.md).
 
+---
+
+## 11. REST API Concurrency & Timeouts
+
+- **`503 Service Unavailable`**: The embedded HTTP server enforces `MAX_CONCURRENT_API_CONNECTIONS = 32`. Close idle client sockets or reuse connections cleanly.
+- **Connection Reset / Timeout**: Client sockets enforce 10-second read/write timeouts and `64 KB` header / `1 MB` payload limits for DoS protection.
+
+---
+
+## 12. Desktop Window Does Not Appear on Launch
+
+1. **Ensure GUI Feature Is Compiled**: On Windows, `#![windows_subsystem = "windows"]` hides the console; binaries built with `--no-default-features --features cli` run headless without opening a window. Rebuild with default features (`cargo build --release`).
+2. **Off-Screen Saved Coordinates**: If a secondary monitor was disconnected, delete `window_pos_x`, `window_pos_y`, `window_width`, `window_height`, and `window_maximized` from `~/.dvd-ripper/config.toml` and relaunch.
+
+See also [Documentation Index](README.md) and [Post-Processing Pipeline](POST_PROCESSING_PIPELINE.md).

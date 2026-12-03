@@ -1,113 +1,122 @@
 # Optical Disc Scratch & Error Recovery Guide - `dvd-ripper`
 
-This guide explains how `dvd-ripper` handles physically scratched, damaged, oxidized (disc rot), or copy-protected optical media, detailing the internal recovery architecture, circuit breakers, and engine cascade.
+This guide explains how `dvd-ripper` handles physically scratched, damaged, oxidized (disc rot), or copy-protected optical media, detailing the format-aware engine fallback cascade, Native IFO circuit breakers, MakeMKV low-level SCSI access, and practical disc recovery workflows.
 
 ---
 
-## 1. The Physics of DVD Read Failures
+## 1. The Physics of Optical Read Failures
 
-Optical media discs are read using a focused 650 nm red laser tracking a microscopic spiral groove of pits and lands. Common causes of read interruptions include:
-- **Radial Scratches**: Scratches perpendicular to the spiral track. Often correctable via built-in Reed-Solomon Product Code (RS-PC) error correction.
-- **Circumferential Scratches**: Scratches that follow the disc rotation curve. These obscure hundreds of consecutive sectors, exhausting hardware error correction.
-- **Deliberate Bad Sectors (Copy Protection)**: Technologies such as Sony ARccOS and RipGuard intentionally master unreadable, corrupt sectors in fake navigation cells or dummy tracks to trigger buffer underruns in naive rippers.
-- **Disc Rot & Delamination**: Chemical oxidation of the reflective aluminum layer creating microscopic pinholes.
+DVD-Video discs are read using a focused 650 nm red laser tracking a spiral groove of pits and lands. Common causes of read interruptions include:
+- **Radial Scratches**: Perpendicular to the spiral track; frequently corrected by hardware Reed-Solomon Product Code (RS-PC) error correction.
+- **Circumferential Scratches**: Follow the spiral track curve, obscuring hundreds of consecutive sectors and exhausting drive ECC.
+- **Deliberate Bad Sectors (Copy Protection)**: Sony ARccOS and RipGuard intentionally press unreadable sectors into unreferenced gaps or dummy navigation cells to stall naive rippers.
+- **Disc Rot & Delamination**: Oxidation of the reflective layer creating unreadable pinholes.
 
 ### Why Operating Systems Hang on Bad Sectors
-When a damaged sector is encountered, the optical drive firmware attempts multiple re-reads, focusing sweeps, and tracking adjustments. At the operating system layer:
-- On Windows, `cdrom.sys` blocks the issuing thread in a synchronous `ReadFile` call for **10 to 30 seconds per unreadable 2 KB sector**.
-- If a ripper attempts naive sector-by-sector retries across a damaged 64 KB block (32 sectors), a single damaged block can lock up the I/O bus and freeze the application for **5 to 15 minutes**.
+When a drive hits a damaged sector, firmware performs repeated focus sweeps and retries. On Windows, `cdrom.sys` can block a synchronous `ReadFile` call for **10–30 seconds per unreadable 2 KB sector**, meaning naive retries across a single 64 KiB block (32 sectors) can stall I/O for several minutes.
 
 ---
 
-## 2. Multi-Engine Auto-Fallback Cascade
+## 2. Format-Aware Multi-Engine Auto-Fallback Cascade
 
-To handle varying types of disc damage and copy protections without user intervention, `dvd-ripper` provides the `auto` engine cascade:
+When `--engine auto` (the default) is active, [`TranscoderRegistry::build_transcoder_for_disc`](../src/infrastructure/engines/registry.rs) assembles a disc-format-aware [`AutoFallbackTranscoder`](../src/infrastructure/engines/fallback.rs) cascade:
 
+### DVD-Video Cascade
+```text
+[DVD-Video Input]
+      │
+      ▼
+┌──────────────────────────────────────────┐
+│ 1. FFmpeg dvdvideo Demuxer ('ffmpeg')    │ ──(Success)──▶ Final Output
+└──────────────────────────────────────────┘
+      │ (Fails on PGC/IFO/bad-sector error)
+      ▼
+┌──────────────────────────────────────────┐
+│ 2. Native IFO Cell Extractor ('native')  │ ──(Success)──▶ Final Output
+└──────────────────────────────────────────┘
+      │ (Trips 8-block circuit breaker / error)
+      ▼
+┌──────────────────────────────────────────┐
+│ 3. HandBrakeCLI ('handbrake', if avail.) │ ──(Success)──▶ Final Output
+└──────────────────────────────────────────┘
+      │ (If unavailable or fails)
+      ▼
+┌──────────────────────────────────────────┐
+│ 4. MakeMKV ('makemkv' / 'makemkv+ffmpeg',│ ──(Success)──▶ Final Output
+│    if installed)                         │
+└──────────────────────────────────────────┘
 ```
-[Disc Input]
-     │
-     ▼
-┌───────────────────────────────┐
-│ 1. FFmpeg dvdvideo Demuxer    │ ──(Success)──▶ Final Transcode / Remux
-└───────────────────────────────┘
-     │ (Fails on PGC block error / corrupt cell)
-     ▼
-┌───────────────────────────────┐
-│ 2. Native IFO Cell Extractor  │ ──(Success)──▶ Final Transcode / Remux
-└───────────────────────────────┘
-     │ (Trips circuit breaker after corrupted chunks)
-     ▼
-┌───────────────────────────────┐
-│ 3. MakeMKV (makemkvcon)       │ ──(Success)──▶ Final MKV Remux
-└───────────────────────────────┘
-     │ (If unavailable or fails)
-     ▼
-┌───────────────────────────────┐
-│ 4. HandBrake (HandBrakeCLI)   │ ──(Success)──▶ Final HandBrake Output
-└───────────────────────────────┘
-```
+*(In Step 4, `makemkv+ffmpeg` is chosen automatically when `options.transcode` is `true`; lossless `makemkv` is chosen when transcoding is disabled.)*
+
+### Blu-ray (`BDMV`) Cascade
+For Blu-ray discs, DVD-only `ffmpeg` and `native` engines are skipped automatically:
+1. **MakeMKV** (`makemkv` or `makemkv+ffmpeg`, if installed).
+2. **HandBrakeCLI** (`handbrake`) — appended **only** if the Blu-ray is unencrypted (`!is_encrypted`) and installed.
+
+See [`BLURAY_AND_OPTICAL_FORMATS.md`](BLURAY_AND_OPTICAL_FORMATS.md) for Blu-ray specifics.
 
 ---
 
 ## 3. Native IFO Cell Extractor Circuit Breakers
 
-When FFmpeg's `dvdnav` demuxer fails with errors like:
-```text
-[in#0/dvdvideo] Unable to read next block of PGC
-[in#0/dvdvideo] dvdnav error: Error reading from DVD.
-```
-The engine automatically falls back to the pure Rust **Native IFO Cell Extractor**. To prevent infinite hardware hangs on physical media, the extractor employs three protective mechanisms:
+When FFmpeg's `dvdvideo` demuxer fails (for example, `Unable to read next block of PGC` or `Invalid IFO for title 0`), `auto` mode falls back to [`NativeIfoTranscoder`](../src/infrastructure/engines/native_cell_extractor.rs). Its sector reader (`extract_pgc_cells_to_file`) uses three safeguards:
 
-### 3.1 Responsive Instant Cancellation
-- Optical drive I/O operations normally block standard thread cancellation.
-- The sector-by-sector read loop actively checks `cancel_flag.is_cancelled()` before **every single sector read request**.
-- Clicking **Cancel** in the GUI or sending `SIGINT` (Ctrl+C) in the CLI interrupts reading immediately without waiting for hardware drive timeouts.
+### 3.1 Responsive Cooperative Cancellation
+- Before every 64 KiB chunk read and before every individual 2048-byte sector read during bad-sector stepping, the loop checks `flag.load(Ordering::SeqCst)`.
+- Triggering cancellation via the GUI **⏹ Cancel** button, REST `POST /api/cancel`, or CLI `Ctrl+C` deletes the partial output file and aborts immediately without waiting for remaining sectors.
 
-### 3.2 Sector-Level Short-Circuit
-- DVD Video VOB sectors are structured in 64 KB chunks (32 sectors of 2048 bytes).
-- If a 64 KB read fails, the extractor falls back to reading 2 KB sectors individually.
-- **Circuit Breaker**: If **2 consecutive single-sector reads fail** within the same 64 KB block, the engine recognizes an unreadable cluster, stops attempting the remaining 30 sectors, and pads the missing sectors with zeroed MPEG-2 filler packets. This cuts drive laser thrashing time from 10 minutes down to 20 seconds.
+### 3.2 Single-Sector Stepping & 2-Sector Short-Circuit (Sector Skipping)
+- Normal extraction reads 32 sectors (64 KiB) per chunk from `VTS_xx_1..9.VOB`.
+- If a 64 KiB chunk read fails, the extractor switches to 2048-byte single-sector reads for that chunk, writing readable sectors and **skipping** unreadable damaged sectors (no zero-byte MPEG-2 filler padding is written).
+- **Short-Circuit**: If **2 consecutive single-sector reads fail** inside the same 64 KiB chunk, stepping stops immediately for the remainder of that chunk rather than incurring up to 30 additional OS timeout cycles.
 
-### 3.3 Consecutive Damaged Block Threshold (8-Chunk Bailout)
-- If an optical disc has a major physical gouge spanning several consecutive blocks, continuing native file I/O will severely wear out the optical drive laser.
-- **Circuit Breaker**: If **8 consecutive 64 KB chunks** (~512 KB of data) cannot be read, the native extractor aborts with:
+### 3.3 Consecutive Damaged Block Bailout (8-Chunk Threshold)
+- If **8 consecutive 64 KiB chunks** (~512 KiB) hit read errors, `extract_pgc_cells_to_file` closes and removes the partial file and aborts with the exact error:
   ```text
-  Excessive consecutive read errors encountered (...). Aborting native extraction to allow fallback engine.
+  Native IFO extractor encountered severe physical disc damage (8 consecutive unreadable blocks). Passing to next fallback engine...
   ```
-- This triggers the automatic fallback cascade to advance to **MakeMKV** (Engine 3).
+- `AutoFallbackTranscoder` catches this non-cancellation error and advances to the next available engine in the cascade (`handbrake` if installed, followed by `makemkv` / `makemkv+ffmpeg`).
 
 ---
 
-## 4. MakeMKV Low-Level SCSI Pass-Through
+## 4. MakeMKV Low-Level Optical Access
 
-MakeMKV interacts with optical hardware differently than standard demuxers:
-- Bypasses filesystem-level abstractions and communicates directly with optical drives via SCSI Pass-Through Direct (SPTI on Windows, SG on Linux).
-- Employs intelligent hardware error handling that instructs the drive firmware to minimize retries on unreadable sectors rather than stalling.
-- Decrypts CSS and AACS bus encryption on the fly.
-- `dvd-ripper` automatically searches standard installation directories (e.g. `C:\Program Files (x86)\MakeMKV\makemkvcon64.exe`) or allows manual binary path configuration in Settings.
+When installed, MakeMKV (`makemkvcon`) provides hardware-level optical bus communication:
+- Bypasses filesystem-level VOB reading with direct optical device access (SPTI on Windows, SG on Linux).
+- Handles CSS, AACS, and BD+ decryption natively while mitigating drive retry stalls on bad sectors.
+- Automatically discovered in standard OS paths via [`ExternalBinarySpec`](../src/infrastructure/engines/binary_resolver.rs) (e.g., `C:\Program Files (x86)\MakeMKV\makemkvcon64.exe`, `/Applications/MakeMKV.app/Contents/MacOS/makemkvcon`, `/usr/bin/makemkvcon`), or configurable in **⚙ Settings**.
 
 ---
 
 ## 5. Practical Steps for Recovering Badly Scratched Discs
 
-If a DVD rip stalls or reports block read errors:
+### 1. Lower Optical Spindle Speed (`--acoustic-profile silent`)
+High rotational speeds (16x+) amplify vibration and focus-tracking errors on scratched or slightly warped discs:
+- **CLI**: `dvd-ripper --cli D:\ --acoustic-profile silent`
+- **Config (`dvd-ripper.toml`)**: `acoustic_profile = "silent"`
+- **Web Dashboard / REST API**: Click **Silent (4x)** in the Web Dashboard or send `POST /api/acoustic?profile=silent&drive=D:`.
 
-### 1. Reduce Optical Spindle Speed
-High rotational speeds (16x+) cause optical discs to vibrate and wobble, increasing laser tracking errors on scratches.
-- In GUI: Set **Acoustic Profile** to **Silent (4x)** in Disc & Ripping settings.
-- In CLI: Pass `--acoustic-profile silent`.
-- Running at 4x provides significantly higher read torque and vastly improved tracking over surface scratches.
+*(Note: Acoustic profile selection is available via CLI, `dvd-ripper.toml`, the Web Dashboard, and REST API — not in the Desktop GUI.)*
 
-### 2. Enable Fault-Tolerant Demuxing
-Pass the `--ignore-errors` flag (or check **Ignore Read Errors** in GUI Settings). This activates:
-- FFmpeg: `-fflags +genpts+discardcorrupt -err_detect ignore_err`.
-- Prevents FFmpeg from aborting when it encounters non-monotonic presentation timestamps (PTS) caused by dropped sectors.
+### 2. Verify Fault-Tolerant FFmpeg Demuxing (`--ignore-errors`)
+`ignore_errors` defaults to **`true`** in both the CLI and `dvd-ripper.toml`, automatically passing:
+```text
+-fflags +genpts+discardcorrupt -err_detect ignore_err
+```
+to FFmpeg so corrupt MPEG-2 packets and timestamp discontinuities from skipped sectors do not abort the transcode. Ensure you have not set `ignore_errors = false` in your config file.
 
-### 3. Force MakeMKV Engine Directly
-If you know a disc has ARccOS protection or heavy scratching:
-- In GUI: Change Transcoding Engine dropdown to **MakeMKV (makemkvcon)**.
-- In CLI: Pass `--engine makemkv`.
+### 3. Select MakeMKV Directly
+For discs with known severe scratching or ARccOS/AACS protection:
+- **Desktop GUI**: Click the **`💿 MakeMKV`** or **`🔀 MakeMKV + FFmpeg`** chip in the **Transcoder** chip bar on the **🎬 Rip Disc** tab.
+- **CLI**: Pass `--engine makemkv` (lossless) or `--engine makemkv+ffmpeg` (decrypt + compress).
 
-### 4. Physical Cleaning
-- Always clean optical discs radially (from the center hole straight outward to the rim), never in a circular motion. Circular scratches follow the data track and cause far more damage.
-- Use lukewarm water with mild dish soap or isopropyl alcohol (90%+) and a microfiber cloth.
+### 4. Use 1:1 ISO Sector Rescue (`--iso --sector-retries`)
+For badly damaged discs you want to image once and transcode from SSD/HDD afterward:
+```bash
+dvd-ripper --cli D:\ --iso -o "C:\Backups\RescuedDisc.iso" --sector-retries 3
+```
+This runs `ddrescue`-style multi-pass sector recovery and writes a `.iso.map` rescue mapfile alongside the image. See [`ISO_ARCHIVAL_AND_SECTOR_RESCUE.md`](ISO_ARCHIVAL_AND_SECTOR_RESCUE.md).
+
+### 5. Physical Cleaning
+- Always wipe optical discs **radially** (straight from the center spindle hole outward to the rim), never in circles.
+- Use lukewarm water with a drop of mild dish soap (or 90%+ isopropyl alcohol) and a clean microfiber cloth.

@@ -1,12 +1,12 @@
 # Cadence-Aware 3:2 Pulldown (IVTC) Guide - `dvd-ripper`
 
-`dvd-ripper` includes a **Cadence-Aware 3:2 Pulldown Inverse Telecine (IVTC) Pipeline** (`src/domain/heuristics/telecine.rs` and `src/infrastructure/ffmpeg/ivtc_detector.rs`). It automatically inspects MPEG-2 sequence headers and video field cadence to determine whether video is progressive, soft telecine, hard telecine, or true interlaced, applying lossless frame reconstruction without deinterlacing artifacts or motion judder.
+`dvd-ripper` provides a **Cadence-Aware 3:2 Pulldown Inverse Telecine (IVTC)** domain heuristic ([`src/domain/heuristics/telecine.rs`](../src/domain/heuristics/telecine.rs)), an FFmpeg `idet` probe adapter ([`src/infrastructure/ffmpeg/ivtc_detector.rs`](../src/infrastructure/ffmpeg/ivtc_detector.rs)), and an encoding pipeline IVTC filter stage ([`src/infrastructure/ffmpeg/pipeline.rs`](../src/infrastructure/ffmpeg/pipeline.rs)).
 
 ---
 
 ## 1. Background: The 24p vs. 29.97i Dilemma
 
-Theatrical movies are filmed at **24 frames per second (fps)** (or 23.976 fps in digital production). However, the NTSC DVD standard mandates a broadcast frame rate of **29.97 fps (59.94 fields per second)**. To display 24 fps films on NTSC televisions, studios use a technique known as **3:2 Pulldown**:
+Theatrical films are mastered at **23.976 / 24 fps**, while NTSC DVD-Video broadcasts at **29.97 fps (59.94 fields/s)**. To bridge the two rates, studios apply **3:2 Pulldown**:
 
 ```text
 Film Frames (24 fps):      |    A    |    B    |    C    |    D    |
@@ -14,59 +14,85 @@ NTSC Fields (60 fields/s): | A_t A_b | B_t B_b | B_t C_b | C_t D_b | D_t D_b |
 Fields per Film Frame:     |    2    |    3    |    2    |    3    |
 ```
 
-In 3:2 pulldown, four film frames are spread across five video frames (10 fields). The third and fourth frames contain fields from two different film moments, creating horizontal comb lines (**interlacing artifacts**) whenever motion occurs.
+Four film frames are distributed across five video frames (10 fields). Two of every five frames (~40%) combine fields from different moments in time, producing horizontal combing artifacts on motion.
 
 ---
 
-## 2. Telecine Varieties
+## 2. Five `VideoCadence` Classifications
 
-`dvd-ripper` classifies video into four fundamental cadence categories:
+[`CadenceAnalyzer::classify`](../src/domain/heuristics/telecine.rs) inspects [`TelecineMetrics`](../src/domain/heuristics/telecine.rs) and classifies video into **five** variants of `VideoCadence`:
 
-### 2.1 Soft Telecine (MPEG-2 RFF Flags)
-- **Mechanism**: The DVD video stream is physically encoded at native **23.976 fps progressive**. The MPEG-2 bitstream includes Repeat First Field (`RFF`) and Top Field First (`TFF`) flags instructing the hardware DVD player to generate the 3:2 field cadence on analog outputs.
-- **Handling**: `dvd-ripper` detects the high RFF ratio (>= 35%) and discards repeated fields, extracting the pristine 23.976p progressive frames directly without any lossy deinterlacing filters (`-vf fps=24000/1001`).
+| Priority | `VideoCadence` Variant | Classification Rule (`CadenceAnalyzer::classify`) | `CadenceAnalyzer::recommend_filter` Output | Target FPS |
+|---|---|---|---|---|
+| 1 | **`SoftTelecine { rff_ratio }`** | `rff_ratio >= 0.30` (`>= 30%` Repeat First Field flags) | `fps=24000/1001` | `24000/1001` |
+| 2 | **`Progressive`** | `(sequence_progressive && combed_ratio < 0.08)` or `combed_ratio < 0.04` | `None` *(bypass filters)* | `None` |
+| 3 | **`HardTelecine { field_order, confidence }`** | NTSC rate (`29.97` or `30.0 ± 0.1` fps) and `0.25 <= combed_ratio < 0.65` | `fieldmatch=order=<tff\|bff>:mode=pc:combmatch=full,decimate=cycle=5` | `24000/1001` |
+| 4 | **`Interlaced { field_order }`** | `combed_ratio >= 0.65` | `bwdif=mode=send_frame:parity=<tff\|bff\|auto>:deint=all` *(or `yadif` / `w3fdif=filter=complex`)* | `None` |
+| 5 | **`MixedCadence { interlaced_ratio }`** | All remaining hybrid streams (e.g., 24p film with 60i credits or hybrid anime) | `fieldmatch=mode=pc:combmatch=full:combpel=80,decimate=cycle=5` | `24000/1001` |
 
-### 2.2 Hard Telecine (Burned 3:2 Fields)
-- **Mechanism**: Film frames were telecined prior to MPEG-2 compression. The 59.94i / 29.97 fps video stream contains permanently burned-in combed frames (exactly 2 out of every 5 frames exhibit combing, corresponding to ~40% combed frames).
-- **Handling**: Applying a standard deinterlacer (like Yadif or BWDIF) destroys 50% of the spatial resolution. Instead, `dvd-ripper` applies **Inverse Telecine (IVTC)**:
-  `fieldmatch=order=auto:mode=pc:combmatch=full,decimate=cycle=5`
-  - `fieldmatch`: Reconstructs original whole film frames by pairing matching temporal fields.
-  - `decimate`: Discards the 1 duplicate frame out of every 5, recovering the pure 23.976 fps progressive source with 100% vertical resolution intact.
-
-### 2.3 True Interlaced (Video / Concert / Sports)
-- **Mechanism**: Shot natively with 50i (PAL) or 59.94i (NTSC) interlaced video cameras (each field captured at a distinct point in time, e.g. 50 or 60 motion samples per second).
-- **Handling**: IVTC cannot be applied because no paired frames exist. `dvd-ripper` applies high-quality motion-adaptive deinterlacing:
-  `bwdif=mode=send_frame:parity=auto:deint=all`
-
-### 2.4 True Progressive (PAL 25p / NTSC 24p)
-- **Mechanism**: Entire frame captured at once with progressive sequence headers.
-- **Handling**: All deinterlacing and field-matching filters are bypassed completely, preserving maximum visual sharpness and avoiding CPU processing overhead.
+### `TelecineMetrics` Fields
+```rust
+pub struct TelecineMetrics {
+    pub total_frames: u64,
+    pub rff_frames: u64,
+    pub combed_frames: u64,
+    pub reported_field_order: FieldOrder, // TopFieldFirst | BottomFieldFirst | Progressive | Unknown
+    pub frame_rate: f64,
+    pub sequence_progressive: bool,
+}
+```
+Helper methods: `frame_ratio(count)`, `rff_ratio()`, and `combed_ratio()`.
 
 ---
 
-## 3. Cadence Detection Architecture
+## 3. Cadence Detection vs. Encoding Pipeline Filter Chain
+
+It is important to distinguish the two ways IVTC is exposed in `dvd-ripper`:
+
+### 3.1 Programmatic Cadence Analysis (`IvtcDetector` + `CadenceAnalyzer`)
+[`IvtcDetector::probe_cadence`](../src/infrastructure/ffmpeg/ivtc_detector.rs) runs a short FFmpeg `-vf idet` probe (skipping the first 30 seconds via `-ss 30`), parses stderr lines (`Repeated fields:` and `Multi frame detection:`) via `parse_idet_output`, classifies the cadence, and calls `CadenceAnalyzer::recommend_filter`:
 
 ```mermaid
 graph TD
-    MPEG2[DVD MPEG-2 Video Stream] --> Probe["IvtcDetector (FFmpeg idet probe)"]
+    Src[Video Source] --> Probe["IvtcDetector::probe_cadence() (ffmpeg -vf idet)"]
     Probe --> Parser["parse_idet_output()"]
-    Parser --> Metrics["TelecineMetrics<br/>(total_frames, rff_ratio, combed_ratio, field_order)"]
+    Parser --> Metrics["TelecineMetrics<br/>(total_frames, rff_frames, combed_frames,<br/>reported_field_order, frame_rate, sequence_progressive)"]
     Metrics --> Classify["CadenceAnalyzer::classify()"]
-    Classify --> Cadence{"Classified Cadence"}
-    Cadence -->|Soft Telecine| Soft["-vf fps=24000/1001"]
-    Cadence -->|Hard Telecine| Hard["-vf fieldmatch=order=auto:mode=pc:combmatch=full,decimate=cycle=5"]
-    Cadence -->|True Interlaced| Inter["-vf bwdif=mode=send_frame:parity=auto:deint=all"]
-    Cadence -->|Progressive| Prog["Bypass filters (untouched progressive)"]
+    Classify --> Cadence{"VideoCadence (5 variants)"}
+    Cadence -->|SoftTelecine| Soft["fps=24000/1001"]
+    Cadence -->|HardTelecine| Hard["fieldmatch=order=<tff|bff>:mode=pc:combmatch=full,decimate=cycle=5"]
+    Cadence -->|Interlaced| Inter["bwdif / yadif (parity=<tff|bff|auto>) or w3fdif"]
+    Cadence -->|MixedCadence| Mixed["fieldmatch=mode=pc:combmatch=full:combpel=80,decimate=cycle=5"]
+    Cadence -->|Progressive| Prog["None (bypass filters)"]
 ```
+
+Notice that `CadenceAnalyzer::recommend_filter` emits explicit field order (`order=tff` or `order=bff`) for `HardTelecine` and explicit parity (`parity=tff`, `parity=bff`, or `parity=auto`) for `Interlaced`.
+
+### 3.2 CLI / GUI `--detelecine` (`--ivtc`) Encoding Pipeline Filter
+When `--detelecine` (or its alias `--ivtc`) is enabled on a rip job, [`VideoFilterContributor`](../src/infrastructure/ffmpeg/pipeline.rs) inserts a universal static IVTC filter graph with automatic field-order detection and combed-frame post-deinterlacing:
+
+```text
+fieldmatch=order=auto:mode=pc:combmatch=full,yadif=deint=interlaced,decimate=cycle=5
+```
+
+- `fieldmatch=order=auto:mode=pc:combmatch=full`: Pairs fields automatically without requiring a pre-pass probe.
+- `yadif=deint=interlaced`: Cleans up any residual combed frames (such as mixed-cadence edits or interlaced credits) while leaving matched progressive frames untouched.
+- `decimate=cycle=5`: Drops the 1 duplicate frame in every 5-frame cycle to restore smooth 23.976 fps playback.
+- When `detelecine` is enabled, it takes precedence over the standard `--deinterlace` filter in `VideoFilterContributor`.
+
+See [`PRO_VIDEO_PIPELINE_AND_AUTO_CRF.md`](PRO_VIDEO_PIPELINE_AND_AUTO_CRF.md) for how `detelecine` combines with `--auto-crop`, `--denoise`, and `--tonemap`.
 
 ---
 
-## 4. Usage & Options
+## 4. Usage & Configuration
 
 ### CLI
 ```bash
-# Enable Cadence-Aware Inverse Telecine
-dvd-ripper --input D:\ --detelecine --transcode --codec hevc
+# Enable Inverse Telecine (positional input)
+dvd-ripper --cli D:\ --detelecine --transcode --codec hevc
+
+# Equivalent using the --ivtc alias
+dvd-ripper --cli D:\ --ivtc --transcode --codec h264
 ```
 
 ### TOML Configuration (`dvd-ripper.toml`)
@@ -76,5 +102,4 @@ detelecine = true
 ```
 
 ### Desktop GUI
-In the **Main Rip Panel**, check the **Cadence-Aware 3:2 Pulldown IVTC** checkbox.
-
+On the **🎬 Rip Disc** tab (in **Advanced** mode under the Pro Video Pipeline controls in [`rip_tab.rs`](../src/gui/tabs/rip_tab.rs)), check **`🎞 Inverse Telecine (IVTC)`**.

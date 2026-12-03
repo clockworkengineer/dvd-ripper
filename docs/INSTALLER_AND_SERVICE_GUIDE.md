@@ -1,124 +1,154 @@
 # Cross-Platform Installer & Service Guide
 
-`dvd-ripper` includes a standalone, cross-platform installer executable (`dvd-ripper-installer`) built directly from [`src/bin/installer.rs`](file:///c:/Users/User/.gemini/antigravity-ide/scratch/dvd-ripper/src/bin/installer.rs).
-
-The installer automates binary installation, system PATH management, FFmpeg dependency auditing, Linux `systemd` background service setup, and Linux `udev` optical disc auto-detection rules across **Windows**, **Linux**, and **macOS**.
+`dvd-ripper` provides two installation mechanisms:
+1. **`dvd-ripper-installer`** ([`src/bin/installer.rs`](../src/bin/installer.rs)): Standalone Rust installer supporting Windows, Linux, and macOS (User & System-wide installation, `PATH` updates, desktop/Start Menu shortcuts, FFmpeg `PATH` auditing, Linux `systemd`/`udev` installation, and uninstallation).
+2. **`scripts/install.sh`** ([`scripts/install.sh`](../scripts/install.sh)): One-command Unix quick installer for Linux and macOS that downloads the prebuilt GitHub Release tarball into `~/.local/bin`.
 
 ---
 
-## 1. Overview & Dual Installation Modes
-
-The installer supports two distinct installation modes:
+## 1. Dual Installation Modes (`dvd-ripper-installer`)
 
 1. **User Mode (`--user`, Default)**:
-   - Installs binaries into user-local directory without requiring Administrator or root privileges.
+   - Installs without Administrator or root privileges.
    - **Windows**: `%LOCALAPPDATA%\dvd-ripper\bin`
    - **Linux / macOS**: `~/.local/bin`
-   - Automatically appends installation path to user environment `PATH`.
+   - Updates User `PATH` and registers user application shortcuts.
 
 2. **System-Wide Mode (`--system`)**:
-   - Installs binaries system-wide (requires Administrator / root privileges).
-   - **Windows**: `%ProgramFiles%\dvd-ripper`
+   - Requires Administrator (Windows) or `sudo`/root (Linux/macOS).
+   - **Windows**: `%ProgramFiles%\DVD Ripper`
    - **Linux / macOS**: `/usr/local/bin`
-   - Configures system-wide `PATH` environment variables.
+   - Updates Machine `PATH` (Windows) or shell profiles (Unix) and optionally installs Linux `systemd` + `udev` units.
 
 ---
 
-## 2. Installer Command-Line Syntax
+## 2. Installer Command-Line Syntax & Options
 
 ```bash
 dvd-ripper-installer [OPTIONS]
 ```
 
-### Options Reference Table
-
-| Flag / Option | Description |
-|---|---|
-| `--user` | Install binary for current user (Default mode). |
-| `--system` | Install binary system-wide (Requires Administrator / root privileges). |
-| `-d, --dir <DIR>` | Custom destination directory override for binary files. |
-| `--service` | Install Linux `systemd` background service (`dvd-ripper.service`) and `udev` disc insertion rules (`99-dvd-ripper.rules`). |
-| `-u, --uninstall` | Uninstall `dvd-ripper`, remove binaries, clean PATH, and remove services. |
-| `-y, --yes` | Non-interactive mode (automatically answer yes to interactive prompts). |
+| Flag / Option | Short | Default | Description |
+|---|---|---|---|
+| `--user` | | `true` | Install binary for the current user. |
+| `--system` | | `false` | Install binary system-wide (requires Administrator / root). |
+| `--dir <DIR>` | `-d` | *Auto* | Custom destination installation directory override. |
+| `--service` | | `false` | Install Linux `systemd` service (`dvd-ripper.service`) and `udev` rules (`99-dvd-ripper.rules`). |
+| `--uninstall` | `-u` | `false` | Uninstall binary, shortcuts, and (on Linux `--system`) systemd/udev files. |
+| `--yes` | `-y` | `false` | Non-interactive mode (automatically confirm prompts). |
 
 ---
 
 ## 3. Step-by-Step Installation Workflows
 
-### 3.1 Standard User Installation (Linux / macOS / Windows)
-
+### 3.1 Build & Install from Source (Windows / Linux / macOS)
 ```bash
-# 1. Build release binaries
+# 1. Build release binaries (dvd-ripper + dvd-ripper-installer)
 cargo build --release
 
 # 2. Run user-level installer
-cargo run --bin dvd-ripper-installer
+cargo run --release --bin dvd-ripper-installer
 ```
 
-### 3.2 System-Wide Installation with Linux Systemd Appliance Service
-
+### 3.2 System-Wide Linux Appliance Install (systemd + udev)
 ```bash
-# Run system-wide installer with background daemon service and udev rules
 sudo target/release/dvd-ripper-installer --system --service -y
 ```
 
----
+### 3.3 Quick Unix Prebuilt Installer (`scripts/install.sh`)
+On Linux (`x86_64`, `aarch64`) and macOS (`x86_64`, `arm64`), [`scripts/install.sh`](../scripts/install.sh) fetches `dvd-ripper-<target>.tar.gz` from the latest GitHub Release using `curl` or `wget`, installs `dvd-ripper` (and `dvd-ripper-installer` if bundled) into `~/.local/bin` with `0755` permissions, and checks whether `~/.local/bin` is on `PATH`:
 
-## 4. Automated Dependency & System Audit
-
-During execution, `dvd-ripper-installer`:
-
-1. **FFmpeg Auditing**: Checks if `ffmpeg` is available in system `PATH` and verifies version compatibility. Reports warnings if FFmpeg lacks `dvdvideo` demuxer support.
-2. **Binary Copying**: Locates compiled release binary (`dvd-ripper`) and copies it to the target installation directory.
-3. **PATH Management**:
-   - **Windows**: Updates User or System `PATH` registry environment keys (`HKCU\Environment` or `HKLM\System\CurrentControlSet\Control\Session Manager\Environment`).
-   - **Linux / macOS**: Appends export lines to `~/.bashrc`, `~/.zshrc`, or updates `/etc/profile.d/dvd-ripper.sh`.
+```bash
+curl -fsSL https://raw.githubusercontent.com/clockworkengineer/dvd-ripper/main/scripts/install.sh | bash
+```
 
 ---
 
-## 5. Linux Systemd Service & Udev Rules Integration
+## 4. What `dvd-ripper-installer` Does Step by Step
 
-When `--service` is specified on Linux system-wide installs:
+1. **FFmpeg `PATH` Audit (`audit_ffmpeg`)**:
+   - Executes `ffmpeg -version` to check whether `ffmpeg` is accessible on `PATH` and prints the detected version banner or OS-specific installation hints if missing.
+   - *(Note: `audit_ffmpeg` checks `ffmpeg` availability only; verify `dvdvideo` demuxer support separately with `ffmpeg -demuxers | grep dvdvideo` — see [Dependencies Installation](DEPENDENCIES_INSTALLATION.md).)*
+2. **`[1/4]` Copy Binary & Handle Locked Executables**:
+   - Searches `./`, `target/release/`, `target/debug/`, and the installer's sibling directory for `dvd-ripper` / `dvd-ripper.exe`.
+   - On **Windows**, if an existing `dvd-ripper.exe` at the target path is locked by a running process, the installer runs `taskkill /F /IM dvd-ripper.exe`, waits 500 ms, and overwrites it cleanly.
+   - On **Unix**, sets executable permissions (`0755`).
+3. **`[2/5]` Configure `PATH`**:
+   - **Windows**: Updates User or Machine `Path` via `[Environment]::SetEnvironmentVariable` in PowerShell.
+   - **Linux / macOS**: If the install directory is not yet in `PATH`, appends `export PATH="<target_dir>:$PATH"` to any existing `~/.bashrc`, `~/.zshrc`, and `~/.profile` files.
+4. **`[3/5]` Register Application Shortcuts**:
+   - **Windows**: Creates `DVD Ripper.lnk` shortcuts in both the **Start Menu (`Programs`)** and **Desktop** via `WScript.Shell`.
+   - **Linux / macOS**: Writes `~/.local/share/applications/dvd-ripper.desktop`.
+5. **`[4/5]` Linux `systemd` & `udev` Integration**:
+   - When `--system` or `--service` is passed on Linux, copies `contrib/dvd-ripper.service` → `/etc/systemd/system/dvd-ripper.service` (`systemctl daemon-reload`) and `contrib/99-dvd-ripper.rules` → `/etc/udev/rules.d/99-dvd-ripper.rules` (`udevadm control --reload-rules`).
+6. **`[5/5]` Final Verification Summary**: Prints the installed executable path and quick launch commands.
 
-### 5.1 Systemd Unit File Installation (`contrib/dvd-ripper.service`)
-Copies unit file to `/etc/systemd/system/dvd-ripper.service`:
+---
+
+## 5. Linux `systemd` Service & `udev` Rules
+
+### 5.1 Systemd Unit (`contrib/dvd-ripper.service`)
+Installed to `/etc/systemd/system/dvd-ripper.service` (using positional `/dev/sr0` for the optical drive argument):
 
 ```ini
 [Unit]
-Description=DVD Ripper Appliance Daemon
-After=network.target
+Description=DVD Ripper Embedded Appliance Daemon
+After=network.target local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/dvd-ripper --daemon
+User=root
+ExecStart=/usr/local/bin/dvd-ripper --daemon /dev/sr0 --out-dir /media/storage
 Restart=always
 RestartSec=5
+ProtectSystem=full
+ProtectHome=no
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-### 5.2 Udev Disc Insertion Auto-Trigger (`contrib/99-dvd-ripper.rules`)
-Copies udev rules to `/etc/udev/rules.d/99-dvd-ripper.rules`:
+Enable and monitor the service:
+```bash
+sudo systemctl enable --now dvd-ripper.service
+sudo systemctl status dvd-ripper.service
+journalctl -u dvd-ripper.service -f
+```
+
+### 5.2 Udev Disc Insertion Rule (`contrib/99-dvd-ripper.rules`)
+Installed to `/etc/udev/rules.d/99-dvd-ripper.rules`:
 
 ```udev
-# Trigger dvd-ripper daemon scan on optical disc insertion
-ACTION=="change", SUBSYSTEM=="block", KERNEL=="sr*", ENV{ID_CDROM_MEDIA_DVD}=="1", TAG+="systemd", ENV{SYSTEMD_WANTS}="dvd-ripper.service"
+# Automatically trigger DVD Ripper daemon on optical disc insertion (/dev/sr0)
+SUBSYSTEM=="block", KERNEL=="sr[0-9]*", ACTION=="change", ENV{DISK_MEDIA_CHANGE}=="1", RUN+="/bin/systemctl restart dvd-ripper.service"
 ```
+
+> [!WARNING]
+> **Single-Drive vs. Multi-Drive Pool Caveat**: Restarting `dvd-ripper.service` on `DISK_MEDIA_CHANGE` is suited for single-drive setups. If you run a concurrent multi-drive pool (`--drive-pool "/dev/sr0,/dev/sr1"`), disable or omit this udev restart rule—otherwise inserting a disc in `/dev/sr1` will restart the daemon and abort an active rip on `/dev/sr0`. The built-in daemon drive watcher already polls all drives in the pool without requiring a service restart.
 
 ---
 
 ## 6. Uninstallation Procedure
 
-To completely remove `dvd-ripper` from your system:
-
 ```bash
-# Run uninstaller
+# User installation
 dvd-ripper-installer --uninstall -y
+
+# System-wide installation (Linux/macOS with sudo; Windows as Administrator)
+sudo dvd-ripper-installer --system --uninstall -y
 ```
 
-The uninstaller:
-- Deletes installed binary files from installation directory.
-- Restores original `PATH` environment variables.
-- Stops and disables `dvd-ripper.service` systemd daemon (on Linux).
-- Removes `/etc/udev/rules.d/99-dvd-ripper.rules` (on Linux).
+What `--uninstall` removes:
+- Deletes the installed `dvd-ripper` binary and removes the target directory if it is now empty.
+- Removes Start Menu & Desktop shortcuts on Windows, or `~/.local/share/applications/dvd-ripper.desktop` on Unix.
+- On Linux with `--system`, stops and disables `dvd-ripper.service`, removes `/etc/systemd/system/dvd-ripper.service` and `/etc/udev/rules.d/99-dvd-ripper.rules`, and runs `systemctl daemon-reload`.
+- **Preserves `PATH` and User Data**: `--uninstall` does **not** strip existing `PATH` entries and preserves `~/.dvd-ripper/` (`config.toml`, `ripping_history.json`, `disc_cache.json`, `boxsets.json`).
+
+---
+
+## 7. Related Guides
+
+- [Dependencies Installation](DEPENDENCIES_INSTALLATION.md)
+- [Daemon Appliance Mode](DAEMON_APPLIANCE_MODE.md)
+- [Docker Deployment Guide](DOCKER_DEPLOYMENT.md)
+- [Documentation Index](README.md)

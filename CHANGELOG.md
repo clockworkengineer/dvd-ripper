@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Blu-ray (`BDMV` / AACS) & Multi-Format Optical Disc Support**:
+  - Automatic optical format detection (`OpticalDiscFormat`: DVD-Video `VIDEO_TS`, Blu-ray `BDMV` + `/AACS` encryption detection, and Audio CD `CDDA`).
+  - MakeMKV robot-mode title probing (`probe_disc_titles`) filtering `.mpls` playlists from duplicate `.m2ts` streams, plus `TranscoderRegistry::build_transcoder_for_disc` format-aware engine cascades.
+  - Format-aware Desktop GUI disc pills, callout banners, and dynamic engine chip bar (`src/gui/components/engine_selector.rs`) that automatically disables incompatible engines and prevents accidental DVD-only failures on Blu-ray discs.
+- **Zero-Dependency FIPS 180-4 SHA-256 Checksums**:
+  - Replaced placeholder checksums with pure-Rust NIST-verified `Sha256` (`src/infrastructure/storage/hash.rs`) writing `<video>.<ext>.sha256` sidecars via `ChecksumPostProcessor`.
+- **Unified Cross-Surface Rip Orchestration & Canonical Defaults**:
+  - Introduced `ExecuteRipPlanUseCase` (`src/application/execute_rip_plan.rs`) and promoted `RipLifecycleExecutor` (`src/application/lifecycle.rs`) to unify ISO, TV batch, single TV episode, and movie execution across CLI, Daemon, REST API, and Desktop GUI.
+  - Added `src/domain/defaults.rs` as the single source of truth for CLI, TOML config, domain specs, and GUI defaults.
+  - Added typed `ProgressEvent` variants (`DetectionFailed`, `BenchmarkFailed`, `AutoCrfReady`) and background async Auto-CRF probing in `GuiApplicationController`.
+  - Added `NotificationEvent::DiscDetected` routed through `AppContainer.notifier`.
+- **Comprehensive Documentation Expansion**:
+  - Added 9 new documentation guides including a central hub (`docs/README.md`), `MIGRATION_GUIDE.md`, `BLURAY_AND_OPTICAL_FORMATS.md`, `POST_PROCESSING_PIPELINE.md`, `METADATA_AND_DISC_CACHING.md`, `ISO_ARCHIVAL_AND_SECTOR_RESCUE.md`, `PRO_VIDEO_PIPELINE_AND_AUTO_CRF.md`, `NOTIFICATIONS_AND_SMART_HOME.md`, and `DOCKER_DEPLOYMENT.md`, and audited all 41 existing guides against the source code.
+
+### Changed
+- **8-Phase Repository-Wide DRY Refactor (`cb5f625`)**:
+  - Extracted shared primitives into `src/infrastructure/storage/{fs_util,hash,boxset,job_queue,output_paths}.rs`, `src/infrastructure/system/{http,process,sync,win32}.rs`, `src/infrastructure/engines/process.rs`, `src/infrastructure/ffmpeg/prober.rs`, and `src/infrastructure/ocr/srt.rs`.
+  - Unified binary IFO/PGC/BCD parsing in `ifo_parser.rs` (eliminating duplicated parsing in `native_cell_extractor.rs`) and consolidated engine aliases in `EngineDescriptor::aliases`.
+  - Aliased `api::ApplianceStatusInfo` to `domain::entities::disc::DriveStatusInfo`, unified Prometheus metric snapshots with `/api/status`, and standardized `DualOutputRipUseCase::new` parameter ordering.
+  - Refactored the Desktop GUI into `DiscFormatStyle`, shared `encoding_controls.rs` / `form_widgets.rs`, cached drive & disk-space polling off the UI render loop, and state-slice structs + typed `*TabAction` enums across all 6 tabs.
+  - Centralized reusable mocks in `src/domain/ports/testing.rs` (`InMemoryFingerprintRepository`, `InMemoryBoxSetRepository`, `MockDiscInspector`, `RecordingPostProcessor`, `TestTempDir::file`), added `TranscodeJob::new` and `TestRipHarness`, and removed all stale `#[allow(dead_code)]` annotations.
+  - Verified full suite: **387 automated tests** (`343` lib unit, `4` installer, `5` CLI integration, `15` LSP contract, `20` doc-tests) with 0 warnings across `core`, `clippy -D warnings`, `rustdoc`, and `bench --no-run`.
+
+### Removed (Breaking for Legacy Root Imports)
+- Hard-deleted all **9 deprecated legacy root facade modules** (`src/{dvd,ffmpeg,history,imdb,iso,mqtt,ocr,queue,utils}.rs`) and removed `#![allow(deprecated)]` from `src/lib.rs` (see `docs/MIGRATION_GUIDE.md`).
+- Pruned 5 unused CLI `*Config` structs (`TranscodeConfig`, `AudioSubtitleConfig`, `StorageConfig`, `IntegrationConfig`, `TvModeConfig`) and dead internal API endpoint wrappers.
+
+### Fixed
+- Eliminated duplicate history recording, cover artwork writing, and tray ejection in the Desktop GUI; wired GUI `nfo` setting and subtitle OCR sidecars through `ExecuteRipPlanUseCase`.
+- Fixed `apply_standard_transcode_encoding` skipping software codec selection when `hwaccel = "copy"` in Stage-2 MakeMKV+FFmpeg pipelines.
+- Fixed GUI remaining stuck in busy state upon drive benchmark failure, fixed `"superfast"` speed preset drift between Rip and Settings tabs, and fixed History tab status coloring for `"Completed"` records.
+- Fixed `Dockerfile` (Rust `1.85` for Edition 2024, positional `/dev/sr0`, `EXPOSE 8080`), `docker-compose.yml` port mapping, and `contrib/dvd-ripper.service` positional `/dev/sr0`.
+
 ## [0.4.0] - 2026-11-13
 
 ### Added

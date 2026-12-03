@@ -1,8 +1,8 @@
 # Zero-Allocation Stream Parsing & Performance Specification - `dvd-ripper`
 
-During high-speed DVD ripping and transcoding, subprocesses (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`) emit dozens to hundreds of diagnostic and progress lines per second over standard I/O pipes. 
+During high-speed DVD/Blu-ray ripping and transcoding, subprocesses (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`) emit dozens to hundreds of diagnostic and progress lines per second over standard I/O pipes.
 
-In high-throughput server appliances, multi-drive concurrent pools, and embedded devices, using regular expressions or heap string allocations (such as `String::split().collect::<Vec<&str>>()`) during progress parsing causes memory fragmentation, CPU cache thrashing, and unnecessary memory allocations.
+In high-throughput server appliances, multi-drive concurrent pools, and embedded devices, using regular expressions or heap string allocations (such as `String::split().collect::<Vec<&str>>()`) during progress parsing causes memory churn and avoidable CPU overhead.
 
 This document details `dvd-ripper`'s **Zero-Allocation Stream Parsing** architecture and pure binary IFO fast-path inspection.
 
@@ -13,7 +13,7 @@ This document details `dvd-ripper`'s **Zero-Allocation Stream Parsing** architec
 ```mermaid
 graph TD
     RawStream["Subprocess I/O Pipe<br/>(Raw byte stream &[u8])"]
-    
+
     subgraph Zero_Alloc_Pipeline ["Zero-Allocation Pipeline (0 heap allocations)"]
         Scanner["Byte Window Scanner<br/>(windows(N), position)"]
         FieldExtractor["In-Place Key-Value Extractor<br/>(extract_kv_field_bytes)"]
@@ -30,7 +30,7 @@ graph TD
 
 ## 2. Zero-Allocation FFmpeg Progress Parsing
 
-The FFmpeg progress parser ([`src/infrastructure/ffmpeg/progress_parser.rs`](file:///c:/Users/User/.gemini/antigravity-ide/scratch/dvd-ripper/src/infrastructure/ffmpeg/progress_parser.rs)) operates directly on borrowed byte slices (`&[u8]`) without allocating intermediate strings or vectors.
+The FFmpeg progress parser ([`src/infrastructure/ffmpeg/progress_parser.rs`](../src/infrastructure/ffmpeg/progress_parser.rs)) operates directly on borrowed byte slices (`&[u8]`) without allocating intermediate strings or vectors.
 
 ### 2.1 The `ProgressSlice` View
 
@@ -46,14 +46,17 @@ pub struct ProgressSlice<'a> {
 
 ### 2.2 Key-Value Extraction via Direct Byte Windows
 
-Rather than splitting strings or compiling regular expressions, fields are extracted by searching for matching byte slices:
+Rather than splitting strings into `Vec`s or compiling regular expressions, fields are extracted directly by scanning byte windows and slicing on ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`):
 
 ```rust
 pub fn extract_kv_field_bytes<'a>(bytes: &'a [u8], key: &[u8]) -> Option<&'a str> {
+    if key.is_empty() {
+        return None;
+    }
     if let Some(pos) = bytes.windows(key.len()).position(|w| w == key) {
         let after_key = &bytes[pos + key.len()..];
         let val_bytes = after_key
-            .split(|&b| b == b' ' || b == b'\r' || b == b'\n')
+            .split(|&b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
             .find(|part| !part.is_empty())?;
         std::str::from_utf8(val_bytes).ok()
     } else {
@@ -79,12 +82,12 @@ assert_eq!(metrics.time_secs, Some(90.5));
 
 ## 3. Zero-Allocation MakeMKV Split-Iterator Parsing
 
-In [`MakeMkvTranscoder`](file:///c:/Users/User/.gemini/antigravity-ide/scratch/dvd-ripper/src/infrastructure/engines/makemkv.rs), MakeMKV robot mode emits lines in the format:
+In [`MakeMkvTranscoder`](../src/infrastructure/engines/makemkv.rs), MakeMKV robot mode emits progress lines in the format:
 ```text
 PRGV:current,total,max
 ```
 
-### Previous Vector Allocation Approach:
+### Previous Vector Allocation Approach
 ```rust
 // Inefficient: allocates a Vec on every single progress line (dozens per second)
 let parts: Vec<&str> = line[5..].split(',').collect();
@@ -93,7 +96,7 @@ let total = parts[1].trim().parse::<f64>().ok()?;
 let max = parts[2].trim().parse::<f64>().ok()?;
 ```
 
-### Zero-Allocation Split-Iterator Approach:
+### Zero-Allocation Split-Iterator Approach
 ```rust
 // Optimal: zero allocations; steps through the iterator in-place on the stack
 pub fn parse_progress_line(line: &str) -> Option<f64> {
@@ -120,12 +123,12 @@ pub fn parse_progress_line(line: &str) -> Option<f64> {
 
 ## 4. Sub-10ms Binary IFO Probing Fast-Path
 
-When an optical disc is inserted, inspecting available titles traditionally required spawning an external FFmpeg subprocess (`ffmpeg -f dvdvideo -i D:`), which incurs:
-- Process creation and dynamic linker overhead (~50–150ms).
+When an optical disc is inserted, inspecting available titles via an external FFmpeg subprocess (`ffmpeg -f dvdvideo ...`) incurs:
+- Process creation and dynamic linker overhead (~50–150 ms).
 - Full sector tree scanning via `libdvdread` (~2.5–4.0 seconds).
 - Potential drive laser thrashing on protected gaps.
 
-`dvd-ripper` implements a pure Rust binary parser ([`src/infrastructure/optical/ifo_parser.rs`](file:///c:/Users/User/.gemini/antigravity-ide/scratch/dvd-ripper/src/infrastructure/optical/ifo_parser.rs)) that directly parses binary `VIDEO_TS.IFO` structures in **under 10 milliseconds**:
+`dvd-ripper` implements a pure Rust binary parser ([`src/infrastructure/optical/ifo_parser.rs`](../src/infrastructure/optical/ifo_parser.rs)) that parses `VIDEO_TS.IFO` and `VTS_xx_0.IFO` (with `.BUP` fallback) directly in **under 10 milliseconds**:
 
 ```mermaid
 graph LR
@@ -145,10 +148,18 @@ graph LR
 
 ---
 
-## 5. Performance Verification
+## 5. Performance & Regression Verification
 
-The zero-allocation parsers and pure binary IFO readers are verified by dedicated benchmark and regression tests:
+Both unit tests and Criterion micro-benchmarks ([`benches/benchmarks.rs`](../benches/benchmarks.rs)) verify correctness and throughput:
+
 ```bash
+# Run unit tests for zero-allocation parsers
 cargo test --lib infrastructure::ffmpeg::progress_parser::tests
 cargo test --lib infrastructure::engines::makemkv::tests
+
+# Run Criterion micro-benchmarks comparing str vs zero-alloc byte parsing
+cargo bench ffmpeg_progress_parser
+
+# Run full benchmark suite (progress parser, 4 MiB sector copy, heuristics)
+cargo bench
 ```

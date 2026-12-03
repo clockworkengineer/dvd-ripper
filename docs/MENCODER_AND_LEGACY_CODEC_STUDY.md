@@ -2,7 +2,7 @@
 
 > **Author**: Engineering Architecture Team  
 > **Topic**: Feasibility & Utility of Integrating MEncoder into `dvd-ripper`  
-> **Document Version**: 1.0.0  
+> **Document Version**: 1.1.0  
 > **Applies to**: `dvd-ripper` Architecture & Engine Evaluation  
 
 ---
@@ -12,27 +12,27 @@
 **Question**: *Would it be possible and even useful to add MEncoder support to `dvd-ripper`?*
 
 **Verdict**:
-- **Possibility**: **Yes**, integrating MEncoder as a 5th pluggable transcoder engine (`MEncoderTranscoder` implementing `domain::ports::transcoder::Transcoder`) is straightforward due to `dvd-ripper`'s Clean Architecture port abstraction.
-- **Utility**: **Marginal to Deprecated for Modern Workflows**. MEncoder (part of the historical MPlayer 1.x codebase, largely unmaintained since ~2016–2019) has been decisively superseded by modern FFmpeg (`libavcodec`/`libavformat`), HandBrake (`libdvdnav`), and `dvd-ripper`'s Native Rust IFO Cell Extractor. However, it retains niche value for retro-computing workflows requiring legacy MPEG-4 ASP (`Xvid`/`DivX`) or legacy AVI container packaging.
+- **Possibility**: **Yes**. Integrating MEncoder as a **6th** pluggable concrete transcoder engine (`MEncoderTranscoder` implementing `domain::ports::transcoder::Transcoder`, registered via `TranscoderFactory` in `TranscoderRegistry`) is straightforward due to `dvd-ripper`'s Clean Architecture port abstraction.
+- **Utility**: **Marginal to Deprecated for Modern Workflows**. MEncoder (part of the historical MPlayer 1.x codebase, largely unmaintained since ~2016–2019) has been decisively superseded by modern FFmpeg (`libavcodec`/`libavformat`), HandBrake (`libdvdnav`/`libbluray`), MakeMKV, and `dvd-ripper`'s Native Rust IFO Cell Extractor. It retains niche value only for retro-computing workflows requiring legacy MPEG-4 ASP (`Xvid`/`DivX`) or `.avi` container packaging.
 
 ---
 
 ## 2. Comparative Engineering Matrix
 
-The table below contrasts **MEncoder** against the four engines currently implemented in `dvd-ripper`:
+The table below contrasts **MEncoder** against the **five** concrete engines currently registered in `TranscoderRegistry` ([`registry.rs`](../src/infrastructure/engines/registry.rs)):
 
-| Architecture Attribute | MEncoder (MPlayer) | FFmpeg (`dvdvideo`) | HandBrakeCLI | MakeMKV | Native Rust IFO Extractor |
-|---|---|---|---|---|---|
-| **Maintenance Status** | Legacy / Inactive (~2019) | Active (Monthly releases) | Active (Continuous) | Active (Proprietary updates) | Active (In-tree Rust 2024) |
-| **DVD Demuxer Basis** | `libdvdread` / `libdvdnav` fork | `libavformat` `dvdvideo` | Custom patched `libdvdnav` | Proprietary bus-level scanner | Pure Rust sector parser (`VTS_PGCITI`) |
-| **ARccOS Bad-Sector Gap Traps** | Prone to read lockups / stalls | Stalls without `-err_detect` | Good recovery | Excellent bus-key bypass | **Deterministic `.BUP` fallback & gap stepping** |
-| **Output Containers** | AVI, raw MPEG, partial MP4/MKV | MP4, MKV, WebM, TS, MOV | MP4, MKV, WebM | MKV only | Pure lossless stream tee to MP4/MKV |
-| **Modern Codecs (HEVC, AV1)** | ❌ Unsupported / Incomplete | ✅ `libx265`, `libsvtav1`, `rav1e` | ✅ `libx265`, `svt-av1` | ❌ Passthrough only | ✅ Stream tee into modern encoders |
-| **Hardware Acceleration** | ❌ None (Legacy software only) | ✅ NVENC, VAAPI, QSV, AMF | ✅ NVENC, QuickSync, VCE | ❌ N/A (Lossless remux) | ✅ Direct pipe to hardware encoders |
-| **Color Depth** | 8-bit YUV420p only | 8-bit, 10-bit, 12-bit | 8-bit, 10-bit | Lossless native | Native disc depth |
-| **Audio Loudness Normalization** | ❌ Primitive volume filter | ✅ EBU R128 (`loudnorm`) | ❌ Basic DRC/gain | ❌ Passthrough only | ✅ Direct pipe to EBU R128 |
-| **Subtitles Handling** | Raw VobSub extraction (`vobsubout`) | Bitmaps losslessly in MKV, burn-in | Soft VOBSUB in MKV, burn-in | Soft VOBSUB in MKV | OCR Sidecar + CLUT Normalizer |
-| **Multithreading Scalability** | Limited (single or 2-thread) | Full multi-core + slice threading | Optimized multi-core worker pool | Fast I/O bottlenecked | Asynchronous tokio / crossbeam pipeline |
+| Architecture Attribute | MEncoder (MPlayer) | FFmpeg (`dvdvideo`) | Native Rust IFO (`native`) | HandBrakeCLI (`handbrake`) | MakeMKV (`makemkv`) | MakeMKV + FFmpeg (`makemkv+ffmpeg`) |
+|---|---|---|---|---|---|---|
+| **Maintenance Status** | Legacy / Inactive (~2019) | Active | Active (In-tree Rust 2024) | Active | Active | Active |
+| **Disc Format Support** | DVD-Video | DVD-Video, Audio CD | DVD-Video | DVD-Video, Unencrypted BD | DVD-Video, Blu-ray (AACS/BD+) | DVD-Video, Blu-ray (AACS/BD+) |
+| **Demuxer / Reader Basis** | `libdvdread` / `libdvdnav` fork | `libavformat` `dvdvideo` | Pure Rust IFO/VOB sector parser (`VTS_PGCITI` / `C_PBIT`) | `libdvdnav` / `libbluray` | Native bus-level scanner | Stage 1 MakeMKV + Stage 2 FFmpeg |
+| **ARccOS Bad-Sector Gap Traps** | Prone to read lockups / stalls | Requires `-err_detect ignore_err` | **Deterministic `.BUP` fallback & 2048-byte sector stepping** | Good recovery | Excellent bus-key bypass | Excellent bus-key bypass |
+| **Output Containers** | AVI, raw MPEG, partial MP4/MKV | MP4, MKV, MPEG-PS | Pure Rust `.mpg`/`.vob`, or `.mkv`/`.mp4` via FFmpeg | MP4, MKV, WebM | MKV only | MP4, MKV |
+| **Modern Codecs (HEVC, AV1)** | ❌ Unsupported / Incomplete | ✅ `libx265`, `libsvtav1` | ✅ Via FFmpeg Stage 2 | ✅ `x265`, `svt_av1` | ❌ Lossless passthrough | ✅ `libx265`, `libsvtav1` |
+| **Hardware Acceleration** | ❌ None (Software only) | ✅ NVENC, QSV, VAAPI, V4L2 | ✅ Via FFmpeg Stage 2 | ✅ Vendor encoders | ❌ N/A (Lossless remux) | ✅ NVENC, QSV, VAAPI, V4L2 |
+| **Audio Loudness Normalization** | ❌ Primitive volume filter | ✅ EBU R128 (`loudnorm`) | ✅ EBU R128 via FFmpeg Stage 2 | ❌ Basic DRC/gain | ❌ Passthrough only | ✅ EBU R128 via FFmpeg Stage 2 |
+| **Subtitles Handling** | Raw VobSub extraction (`vobsubout`) | DVD/SRT in MKV, burn-in, Tesseract OCR sidecars | MKV subtitle pass-through via FFmpeg | Soft VobSub in MKV | Lossless VobSub / PGS in MKV | MKV subtitle pass-through |
+| **I/O & Threading Model** | Legacy 1–2 threads | Multi-core + slice threading | **Synchronous `std::fs` sector I/O** (64 KiB reads, 1 MiB `BufWriter`) | Multi-core worker pool | Optical I/O bound | Sequential 2-stage pipeline |
 
 ---
 
@@ -40,36 +40,40 @@ The table below contrasts **MEncoder** against the four engines currently implem
 
 ### 3.1 DVD Navigation & Protection Traps
 MEncoder interfaces with optical media using `dvd://<title_num> -dvd-device <drive>`. While historically effective:
-- **Lionsgate/Disney Decoy Playlists**: MEncoder lacks playlist clustering heuristics and will frequently select a 90-minute decoy title containing scrambled chapter sequences.
-- **Sony ARccOS Corrupted Sectors**: When encountering an intentionally damaged sector in an unreferenced gap, MEncoder's internal read loop often enters an infinite retry state or aborts with `Read error at sector X`, unlike `dvd-ripper`'s `scsi_controller` which steps across gap traps with focus-coil thermal rest pauses.
+- **Lionsgate/Disney Decoy Playlists**: MEncoder lacks structural playlist clustering heuristics and can select decoy titles containing scrambled chapter sequences.
+- **Sony ARccOS Corrupted Sectors**: When encountering an intentionally damaged sector in an unreferenced gap, MEncoder's read loop often hangs or aborts with read errors. By contrast, `dvd-ripper`'s [`native_cell_extractor.rs`](../src/infrastructure/engines/native_cell_extractor.rs) parses `C_PBIT` sector spans directly, skips unreferenced bad-sector gaps, drops from 64 KiB chunks to single 2048-byte sector reads on errors, and trips its 2-sector / 8-block circuit breakers to hand off cleanly to `AutoFallbackTranscoder`.
 
 ### 3.2 Telecine & Cadence Restoration
-- **MEncoder**: Offers the celebrated `pullup` filter (`-vf pullup,softskip`). For standard 3:2 NTSC pulldown, `pullup` is historically renowned for its field-matching ability.
-- **FFmpeg Alternative**: FFmpeg's modern `fieldmatch + decimate` filter chain matches or exceeds `pullup` performance while supporting frame-accurate multi-threading and temporal lookahead:
+- **MEncoder**: Offered the well-known `pullup` filter (`-vf pullup,softskip`) for 3:2 NTSC pulldown.
+- **FFmpeg Alternative**: FFmpeg's `fieldmatch + decimate` chain matches or exceeds `pullup` while supporting multi-threading and frame-accurate cadence matching:
   ```bash
-  ffmpeg -i input.vob -vf "fieldmatch=mode=pc:combmatch=full,decimate" -c:v libx264 -crf 18 output.mp4
+  ffmpeg -i input.vob -vf "fieldmatch=order=auto:combmatch=full,yadif=deint=interlaced,decimate" -c:v libx264 -crf 20 output.mp4
   ```
-- **`dvd-ripper` Heuristic**: `dvd-ripper` implements cadence inspection directly on MPEG-2 bitstream flags (`RFF`/`TFF`), detecting when soft-telecine flags can be losslessly dropped without re-encoding.
+- **`dvd-ripper` Heuristic**: [`telecine.rs`](../src/domain/heuristics/telecine.rs) inspects MPEG-2 Repeat First Field (`RFF`) and Top Field First (`TFF`) flag ratios (`VideoCadence`) and recommends targeted IVTC vs. deinterlace filters. See [`TELECINE_AND_IVTC_CADENCE.md`](TELECINE_AND_IVTC_CADENCE.md).
 
 ### 3.3 Container Limitations: Why AVI is Obsolete for Modern Homelabs
 MEncoder's primary output target was the Audio Video Interleave (`.avi`) container format:
-1. **No Native H.264 / HEVC / AV1 Timing**: AVI has no native support for variable frame rate (VFR), B-frame timecode offsets, or modern video bitstream packaging.
-2. **Subtitles Incompatibility**: Modern media servers (Plex, Jellyfin) cannot stream soft subtitles muxed into AVI files; they require Matroska (`.mkv`) or MP4 (`.mp4`) with sidecar SubRip (`.srt`).
-3. **No Spatial Audio**: Multi-channel AAC, Dolby Atmos, and E-AC-3 streams cannot be legally encapsulated in legacy AVI without out-of-spec hacks.
+1. **No Native H.264 / HEVC / AV1 Timing**: AVI lacks proper native support for variable frame rate (VFR), modern B-frame PTS/DTS offsets, and HEVC/AV1 bitstream framing.
+2. **Subtitles Incompatibility**: Modern media servers (Plex, Jellyfin, Emby) rely on Matroska (`.mkv`) or MP4 (`.mp4`) plus UTF-8 SubRip (`.srt`) sidecars.
+3. **No Modern Spatial Audio**: Multi-channel AAC, E-AC-3, TrueHD, and Dolby Atmos cannot be cleanly packaged in legacy AVI.
 
 ---
 
 ## 4. Feasibility: Designing an Optional MEncoder Adapter
 
-Should legacy MPEG-4 ASP / Xvid compatibility ever be required, `dvd-ripper`'s architecture allows integrating MEncoder with zero changes to existing engines:
+Should legacy MPEG-4 ASP / Xvid compatibility ever be required, `dvd-ripper`'s [`Transcoder`](../src/domain/ports/transcoder.rs) port and [`TranscoderRegistry`](../src/infrastructure/engines/registry.rs) allow adding a 6th engine with zero changes to existing engines:
 
 ### 4.1 Interface Implementation (`MEncoderTranscoder`)
 ```rust
-use crate::domain::ports::transcoder::{Transcoder, TranscodeProgressObserver};
-use crate::domain::ports::TranscodeOptions;
-use anyhow::{Result, Context};
-use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Context, Result, bail};
+
+use crate::domain::ports::transcoder::{
+    EngineCapabilities, ProgressObserver, TranscodeJob, TranscodeOptions, Transcoder,
+};
 
 pub struct MEncoderTranscoder {
     mencoder_path: String,
@@ -86,8 +90,7 @@ impl MEncoderTranscoder {
 
     pub fn is_available(mencoder_path: &str) -> bool {
         Command::new(mencoder_path)
-            .arg("-ovc")
-            .arg("help")
+            .args(["-ovc", "help"])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -95,42 +98,56 @@ impl MEncoderTranscoder {
 }
 
 impl Transcoder for MEncoderTranscoder {
-    fn execute_job(
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities::new("mencoder", false, false, false, false)
+    }
+
+    fn transcode(
         &self,
-        dvd_path: &Path,
-        title_num: u32,
-        output_file: &Path,
-        observer: Option<&dyn TranscodeProgressObserver>,
-        cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        job: &TranscodeJob,
+        observer: Option<&dyn ProgressObserver>,
+        _cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
+        if let Some(obs) = observer {
+            obs.on_log(&format!(
+                "[MEncoder] Encoding title #{} -> {}",
+                job.title_number,
+                job.output_path.display()
+            ));
+        }
+
         let mut cmd = Command::new(&self.mencoder_path);
-        cmd.arg(format!("dvd://{}", title_num))
-           .arg("-dvd-device").arg(dvd_path)
-           .arg("-ovc").arg("xvid")
-           .arg("-xvidencopts").arg("pass=1:bitrate=1500")
-           .arg("-oac").arg("mp3lame")
-           .arg("-o").arg(output_file);
+        cmd.arg(format!("dvd://{}", job.title_number))
+            .arg("-dvd-device")
+            .arg(job.source_dvd)
+            .args(["-ovc", "xvid", "-xvidencopts", "pass=1:bitrate=1500"])
+            .args(["-oac", "mp3lame"])
+            .arg("-o")
+            .arg(job.output_path);
 
         let status = cmd.status().context("Failed to spawn mencoder process")?;
         if !status.success() {
-            anyhow::bail!("MEncoder failed with exit status: {:?}", status.code());
+            bail!("MEncoder failed with exit status: {:?}", status.code());
         }
+        let _ = &self.options;
         Ok(())
     }
 }
 ```
 
+A matching `TranscoderFactory` implementation can then be plugged into `TranscoderRegistry::register(Box::new(MEncoderTranscoderFactory))` without modifying application use cases or GUI components.
+
 ---
 
 ## 5. Architectural Recommendation
 
-1. **Retain Current Active Engines as Primary**:
-   - **FFmpeg**: General high-performance transcoding with GPU acceleration.
-   - **Native IFO Cell Extractor**: Pure Rust program chain parser for copy-protected discs.
-   - **HandBrakeCLI**: High-efficiency AV1/HEVC encoding and decombing.
-   - **MakeMKV**: Lossless 1:1 bitstream remuxing.
+1. **Retain the Five Active Concrete Engines + `auto` Cascade**:
+   - **FFmpeg (`ffmpeg`)**: General high-performance DVD/Audio CD transcoding with Pro Video Pipeline filters and GPU acceleration.
+   - **Native IFO Cell Extractor (`native`)**: Pure Rust `VTS_PGCITI`/`C_PBIT` sector extractor for ARccOS/copy-protected DVDs.
+   - **HandBrakeCLI (`handbrake`)**: `libdvdnav`/`libbluray` transcoding and motion-adaptive decombing.
+   - **MakeMKV (`makemkv`)**: Native CSS/AACS/BD+ decryption and 1:1 lossless MKV remuxing for DVD and Blu-ray.
+   - **MakeMKV + FFmpeg (`makemkv+ffmpeg`)**: Two-stage encrypted optical extraction followed by modern H.264/HEVC/AV1 compression.
 2. **Do Not Introduce MEncoder as a Default Dependency**:
-   - MEncoder binaries are unavailable in modern enterprise distributions (Debian 12+, Fedora 39+, Ubuntu 24.04 omit MPlayer/MEncoder packages).
-   - FFmpeg with `--codec copy` or `--codec h264` provides superior performance, 100% container compatibility, and full multi-threaded CPU/GPU acceleration.
-3. **Conclusion**: MEncoder is historically significant but technically redundant in `dvd-ripper`'s modern architecture. All capabilities historically unique to MEncoder (`pullup`, `vobsub`, `xvid`) are executed more reliably and faster by FFmpeg and the Native Rust engine.
-
+   - MEncoder binaries are absent from many modern Linux distributions and lack Blu-ray, HEVC, AV1, and hardware encoder support.
+   - FFmpeg (`--codec copy` / `h264` / `hevc` / `av1`) and MakeMKV cover all modern archival and homelab workloads cleanly.
+3. **Conclusion**: MEncoder is historically significant but technically redundant in `dvd-ripper`'s modern multi-engine architecture.

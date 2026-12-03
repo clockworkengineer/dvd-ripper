@@ -1,57 +1,195 @@
-# DVD Ripper (dvd-ripper) Configuration Example
-# Save this file to dvd-ripper.toml in the working directory or ~/.dvd-ripper/config.toml
+# DVD Ripper (dvd-ripper) Configuration Template
+# Save as `./dvd-ripper.toml` (working directory, highest priority)
+# or `~/.dvd-ripper/config.toml` (global user defaults).
+# All keys below map 1:1 to `AppConfig` in `src/config.rs` (flat top-level TOML — do NOT wrap in `[sections]`).
 
-# Base media library destination directory.
-# Movies are saved to <out_dir>/Films/ and TV series to <out_dir>/TV/ (with sibling directory auto-resolution).
+# =============================================================================
+# 1. Storage, Media Taxonomy & Disk Space Guard
+# =============================================================================
+
+# Base media library destination directory (CLI default: "Films"; GUI default: ~/Videos/DVD Rips)
 out_dir = "Films"
 
-# Preferred video codec: "h264", "hevc" (H.265), "av1" (SVT-AV1), or "copy" (Stream Copy)
+# Subfolder name for Movies/Films within out_dir (default: "Films")
+# films_dir = "Films"
+
+# Subfolder name for TV Series within out_dir (default: "TV")
+# tv_dir = "TV"
+
+# Fallback destination directory if primary out_dir falls below min_free_gb
+# fallback_out_dir = "/mnt/secondary_storage/media"
+
+# Minimum free disk space threshold in GiB before aborting a rip (default: 10)
+# min_free_gb = 10
+
+# =============================================================================
+# 2. Ripping Engines & External Binary Overrides
+# =============================================================================
+
+# Ripping/transcoding engine: "auto", "ffmpeg", "native", "handbrake", "makemkv", "makemkv+ffmpeg" (default: "auto")
+# engine = "auto"
+
+# Custom path to HandBrakeCLI executable (alias: handbrake_path; default: "HandBrakeCLI")
+# handbrake = "HandBrakeCLI"
+
+# Custom path to MakeMKV CLI executable (alias: makemkv_path; default: "makemkvcon")
+# makemkv = "makemkvcon"
+
+# =============================================================================
+# 3. Video Encoding, Filters & Pro Pipeline
+# =============================================================================
+
+# Video codec: "h264", "hevc" (H.265), "av1" (SVT-AV1), or "copy" (Stream Copy) (default: "h264")
 codec = "h264"
 
-# Encoding profile preset: "standard", "archival", "plex", or "mobile"
+# Quality profile preset: "standard", "archival", "plex", or "mobile" (default: "standard")
 profile = "standard"
 
-# FFmpeg CPU encoding speed preset: "ultrafast", "superfast", "veryfast", "fast", "medium"
+# FFmpeg CPU speed preset: "ultrafast", "superfast", "veryfast", "fast", "medium" (default: "veryfast")
 preset = "veryfast"
 
-# Optional MQTT Broker address for Home Assistant smart home telemetry (e.g., "192.168.1.50:1883")
+# Custom Constant Rate Factor override (0..=51; omit to use profile default)
+# crf = 20
+
+# Create a 1:1 archival ISO disc dump instead of extracting individual titles (default: false)
+# iso = false
+
+# Fault-tolerant demuxing for scratched discs / copy-protection traps (CLI default: true)
+# ignore_errors = true
+
+# Motion-adaptive video deinterlacing (default: false; algo: "bwdif", "yadif", "w3fdif")
+# deinterlace = false
+# deinterlace_algo = "bwdif"
+
+# 3D spatial/temporal noise reduction via hqdn3d (default: false)
+# denoise = false
+
+# Automatic black-bar crop detection (-vf cropdetect) (default: false)
+# auto_crop = false
+
+# Inverse telecine 3:2 pulldown restoration (29.97i -> 23.976p) (default: false)
+# detelecine = false
+
+# HDR-to-SDR tone mapping algorithm: "hable", "mobius", "reinhard"
+# tonemap = "hable"
+
+# Single-pass dual-output tee (archival remux + streaming transcode) (default: false)
+# dual_output = false
+
+# =============================================================================
+# 4. Audio, Subtitles & OCR
+# =============================================================================
+
+# Explicit 0-based audio stream index to map
+# audio_track = 0
+
+# EBU R128 loudness normalization target in LUFS (e.g., -16 streaming, -23 broadcast)
+# norm_target = -16
+
+# Multi-channel audio downmix matrix: "stereo", "mono", "dolphylogic", "headphone"
+# audio_downmix = "stereo"
+
+# Subtitle extraction flags
+# sub_forced_only = false
+# sub_external_srt = false
+# sub_default = false
+# sub_burnin = false
+
+# On-the-fly Tesseract OCR bitmap-to-SRT subtitle sidecars
+# ocr = false
+# ocr_lang = "eng"
+# tesseract = "tesseract"
+
+# =============================================================================
+# 5. TV Box Sets, Job Queue, Optical Hardware & Daemon Mode
+# =============================================================================
+
+# Multi-disc TV season cumulative episode auto-incrementing (default: false)
+# auto_boxset = false
+
+# Fast-spool optical sectors to SSD (<out_dir>/.spool/) before encoding (default: false)
+# spool = false
+
+# Sector-level read retries on damaged discs during ISO rescue (default: 2)
+# sector_retries = 2
+
+# Optical drive acoustic speed profile: "silent" (4x), "balanced" (8x), "turbo" (16x) (default: "balanced")
+# acoustic_profile = "balanced"
+
+# Comma-separated optical drive pool for concurrent daemon monitoring (e.g., "D:,E:" or "/dev/sr0,/dev/sr1")
+# drive_pool = "/dev/sr0,/dev/sr1"
+
+# Unattended auto-rip upon disc insertion in daemon mode (default: false)
+# auto_rip = false
+
+# Optical tray & motor controls upon rip completion
+# no_eject = false
+# eject_autoclose = 60
+# spindown = false
+
+# =============================================================================
+# 6. Sidecars, Integrity Verification, Audit Logs & Retention
+# =============================================================================
+
+# Comma-separated custom <tag> elements injected into Kodi/Jellyfin .nfo files
+# tags = "DVD-Archive,4K-Upscale-Candidate"
+
+# Generate pure-Rust FIPS 180-4 SHA-256 integrity sidecars (<video>.<ext>.sha256) (default: false)
+# checksum = false
+
+# Structured JSON-Lines audit log path for rip lifecycle events
+# audit_log = "/var/log/dvd-ripper/audit.jsonl"
+
+# Optional regex pattern to strip/replace noise in optical volume labels ("pattern=replacement")
+# label_regex_replace = "_DISC[0-9]+="
+
+# Automatically purge history records older than N days
+# auto_cleanup_days = 90
+
+# Optional post-processing script run after rip completion
+# Environment variables exported: DVD_OUTPUT_PATH, DVD_TITLE, DVD_MEDIA_TYPE, DVD_YEAR
+# post_script = "/usr/local/bin/post_rip_handler.sh"
+
+# =============================================================================
+# 7. Notifications, REST API Security & Media Server Scan Triggers
+# =============================================================================
+
+# MQTT 3.1.1 broker address (host:port — do NOT include an mqtt:// scheme prefix)
 # mqtt_broker = "192.168.1.50:1883"
 
-# Optional HTTP Webhook URL for Discord, Slack, Ntfy, Telegram, or Gotify notifications
+# HTTP Webhook URL (Discord, Slack, Ntfy, Gotify, or custom endpoint)
 # webhook_url = "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN"
 
-# Optional REST API Bearer Token key to secure HTTP endpoints against unauthorized access
+# REST API Bearer / query-param authentication token
 # api_key = "your_secret_api_key_here"
 
-# Direct Media Server Library Scan Triggers
-# Plex Media Server integration
+# Plex Media Server library scan trigger
 # plex_url = "http://192.168.1.100:32400"
 # plex_token = "your_plex_token_here"
 
-# Jellyfin Media Server integration
+# Jellyfin Media Server library scan trigger
 # jellyfin_url = "http://192.168.1.100:8096"
 # jellyfin_key = "your_jellyfin_api_key_here"
 
-# Emby Media Server integration
+# Emby Media Server library scan trigger
 # emby_url = "http://192.168.1.100:8096"
 # emby_key = "your_emby_api_key_here"
 
-# Optional post-processing script executable path to run upon rip completion
-# Environment variables set: DVD_OUTPUT_PATH, DVD_TITLE, DVD_MEDIA_TYPE, DVD_YEAR
-# post_script = "/usr/local/bin/post_rip_handler.sh"
+# =============================================================================
+# 8. Desktop GUI Application Logging & Persisted Window Geometry
+# =============================================================================
 
-# Multi-Disc TV Series Box Set Auto-Stitching Mode (default: false)
-# Automatically increments cumulative episode numbers across multi-disc TV show season sets
-# auto_boxset = true
+# Enable appending GUI console logs to log_file (GUI default: false)
+# file_log_enabled = false
 
-# Motion-Adaptive Video Deinterlacing Filter (default: false)
-# Options: deinterlace = true, deinterlace_algo = "bwdif" (or "yadif", "w3fdif")
-# deinterlace = true
-# deinterlace_algo = "bwdif"
+# Destination file path when file_log_enabled = true (default: ~/.dvd-ripper/dvd-ripper.log)
+# log_file = "~/.dvd-ripper/dvd-ripper.log"
 
-# 3D Spatial/Temporal Denoising Quality Filter (default: false)
-# denoise = true
-
-# Enterprise Disk Space Safeguard Threshold in Gigabytes (default: 10)
-# min_free_gb = 10
-
+# Automatically managed by the Desktop GUI on window move/resize/exit:
+# window_pos_x = 120.0
+# window_pos_y = 80.0
+# window_width = 880.0
+# window_height = 920.0
+# window_maximized = false
+# [subwindow_rects]
+# "ℹ️ About DVD Ripper" = [200.0, 150.0, 440.0, 260.0]

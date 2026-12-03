@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/clockworkengineer/dvd-ripper/actions/workflows/ci.yml/badge.svg)](https://github.com/clockworkengineer/dvd-ripper/actions/workflows/ci.yml)
 [![Release](https://github.com/clockworkengineer/dvd-ripper/actions/workflows/release.yml/badge.svg)](https://github.com/clockworkengineer/dvd-ripper/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
 
@@ -190,18 +190,20 @@ Or double-click `dvd-ripper.exe`.
 
 ## 🌐 Embedded Web REST API Dashboard
 
-When running in Daemon appliance mode (`--daemon`), an embedded web server is launched on port 8080 (`http://localhost:8080`):
+When running in Daemon appliance mode (`--daemon`), an embedded web server launches on port `8080` (`http://localhost:8080`):
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/` | Serves interactive HTML5 Web Dashboard |
-| `GET` | `/api/status` | Returns JSON status (`status`, `drive`, `disc`, `current_title`, `progress`, `fps`, `speed`, `has_selected_movie`) |
-| `GET` | `/api/history` | Returns JSON array of past ripping records |
-| `GET` | `/api/search?q=<QUERY>` | Returns JSON array of candidate search results from IMDb/OMDb |
-| `POST` | `/api/select` | Selects a specific IMDb candidate entry by `{ "imdb_id": "tt0266697" }` |
-| `POST` | `/api/rip` | Triggers a ripping job remotely (requires disc presence & prior candidate selection) |
-| `POST` | `/api/cancel` | Requests cancellation of active ripping job and kills FFmpeg process |
-| `POST` | `/api/eject` | Ejects the optical drive tray |
+| `GET` | `/` or `/dashboard` | Serves the zero-dependency interactive HTML5 Web Dashboard |
+| `GET` | `/docs` & `/api/openapi.json` | Interactive RapiDoc UI and OpenAPI 3.0 JSON specification |
+| `GET` | `/api/status` & `/api/pool/status` | Live drive status (`DriveStatusInfo`) and multi-drive pool state (`{"drives": [...], "count": N}`) |
+| `GET` | `/api/events` & `/metrics` | Server-Sent Events (SSE) status stream and Prometheus exposition metrics |
+| `GET` | `/api/search?q=<QUERY>` | Queries OMDb/TMDB/IMDb candidates |
+| `POST` | `/api/select` & `/api/rip` | Selects metadata candidate (`imdb_id`) and triggers Movie/TV or ISO (`iso: true`) rip |
+| `POST` | `/api/cancel`, `/api/eject`, `/api/acoustic` | Cancels active rip(s), ejects tray, or switches drive acoustic speed profile |
+| `GET/POST` | `/api/queue/*`, `/api/history`, `/api/boxset`, `/api/benchmark`, `/api/thumbnail`, `/api/health` | Batch queue, ripping history, TV box sets, drive benchmark, frame thumbnails, and health probes |
+
+See **[`docs/API_REFERENCE.md`](docs/API_REFERENCE.md)** for complete request/response schemas and authentication details.
 
 ---
 
@@ -220,49 +222,59 @@ cargo run -- --cli -s "Kill Bill"
 cargo run -- --cli --imdb-id tt0266697
 ```
 
-#### Command Line Syntax & Options:
+#### Command Line Syntax & Common Options:
 
 ```text
-Usage: dvd-ripper.exe [OPTIONS] [INPUT]
+Usage: dvd-ripper [OPTIONS] [INPUT]
 
 Arguments:
-  [INPUT]  DVD drive letter or root path (e.g., D: or D:\) [default: D:\]
+  [INPUT]  DVD/Blu-ray drive letter, device path, ISO image, or VIDEO_TS/BDMV folder [default: auto]
 
 Options:
-  -o, --output <OUTPUT>            Custom output file path (overridden if metadata details are auto-detected)
+  -o, --output <OUTPUT>            Custom output file path
   -d, --out-dir <OUT_DIR>          Destination directory for ripped output [default: Films]
-  -t, --title <TITLE>              Specific DVD title number to rip (e.g. 1, 2). Set to 0 (default) to auto-detect title matching running time / longest duration. [default: 0]
-      --transcode                  Re-encode video (H.264) and audio (AAC) instead of lossless copy
-      --preset <PRESET>            FFmpeg preset for H.264 encoding (e.g. ultrafast, superfast, veryfast, fast, medium) [default: veryfast]
+      --films-dir <FILMS_DIR>      Custom subfolder name for Movies/Films [default: Films]
+      --tv-dir <TV_DIR>            Custom subfolder name for TV Series [default: TV]
+  -t, --title <TITLE>              Specific title number to rip (0 = auto-detect) [default: 0]
+  -c, --config <PATH>              Custom TOML configuration file path
+      --engine <ENGINE>            auto | ffmpeg | native | handbrake | makemkv | makemkv+ffmpeg [default: auto]
+      --transcode                  Re-encode video and audio instead of lossless copy
+      --mkv                        Output Matroska (.mkv) container
+      --iso                        Perform 1:1 archival ISO disc dump with sector rescue
+      --codec <CODEC>              h264 | hevc | av1 | copy [default: h264]
+      --profile <PROFILE>          standard | archival | plex | mobile [default: standard]
+      --preset <PRESET>            ultrafast | superfast | veryfast | fast | medium [default: veryfast]
       --ffmpeg <FFMPEG>            Custom path to FFmpeg executable [default: ffmpeg]
-      --hwaccel <HWACCEL>          Hardware acceleration mode for transcoding (copy, v4l2m2m, vaapi, nvenc, qsv) [default: copy]
+      --hwaccel <HWACCEL>          Hardware acceleration mode (copy, v4l2m2m, vaapi, nvenc, qsv) [default: copy]
       --cli                        Force command-line interface mode instead of GUI
-      --daemon                     Run as a headless embedded appliance daemon watching optical drive insertion
-      --drives <DRIVES>            Comma-separated optical drive pool paths to monitor and rip concurrently (e.g. "D:\,E:\" or "/dev/sr0,/dev/sr1")
-      --auto-rip                   Automatically identify disc metadata and immediately start ripping without manual web/CLI confirmation
-  -s, --search <QUERY>             Search query term to query IMDb/OMDb metadata candidates
+      --daemon                     Run as a headless embedded appliance daemon watching optical drives
+      --drive-pool, --drives <CSV> Comma-separated optical drives for concurrent daemon monitoring
+      --auto-rip                   Automatically identify metadata and start ripping upon disc insertion
+  -s, --search <QUERY>             Search query term for OMDb/TMDB/IMDb metadata candidates
       --imdb-id <IMDB_ID>          Select specific IMDb ID directly (e.g. tt0090605)
       --select-index <INDEX>       Select 1-based candidate index directly from search results
-      --mqtt-broker <MQTT_BROKER>  Optional MQTT broker address (e.g. 192.168.1.50:1883) for smart home telemetry
-      --webhook-url <WEBHOOK_URL>  Optional HTTP Webhook URL (Discord/Slack/Ntfy/Telegram) for JSON POST notifications
+      --mqtt-broker <ADDR>         MQTT broker address (host:port, e.g. 192.168.1.50:1883)
+      --webhook-url <URL>          HTTP Webhook URL (Discord/Slack/Ntfy/Gotify) for JSON notifications
       --tv                         Enable TV series disc ripping mode
       --season <SEASON>            Season number for TV series mode [default: 1]
-      --start-episode <EPISODE>   Starting episode number for first detected title on disc [default: 1]
-      --all-episodes               Automatically batch rip all detected TV episode titles on the disc sequentially
-      --all-audio                  Include all audio tracks from DVD title in output
+      --start-episode <EPISODE>    Starting episode number for first detected title [default: 1]
+      --end-episode <EPISODE>      Optional inclusive ending episode number
+      --all-episodes               Batch rip all detected TV episode titles sequentially
+      --auto-boxset                Track cumulative episodes across multi-disc season box sets
+      --all-audio                  Include all audio tracks in output
       --audio-lang <LANG>          Preferred audio track language code (e.g. eng, fre, spa)
-      --subtitles                  Extract subtitle tracks from DVD title into output container
-      --sub-lang <LANG>            Preferred subtitle track language code (e.g. eng, fre, spa)
-      --sub-external-srt           Save extracted subtitle stream as a standalone external .srt sidecar file
-      --ocr                        Enable on-the-fly OCR to convert DVD bitmap subtitles into clean text .srt subtitles
-      --ocr-lang <LANG>            Target language code for subtitle OCR extraction [default: eng]
+      --subtitles                  Extract subtitle tracks into output container
+      --sub-lang <LANG>            Preferred subtitle language code (e.g. eng, fre, spa)
+      --sub-external-srt           Save extracted subtitle stream as a standalone .srt sidecar
+      --ocr                        Convert DVD bitmap subtitles to .srt via Tesseract OCR
+      --ocr-lang <LANG>            ISO-639-2 OCR language code [default: eng]
       --tesseract <PATH>           Path to Tesseract OCR executable [default: tesseract]
-      --drive-pool <DRIVES>        Comma-separated list of optical drives for concurrent daemon monitoring (e.g. "D:,E:,F:" or "/dev/sr0,/dev/sr1")
-      --auto-rip                   Automatically start unattended ripping upon disc insertion without manual web confirmation
-      --no-overwrite               Do not overwrite existing files (auto-append incremental numeric suffix)
+      --no-overwrite               Auto-append numeric suffixes instead of overwriting existing files
   -h, --help                       Print help information
   -V, --version                    Print version
 ```
+
+See **[`docs/CLI_GUIDE.md`](docs/CLI_GUIDE.md)** for the full flag reference (chapters, angles, `--auto-crop`, `--detelecine`/`--ivtc`, `--crf`, `--spool`, `--sector-retries`, `--rip-extras`, `--checksum`, `--nfo`, `--audit-log`, and media server flags).
 
 ---
 
@@ -306,119 +318,76 @@ dvd-ripper.exe --cli D: --tv --season 1 --all-episodes --transcode --hwaccel nve
 
 ---
 
-## 📚 Documentation & Technical References
-
-For detailed guides and technical specifications, refer to:
-- 🏗️ **[System Architecture Guide](docs/ARCHITECTURE.md)**: Deep-dive into Rust module architecture, thread safety, daemon watcher loop, and ISO-9660 disc fingerprinting.
-- 📡 **[REST API Reference](docs/API_REFERENCE.md)**: OpenAPI 3.0 schemas, HTTP endpoints, SSE live progress streaming, Bearer authentication, and Prometheus `/metrics`.
-- ⚙️ **[Configuration Reference](docs/CONFIGURATION.md)**: Complete CLI flags, environment variables, TOML config parameters, post-processing script environment variables, and media server triggers.
-- 📄 **[Sample Configuration File](dvd-ripper.toml.example)**: Annotated template for `dvd-ripper.toml` or `~/.dvd-ripper/config.toml`.
-
----
-
 ## 🏗️ Project Architecture (Clean & SOLID)
 
-```
+```text
 src/
-├── lib.rs          - Library Root, Cargo feature flags, Clean Architecture modules, & Prelude
-├── main.rs         - CLI composition root, CLI flag dispatch, & AppInitializer
-├── cli.rs          - Command-line argument schema & segregated configuration traits
-├── config.rs       - TOML configuration parser & runtime default merging
-├── prelude.rs      - Public library prelude for external crate consumers
-├── gui/            - Modular Desktop GUI (eframe/egui) with tabs, dialogs, & controller
-├── api.rs          - Embedded HTTP REST API, SSE streaming, WS, & OpenAPI spec
-├── daemon.rs       - Multi-drive watcher daemon loop & auto-rip coordination
+├── lib.rs          - Library root, AppInitializer, AppContainer & AppContainerBuilder composition root
+├── main.rs         - Binary entrypoint dispatching GUI, CLI, and headless daemon modes
+├── cli.rs          - Clap CLI schema, EncodingOptions, & EncodingOptionProvider trait
+├── config.rs       - Flat TOML AppConfig parser & runtime default merging
+├── prelude.rs      - Curated public library prelude for external crate consumers
+├── gui/            - Modular Desktop GUI (eframe/egui): state, controller, theme, components/, tabs/
+├── api.rs          - Embedded HTTP REST API, SSE (/api/events), OpenAPI 3.0, RapiDoc (/docs), & /metrics
+├── daemon.rs       - Multi-drive watcher daemon loop (DaemonDriveWatcher) & auto-rip coordination
 │
-├── domain/         - Pure domain layer (zero external I/O or system libraries)
-│   ├── entities/   - Domain models (DvdSource, DvdTitleInfo, FilmMetadata, RipRecord, JobItem)
-│   ├── heuristics/ - Business rules (PAL 25fps speedup, cluster ranking, TV detection)
-│   ├── naming.rs   - Plex/Jellyfin naming taxonomy, sibling folder resolution math
-│   └── ports/      - Abstract interfaces (Transcoder, DriveDetector, HistoryRepository, Mocks)
+├── domain/         - Pure domain layer (zero external I/O or OS dependencies)
+│   ├── defaults.rs - Single source of truth for canonical CLI/config/domain/GUI defaults
+│   ├── entities/   - Domain models (DvdSource, OpticalDiscFormat, DriveStatusInfo, FilmMetadata, RipRecord, JobItem, DvdError)
+│   ├── heuristics/ - Business rules (PAL speedup, decoy cluster ranking, TV detection, IVTC cadence)
+│   ├── value_objects/ - SanitizedName & filename sanitization rules
+│   ├── naming.rs   - Plex/Jellyfin naming taxonomy & sibling folder resolution math
+│   └── ports/      - Abstract port traits & centralized test doubles (testing.rs)
 │
 ├── application/    - Application use cases (orchestrates domain entities & ports)
-│   ├── probe_disc.rs        - ProbeDiscUseCase
-│   ├── rip_single_title.rs  - RipSingleTitleUseCase
-│   ├── rip_tv_batch.rs      - RipTvBatchUseCase
-│   ├── dump_iso.rs          - DumpIsoUseCase
-│   ├── dual_output_rip.rs   - DualOutputRipUseCase (StreamTee)
-│   └── drive_pool.rs        - DrivePool concurrent drive manager
+│   ├── execute_rip_plan.rs - Unified 3-way rip dispatcher shared by CLI, Daemon, API, and GUI
+│   ├── lifecycle.rs        - RipLifecycleExecutor (disk guard, notifications, NFO, history)
+│   ├── cli_runner.rs       - CliApplicationRunner & CliMetadataResolver
+│   ├── probe_disc.rs       - ProbeDiscUseCase & SessionDiscCache
+│   ├── rip_single_title.rs - RipSingleTitleUseCase
+│   ├── rip_tv_batch.rs     - RipTvBatchUseCase
+│   ├── dump_iso.rs         - DumpIsoUseCase
+│   ├── dual_output_rip.rs  - DualOutputRipUseCase (StreamTee)
+│   └── drive_pool.rs       - DrivePool concurrent drive manager
 │
 ├── infrastructure/ - Concrete infrastructure adapters (implements domain ports)
-│   ├── ffmpeg/     - Builder, process runner (ChildGuard), & zero-allocation progress parser
-│   ├── optical/    - Fast-path binary IFO parser, Win32/Linux disc analysis, SCSI controller
-│   ├── engines/    - MakeMKV robot mode, HandBrakeCLI, Native IFO, & AutoFallback cascade
-│   ├── metadata/   - OMDb / TMDb HTTP clients & local fingerprint cache
-│   ├── storage/    - Disk space guard, atomic file writers, & JSON history persistence
-│   ├── notifications/ - MQTT 3.1.1 packet generator & HTTP webhook alerts
-│   ├── post_processors/ - Media server, NFO, checksum, & tray post-processors
-│   └── ocr/        - Tesseract OCR runner for SubRip sidecar generation
+│   ├── ffmpeg/     - Command builder, disc formats, IVTC detector, pipeline, prober, runner, zero-alloc progress parser, thumbnails
+│   ├── optical/    - Binary IFO parser, DVD/Blu-ray/Audio CD analysis, ISO archiver + sector rescue, SCSI controller, platform/{windows,unix,macos}
+│   ├── engines/    - TranscoderRegistry, AutoFallback, HandBrakeCLI, MakeMKV, MakeMKV+FFmpeg, Native IFO, supervised process runner
+│   ├── metadata/   - TMDB/OMDb/IMDb Suggest & TVMaze clients, disc_cache.json, Rosetta registry
+│   ├── storage/    - Disk space guard, fs_util, FIPS 180-4 SHA-256 hash, job_queue, boxset, json_history, nfo_writer, output_paths, TempResource
+│   ├── notifications/ - CompositeNotifier, MQTT 3.1.1 + HA discovery, HTTP & rich Discord/Telegram webhooks, Plex/Jellyfin/Emby triggers
+│   ├── pipeline/   - Synchronous 128 KB StreamTee & progress bridge
+│   ├── post_processors/ - 8-stage PostProcessingPipeline (artwork, NFO, SHA-256 checksum, audit log, history purge, script hook, media server, tray eject)
+│   ├── ocr/        - Tesseract OCR service, VobSub/SRT generator, & CLUT normalizer
+│   └── system/     - Shared HTTP client/URL validation, process helpers, MutexExt, Win32 FFI, file dialogs, media monitor
 │
-├── ffmpeg.rs       - (Deprecated facade) re-exports to domain::naming and infrastructure
-├── dvd.rs          - (Deprecated facade) re-exports to infrastructure::optical::disc_analysis
-├── queue.rs        - (Deprecated facade) re-exports to domain::entities::job
-├── history.rs      - (Deprecated facade) re-exports to infrastructure::storage
-├── utils.rs        - String formatters, timing utils, & legacy helpers
 └── bin/
     └── installer.rs - Portable multi-OS installer binary (dvd-ripper-installer)
 ```
 
 ---
 
-## 📚 Technical Documentation Index
+## 📚 Documentation Hub
 
-Detailed user guides and technical architecture documents are available in the [`docs/`](docs) directory:
+Browse the complete categorized index of all **50 guides** in **[`docs/README.md`](docs/README.md)**, or jump directly to the most common references:
 
-- 📦 **[Cargo Feature Flags & Packaging Architecture](docs/CARGO_FEATURES_AND_PACKAGING.md)**: Crate dual-packaging (`[lib]` + `[[bin]]`), feature flags (`default = ["cli", "gui"]`), headless vs graphical builds, and Windows PE subsystem rules.
-- 🛡️ **[Domain Errors, Circuit Breakers & Fault Tolerance](docs/ERROR_HANDLING_AND_DOMAIN_ERRORS.md)**: `DvdError` taxonomy, sector-level short-circuits, consecutive damaged block bailouts, and cooperative `ChildGuard`/`TempResource` cleanup.
-- 📡 **[Telemetry, Metrics & Real-Time Event Streams](docs/TELEMETRY_AND_EVENT_STREAMS.md)**: Pub-sub architecture, `ProgressObserver`, SSE streaming (`/api/v1/events`), Prometheus metrics (`/metrics`), and media server triggers.
-- 📦 **[Rust Library Crate Developer Guide](docs/LIBRARY_GUIDE.md)**: Using `dvd-ripper` as an external crate dependency, Cargo features, `AppContainer` builders, programmatic use cases, and `VirtualOpticalDrive` test doubles.
-- 🤖 **[MakeMKV Robot-Mode Integration Guide](docs/MAKEMKV_INTEGRATION_GUIDE.md)**: Deep technical dive into `makemkvcon -r`, pipe streaming, zero-deadlock architecture, real-time message parsing (`PRGV`), and TV batch ripping.
-- 🎨 **[UI Usability Heuristics Specification](docs/UI_USABILITY_HEURISTICS.md)**: Comprehensive mapping of Jakob Nielsen’s 10 Usability Heuristics to the desktop GUI and embedded Web Dashboard.
-- ⚡ **[Zero-Allocation Stream Parsing & Performance](docs/ZERO_ALLOCATION_STREAM_PARSING.md)**: In-place byte slice window scanning (`&[u8]`), memory allocation benchmarks, and sub-10ms binary IFO probing.
-- 🔇 **[Optical Drive Acoustic & Thermal Supervisor Guide](docs/ACOUSTIC_AND_THERMAL_MANAGEMENT.md)**: SCSI drive speed throttling (Silent 4x, Balanced 8x, Turbo 16x), laser thermal rest intervals, and optical wear mitigation.
-- 🔀 **[Single-Pass Dual-Output Engine Guide](docs/DUAL_OUTPUT_STREAM_TEE.md)**: Concurrent StreamTee architecture simultaneously producing bit-exact archival remuxes and streaming transcode targets.
-- 🎞️ **[Cadence-Aware 3:2 Pulldown IVTC Guide](docs/TELECINE_AND_IVTC_CADENCE.md)**: MPEG-2 RFF/TFF flags, comb detection, and lossless inverse telecine field matching.
-- 📜 **[Disc Rosetta Stone Registry Guide](docs/DISC_ROSETTA_STONE_REGISTRY.md)**: Deterministic 128-bit optical volume fingerprinting, canonical metadata lookup, and instant decoy playlist bypass.
-- 📱 **[Web Dashboard & Remote Controller Guide](docs/WEB_DASHBOARD_AND_REMOTE_CONTROL.md)**: Zero-dependency embedded web interface, mobile controls, SSE telemetry, and remote speed switching.
-- 🚀 **[Alternative Ripping Engines Guide](docs/RIPPING_ENGINES.md)**: Deep-dive into FFmpeg, Native IFO Extractor, HandBrakeCLI, MakeMKV, and the Auto-Fallback cascade.
-- 🎞️ **[MEncoder & Legacy Codec Evaluation](docs/MENCODER_AND_LEGACY_CODEC_STUDY.md)**: Technical post-mortem, 3:2 pulldown history, and modern alternative architectures.
-- 🖴 **[Optical I/O & Bus Operations Guide](docs/CROSS_PLATFORM_OPTICAL_IO.md)**: Win32 SCSI Pass-Through, Linux ioctls, RipLock avoidance, and drive motor controls.
-- 🛡️ **[Copy Protection & Bad Sectors Guide](docs/COPY_PROTECTION_AND_BAD_SECTORS.md)**: Overcoming CSS, Sony ARccOS bad-sector traps, Disney decoy titles, and `.BUP` backup recovery.
-- 💎 **[Software Library Quality Attributes](docs/SOFTWARE_LIBRARY_ATTRIBUTES.md)**: Concrete implementation of the 10 core attributes: Security (SSRF/Traversal), Performance, Zero-Allocation, Reliability, & Portability.
-- 🔒 **[Security & Path Traversal Prevention](docs/SECURITY_AND_PATH_TRAVERSAL.md)**: Hardened filename sanitization, CLI argument boundary safety, and secure NFO XML generation.
-- 🏛️ **[SOLID Architecture Guide](docs/SOLID_ARCHITECTURE.md)**: Deep-dive into SRP, OCP, LSP, ISP, DIP, heuristics, & mock architectures.
-- 📁 **[Media Organization Guide](docs/MEDIA_ORGANIZATION.md)**: Plex/Jellyfin folder standards, sibling resolution, NFO & artwork sidecars.
-- 🗂️ **[Custom Media Taxonomy Guide](docs/CUSTOM_MEDIA_TAXONOMY_AND_NAMING.md)**: Configurable Films and TV directories, sibling routing math, and CLI/API integration.
-- 📋 **[Job Queue & Batch Processing Guide](docs/JOB_QUEUE_AND_BATCH_PROCESSING.md)**: Asynchronous queue architecture, multi-job batch sequencing, optical tray ejection suppression, and autoloader coordination.
-- 💿 **[Optical Disc Scratch & Error Recovery Guide](docs/OPTICAL_DISC_SCRATCH_AND_ERROR_RECOVERY.md)**: Physical read failure physics, Windows driver timeout mitigations, sector-level circuit breakers, and 4-engine fallback cascade.
-- 📖 **[CLI User Manual](docs/CLI_GUIDE.md)**: Command-line syntax, modes, filters, and usage examples.
-- 💻 **[Desktop GUI Guide](docs/GUI_GUIDE.md)**: Desktop immediate-mode GUI interface (`eframe`/`egui`), tab controls, search modal, and benchmarks.
-- 🤖 **[Daemon Appliance Guide](docs/DAEMON_APPLIANCE_MODE.md)**: Headless multi-drive watcher, Home Assistant MQTT telemetry, and webhooks.
-- 🖴 **[Multi-Drive Pool Guide](docs/MULTI_DRIVE_POOL.md)**: Multi-drive concurrent optical pooling, hardware topologies, and queue coordination.
-- 📊 **[Prometheus & Health Monitoring](docs/PROMETHEUS_AND_MONITORING.md)**: Prometheus metric dictionary (`/metrics`), scraping config, Grafana dashboards, & health probes.
-- 🔤 **[Subtitle Extraction & OCR Guide](docs/OCR_SUBTITLES.md)**: On-the-fly Tesseract OCR transcription from DVD bitmap overlays to universal `.srt` text sidecars.
-- 🧪 **[Testing & Code Coverage Guide](docs/TESTING_AND_COVERAGE.md)**: 467-test suite architecture, LLVM source code coverage, and mock isolation patterns.
-- 📦 **[Installer & Service Guide](docs/INSTALLER_AND_SERVICE_GUIDE.md)**: `dvd-ripper-installer` CLI, systemd service setup, and udev rules.
-- 📜 **[Ripping History & Logging](docs/RIPPING_HISTORY_AND_LOGGING.md)**: JSON backup database schema, audit trails, and history management.
-- 📺 **[TV Series Box Set Guide](docs/TV_BOXSET_GUIDE.md)**: Multi-disc TV show season auto-stitching and cumulative episode tracking.
-- ⚙️ **[Configuration Guide](docs/CONFIGURATION.md)**: TOML configuration keys, defaults, and priority hierarchy.
-- 🌐 **[REST API Reference](docs/API_REFERENCE.md)**: HTTP REST endpoints, Bearer auth, SSE streaming, OpenAPI v3 spec, and Prometheus metrics.
-- 🍿 **[Media Server Integration](docs/MEDIA_SERVER_INTEGRATION.md)**: Plex, Jellyfin, Emby scan triggers, NFO XML files, and poster artwork.
-- ⚡ **[Hardware Acceleration Guide](docs/HARDWARE_ACCELERATION.md)**: NVENC, VAAPI, QSV, and V4L2 M2M GPU setup.
-- 🛠️ **[Troubleshooting & Diagnostics](docs/TROUBLESHOOTING.md)**: Optical read speed benchmarks (RipLock), disk space guards, and copy protection.
-- 🏗️ **[System Architecture](docs/ARCHITECTURE.md)**: Hexagonal layering, threading model, and codebase module breakdown.
-- 💻 **[Developer Guide](docs/DEVELOPER_GUIDE.md)**: Developer onboarding, adding use cases/adapters, and contributing.
-- 🤝 **[Contributor Guide](CONTRIBUTING.md)**: Code of conduct, architecture boundaries, PR checklist, and coding standards.
+- 📖 **[CLI User Manual](docs/CLI_GUIDE.md)** & **[Configuration Reference](docs/CONFIGURATION.md)** ([`dvd-ripper.toml.example`](dvd-ripper.toml.example))
+- 💻 **[Desktop GUI Guide](docs/GUI_GUIDE.md)** & **[Blu-ray, Audio CD & Multi-Disc Formats](docs/BLURAY_AND_OPTICAL_FORMATS.md)**
+- 🚀 **[Ripping Engines](docs/RIPPING_ENGINES.md)**, **[MakeMKV Integration](docs/MAKEMKV_INTEGRATION_GUIDE.md)**, & **[1:1 ISO Archival & Sector Rescue](docs/ISO_ARCHIVAL_AND_SECTOR_RESCUE.md)**
+- 🌐 **[REST API Reference](docs/API_REFERENCE.md)**, **[Daemon Appliance Mode](docs/DAEMON_APPLIANCE_MODE.md)**, & **[Docker Deployment](docs/DOCKER_DEPLOYMENT.md)**
+- 🔔 **[Notifications & Smart Home (Webhooks / MQTT)](docs/NOTIFICATIONS_AND_SMART_HOME.md)** & **[Post-Processing Pipeline & SHA-256](docs/POST_PROCESSING_PIPELINE.md)**
+- 🏗️ **[System Architecture](docs/ARCHITECTURE.md)**, **[Rust Library Guide](docs/LIBRARY_GUIDE.md)**, **[Legacy Migration Guide](docs/MIGRATION_GUIDE.md)**, & **[Contributing](CONTRIBUTING.md)**
 
 ---
 
 ## 🧪 Testing
 
-Run the full test suite (**470 automated tests: 423 unit tests, 4 installer binary tests, 9 CLI integration tests, 14 LSP architecture contract tests, and 20 doc-tests**):
+Run the full automated test suite (**387 tests: 343 lib unit tests, 4 installer binary tests, 5 CLI integration tests, 15 LSP architecture contract tests, and 20 doc-tests**):
 ```bash
-cargo test
+cargo test --all-features
 ```
-All unit tests use RAII temporary directory guards and in-memory mock adapters (`VirtualOpticalDrive`, `InMemoryHistoryRepository`) to ensure test files leave zero footprint on disk. Code coverage is verified with `cargo-llvm-cov` (**83.5%+ line coverage**).
+All unit tests use RAII temporary directory guards (`TestTempDir`) and centralized in-memory mock adapters (`VirtualOpticalDrive`, `MockTranscoder`, `InMemoryHistoryRepository`) in `src/domain/ports/testing.rs` so test runs leave zero footprint on disk. See **[`docs/TESTING_AND_COVERAGE.md`](docs/TESTING_AND_COVERAGE.md)** for `cargo-llvm-cov` coverage and Criterion benchmarks (`cargo bench`).
 
 ---
 

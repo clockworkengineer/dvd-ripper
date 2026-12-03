@@ -1,8 +1,8 @@
 # Copy Protection, Bad Sectors, and Disc Recovery Guide
 
-Commercial DVD-Video media frequently contains copy protection mechanisms designed to prevent digital backup. Furthermore, optical discs degrade over time through physical scratches, laser burn decay, and drive read wear.
+Commercial DVD-Video and Blu-ray media frequently use copy-protection schemes alongside structural mastering tricks. Optical discs also degrade over time from scratches, handling wear, and disc rot.
 
-This guide explains how `dvd-ripper` detects, diagnoses, and circumvents these mechanisms to deliver clean, uncorrupted rips.
+This guide explains how `dvd-ripper` detects, diagnoses, and navigates these mechanisms to deliver clean rips and archival ISO backups.
 
 ---
 
@@ -10,20 +10,20 @@ This guide explains how `dvd-ripper` detects, diagnoses, and circumvents these m
 
 ```mermaid
 graph TD
-    Disc["Optical DVD Media"]
-    
-    subgraph Defenses ["Protection Schemes"]
-        CSS["Content Scramble System (CSS)<br/>Sector Encryption"]
-        ARccOS["Sony ARccOS / Macrovision<br/>Bad Sector Gap Traps"]
-        FakeTitles["Disney X-Project / Decoy Loops<br/>99 Fake Title Tracks"]
+    Disc["Optical Media (DVD-Video / Blu-ray)"]
+
+    subgraph Defenses ["Protection & Damage Scenarios"]
+        CSS["CSS / AACS / BD+<br/>Sector & Bus Encryption"]
+        ARccOS["Sony ARccOS / RipGuard<br/>Bad-Sector Gap Traps & Dummy Cells"]
+        FakeTitles["Disney X-Project / Lionsgate ScreenPass<br/>99 Decoy Title Tracks"]
         RootCorrupt["Corrupted Root IFO<br/>Invalid VIDEO_TS.IFO Table"]
     end
 
     subgraph Solutions ["dvd-ripper Countermeasures"]
-        CSS --> Sol_CSS["libdvdcss / MakeMKV Bus Authentication"]
-        ARccOS --> Sol_ARccOS["Native IFO Sector Stepping & Bad Sector Skipping"]
-        FakeTitles --> Sol_Fake["Cluster Topology Analysis & Deduplication"]
-        RootCorrupt --> Sol_Root[".BUP Backup Recovery & Direct VTS Probing"]
+        CSS --> Sol_CSS["libdvdcss (DVD) / MakeMKV Bus Auth (DVD + Blu-ray)"]
+        ARccOS --> Sol_ARccOS["Native IFO C_PBIT Extraction & Sector Stepping"]
+        FakeTitles --> Sol_Fake["Structural Authenticity Scoring & Cluster Heuristics"]
+        RootCorrupt --> Sol_Root[".BUP Backup Recovery & Direct VTS_01..99 Scan"]
     end
 
     Disc --> Defenses
@@ -33,93 +33,110 @@ graph TD
 
 ## 2. Protection Types & Defensive Countermeasures
 
-### 2.1. Content Scramble System (CSS) & CPPM
-- **Mechanism**: 40-bit cryptographic sector scrambling. Optical drives enforce authentication handshakes between the computer operating system and the drive firmware.
-- **Symptom**: Scrambled/pixelated video blocks or FFmpeg error `CSS support is unavailable`.
+### 2.1. CSS (DVD) and AACS / BD+ (Blu-ray)
+- **Mechanism**:
+  - **DVD-Video (CSS)**: 40-bit sector scrambling enforced via drive-host bus authentication.
+  - **Blu-ray (`BDMV`)**: AACS and BD+ encryption identified by an `/AACS` directory (`detect_bluray_aacs` in [`disc_analysis.rs`](../src/infrastructure/optical/disc_analysis.rs)).
 - **Countermeasure**:
-  - `dvd-ripper` integrates with `libdvdcss` for dynamic sector key cracking.
-  - When paired with **MakeMKV Engine** (`--engine makemkv`), it communicates directly with optical drive firmware for native bus key negotiation, unlocking CSS, CPPM, and Blu-ray AACS/BD+.
+  - For CSS-encrypted DVDs, FFmpeg and HandBrake rely on `libdvdcss`, while `--engine makemkv` / `--engine makemkv+ffmpeg` handle CSS natively.
+  - For AACS/BD+ Blu-ray discs, `dvd-ripper` automatically routes `--engine auto` to **MakeMKV** (`makemkv` or `makemkv+ffmpeg`) and disables DVD-only engines (`ffmpeg`, `native`) as well as `handbrake` when `/AACS` is detected. See [`BLURAY_AND_OPTICAL_FORMATS.md`](BLURAY_AND_OPTICAL_FORMATS.md).
 
-### 2.2. Sony ARccOS & Macrovision RipGuard (Bad Sector Traps)
-- **Mechanism**: Physical bad sectors (unformatted or CRC error blocks) are deliberately pressed into areas of the disc that are *unreferenced* by the genuine DVD Program Chain (`PGC`), but are located sequentially between chapters or at the end of files. Generic rippers attempting sequential sector dumping hit these sectors, lock the drive head, and crash or freeze.
-- **Symptom**: Ripping halts early at specific progress marks (e.g. `62.8%`) with OS read timeout errors (`I/O error 23`, `CRC failed`).
+### 2.2. Sony ARccOS & Macrovision RipGuard (Bad-Sector Traps)
+- **Mechanism**: Intentionally unreadable sectors are mastered in unreferenced gaps between cells or in tiny dummy cells (`<= 16` sectors). Sequential readers hit these gaps, stall in OS I/O timeouts, or abort.
 - **Countermeasures**:
-  1. **Native IFO Sector Layout**: `NativeIfoTranscoder` parses the binary `VTS_PGCITI` cell tables to obtain only the exact sector ranges referenced by the video player. Unreferenced bad sector gaps are never read.
-  2. **Sector-by-Sector Stepping**: When an unreadable sector is encountered within a referenced cell, the reader immediately drops from 64 KiB block reads to single 2048-byte sector reads. Unreadable damaged padding sectors are skipped, allowing extraction to continue to 100%.
+  1. **Native IFO Sector Extraction** ([`native_cell_extractor.rs`](../src/infrastructure/engines/native_cell_extractor.rs)): Parses `VTS_PGCITI` and `C_PBIT` tables to read **only** the exact `(first_sector..=last_sector)` spans referenced by the title's Program Chain, completely bypassing unreferenced bad-sector gaps.
+  2. **Sector-by-Sector Stepping & Circuit Breakers**: On a damaged 64 KiB (32-sector) block read, drops to single 2048-byte sector reads and skips unreadable sectors, short-circuiting after 2 consecutive single-sector failures and bailing out after 8 consecutive damaged chunks so `AutoFallbackTranscoder` advances to the next engine.
 
 ### 2.3. Corrupted Root `VIDEO_TS.IFO` Structures
-- **Mechanism**: Some mastering houses intentionally write corrupt data or invalid pointer offsets into the root `VIDEO_TS.IFO` file while leaving the title-specific `VTS_01_0.IFO` files valid.
-- **Symptom**: FFmpeg aborts with:
-  ```text
-  [in#0] libdvdread: Invalid IFO for title 0 (VIDEO_TS.IFO).
-  [in#0] libdvdread: Invalid IFO for title 0 (VIDEO_TS.BUP).
-  [in#0] Error opening input: Generic error in an external library
-  ```
+- **Mechanism**: Mastering tools sometimes corrupt the root `VIDEO_TS.IFO` while keeping individual `VTS_xx_0.IFO` tables valid, causing `libdvdread` to fail with `Invalid IFO for title 0`.
 - **Countermeasures**:
-  1. **`.BUP` Table Fallback**: `dvd-ripper` automatically searches for `VIDEO_TS.BUP` and `VTS_xx_0.BUP` backup tables.
-  2. **Direct VTS Probing**: If the root VMGI table is unreadable or corrupt, `dvd-ripper` bypasses `VIDEO_TS` completely, directly scanning `VTS_01_0.IFO` through `VTS_99_0.IFO` to discover title sets and Program Chains directly.
+  1. **`.BUP` Backup Fallback**: [`ifo_parser.rs`](../src/infrastructure/optical/ifo_parser.rs) automatically falls back to `VIDEO_TS.BUP` and `VTS_xx_0.BUP` whenever primary `.IFO` files are missing or unreadable.
+  2. **Direct VTS Scanning**: [`build_native_cell_plan`](../src/infrastructure/engines/native_cell_extractor.rs) scans `VTS_01_0.IFO` through `VTS_99_0.IFO` directly when the root `VIDEO_TS.IFO` table is unusable.
 
-### 2.4. Disney X-Project Decoy Playlists (99 Titles)
-- **Mechanism**: Discs contain up to 99 titles with identical runtimes, each referencing cells in random, scrambled order (e.g. scenes played out of sequence). Only one title contains the correct playlist.
-- **Symptom**: Ripper lists dozens of titles with runtimes around 1 hour 45 minutes.
-- **Countermeasures**:
-  - `dvd-ripper` analyzes cell playback topologies (`probe_dvd_cell_topologies_ifo`), ranking titles by unique non-overlapping sector sequences.
-  - Automatic cross-referencing with online database durations (OMDb/IMDb) and chapter count heuristics.
+### 2.4. 99-Title Decoy Playlists (Lionsgate ScreenPass / Disney X-Project)
+- **Mechanism**: Discs author dozens of playlists with nearly identical feature runtimes, shuffling or looping scenes out of order or prepending tiny dummy bad-sector cells.
+- **Countermeasures** ([`cluster_detector.rs`](../src/domain/heuristics/cluster_detector.rs)):
+  1. **Structural Authenticity Scoring (`score_title_structural_authenticity` & `select_authentic_main_title`)**: Evaluates each title's `TitleCellTopology` (`C_PBIT` sector extents) on a `0.0..=100.0` scale (titles `< 300s` or with empty cells score `0.0`):
+     - **Backward sector jumps** (`first_sec < prev_last_sector`, indicating scrambled out-of-order playlists): **-18.0 points** per jump.
+     - **Dummy/tiny bad-sector cells** (`last_sec - first_sec <= 16` sectors): **-8.0 points** per dummy cell.
+     - **Repeated/looped cell ranges** (duplicate `(first_sec, last_sec)` spans): **-15.0 points** per duplicate.
+     - **Runtime deviation penalty**: Up to **-25.0 points** (`(diff / 60.0).min(25.0)`) against `expected_runtime_secs`, accounting for both 24fps NTSC and 25fps PAL speedup runtimes (`calculate_runtime_diff`).
+     - Ties within `0.5` points break in favor of the lowest title number.
+  2. **Duration Cluster Ranking (`rank_best_title_from_slice`)**: When cell topology isn't used, groups feature titles (`>= 300s`) within `3%` of the longest duration (`FEATURE_CLUSTER_TOLERANCE = 0.97`) and selects the lowest title number (or matches online metadata runtime within `15s` across NTSC/PAL speeds).
 
 ---
 
 ## 3. Diagnostic & Inspection Commands
 
-### 3.1. Copy Protection & Bad Sector Audit
-To run a fast structural diagnostic on an inserted optical disc without initiating a rip:
+### 3.1. Copy Protection & Disc Topology Audit (`--check-protection`)
+Inspect DVD-Video (`VIDEO_TS.IFO` CSS bits at offsets `0x0014`/`0x0015`) or Blu-ray (`BDMV` + `/AACS`) structure without starting a rip:
 
 ```bash
-dvd-ripper --input D:\ --check-protection
+dvd-ripper --cli D:\ --check-protection
 ```
 
-**Diagnostic Output:**
+**Actual Output Format** (from [`cli_runner.rs`](../src/application/cli_runner.rs) and [`inspect_disc_copy_protection`](../src/infrastructure/optical/disc_analysis.rs)):
+
+*DVD-Video example:*
 ```text
 --- [Disc Copy Protection Diagnostic Report] ---
-  • Optical Disc Path: D:\
-  • Total VOB Video Objects on disc: 12
-  • Total IFO Metadata Files on disc: 4
-  • Primary DVD Volume Label: THE_MATRIX
-  • Disc Structural Health: 12 VOBs accessible, 4 IFO headers verified.
-  • CSS Key State: Decrypted / Unlocked via libdvdcss
+  • Encrypted CSS disc headers detected: decryption keys or MakeMKV/libdvdcss required
 ------------------------------------------------
 ```
 
-### 3.2. Optical Read Speed Throughput Benchmark
-Test whether physical read speeds are throttled by firmware RipLock or surface scratches:
-
-```bash
-dvd-ripper --input D:\ --benchmark
+*Unencrypted DVD example:*
+```text
+--- [Disc Copy Protection Diagnostic Report] ---
+  • No explicit CSS indicators found in VIDEO_TS.IFO
+------------------------------------------------
 ```
 
-**Benchmark Ratings:**
-- `>= 15.0 MB/s` (16x+): High performance, ideal condition.
-- `8.0 – 15.0 MB/s` (8x–12x): Standard read speed.
-- `< 4.0 MB/s` (< 4x): Optical degradation, heavy scratches, or firmware RipLock active.
+*AACS-protected Blu-ray (`BDMV` + `/AACS`) example:*
+```text
+--- [Disc Copy Protection Diagnostic Report] ---
+  • Blu-ray Disc (BDMV) filesystem structure detected.
+  • AACS copy protection detected in /AACS directory: hardware decryption or MakeMKV required.
+  • Encrypted CSS disc headers detected: decryption keys or MakeMKV/libdvdcss required
+------------------------------------------------
+```
+
+*(Note: If a disc has VOB/stream files totaling `< 50 MB`, an additional bullet `"Disc total size is suspiciously small for DVD-Video"` is emitted. If neither `VIDEO_TS` nor `BDMV` exists, `"VIDEO_TS directory not found at path ..."` is reported.)*
+
+### 3.2. Optical Read Speed Throughput Benchmark (`--benchmark`)
+Run a 10-second FFmpeg read-speed diagnostic to check for firmware RipLock or physical degradation:
+
+```bash
+dvd-ripper --cli D:\ --benchmark
+```
+
+**Benchmark Rating Tiers** ([`format_drive_speed_rating`](../src/infrastructure/optical/benchmark.rs)):
+- `>= 15.0 MB/s`: **`High Performance (16x+ Speed)`** — ideal optical read speed.
+- `8.0 – < 15.0 MB/s`: **`Standard DVD Read Speed (8x Speed)`** — normal read throughput.
+- `4.0 – < 8.0 MB/s`: **`Moderate Speed (4x Speed)`** — silent-profile speed, older drive, or mild wear.
+- `< 4.0 MB/s`: **`Slow / Potential RipLock or Bus Bottleneck (< 4x)`** — firmware RipLock, USB bottleneck, or surface damage.
 
 ---
 
 ## 4. Recommended Recovery Workflow
 
-When encountering a difficult or failing disc:
+When encountering a difficult, copy-protected, or scratched disc:
 
-1. **Step 1: Check Disc Surface**: Inspect the silver data side for smudges, fingerprints, or circular scratches. Clean gently with a microfiber cloth from the center hole outward.
-2. **Step 2: Try Auto-Fallback Mode**: Ensure `--engine auto` is active. If FFmpeg fails, `dvd-ripper` will automatically switch to `native_ifo`.
-3. **Step 3: Force Native IFO Engine**:
+1. **Inspect & Clean the Disc**: Clean radially (center hub straight out to the outer edge) with a microfiber cloth.
+2. **Use Auto-Fallback Mode (`--engine auto`, default)**: On DVD-Video, `dvd-ripper` automatically cascades through `ffmpeg` → `native` → `handbrake` → `makemkv` / `makemkv+ffmpeg`. On Blu-ray, it cascades through `makemkv` / `makemkv+ffmpeg` (→ `handbrake` if unencrypted).
+3. **Force the Native IFO Engine (`--engine native`)**:
    ```bash
-   dvd-ripper --cli D: --engine native --search "Movie Title"
+   dvd-ripper --cli D:\ --engine native --search "Movie Title"
    ```
-4. **Step 4: Use MakeMKV Engine for Heavily Encrypted Discs**:
+4. **Use MakeMKV for Heavily Protected DVDs or Commercial Blu-rays**:
    ```bash
-   dvd-ripper --cli D: --engine makemkv
-   ```
-5. **Step 5: Create a Resilient 1:1 ISO with Sector Rescue**:
-   ```bash
-   dvd-ripper --cli D: --iso -o "C:\Backups\DiscBackup.iso" --ignore-errors
-   ```
-   *In ISO mode, `dvd-ripper` copies sectors directly and logs damaged sector maps for post-processing rescue.*
+   # Lossless 1:1 MKV remux
+   dvd-ripper --cli D:\ --engine makemkv
 
+   # Decrypt with MakeMKV and compress with FFmpeg
+   dvd-ripper --cli D:\ --engine makemkv+ffmpeg --codec hevc
+   ```
+5. **Create a Resilient 1:1 ISO with Multi-Pass Sector Rescue (`--sector-retries` & `.iso.map`)**:
+   ```bash
+   dvd-ripper --cli D:\ --iso -o "C:\Backups\DiscBackup.iso" --sector-retries 3
+   ```
+   When dumping an ISO, `dvd-ripper` runs a 2-pass `ddrescue`-style recovery loop (`rescue_sectors_with_progress`), dynamically scaling DMA buffers (64 KB–2 MB), retrying bad sectors up to `--sector-retries` times (default `2`), and persisting a `<output>.iso.map` rescue mapfile so damaged regions can be audited or resumed. See [`ISO_ARCHIVAL_AND_SECTOR_RESCUE.md`](ISO_ARCHIVAL_AND_SECTOR_RESCUE.md) and [`OPTICAL_DISC_SCRATCH_AND_ERROR_RECOVERY.md`](OPTICAL_DISC_SCRATCH_AND_ERROR_RECOVERY.md).

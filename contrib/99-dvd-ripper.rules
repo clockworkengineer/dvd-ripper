@@ -1,2 +1,10 @@
-# Automatically trigger DVD Ripper daemon on optical disc insertion (/dev/sr0)
+# Automatically trigger DVD Ripper daemon on optical disc insertion (/dev/sr*)
+#
+# NOTE (Single-Drive vs. Multi-Drive Pool Caveat):
+# Restarting `dvd-ripper.service` on media change works cleanly for single-drive
+# appliances, but on multi-drive pool hosts (`--drive-pool "/dev/sr0,/dev/sr1"`)
+# restarting the systemd unit will interrupt active rips on other drives!
+# For multi-drive pools, do NOT restart the service from udev; rely on the
+# daemon's built-in per-drive polling (`DaemonDriveWatcher`) or signal detection
+# without restarting via `POST http://127.0.0.1:8080/api/trigger?drive=/dev/%k`.
 SUBSYSTEM=="block", KERNEL=="sr[0-9]*", ACTION=="change", ENV{DISK_MEDIA_CHANGE}=="1", RUN+="/bin/systemctl restart dvd-ripper.service"

@@ -30,8 +30,8 @@ cargo build
 # Run desktop GUI
 cargo run
 
-# Run headless CLI
-cargo run -- --cli -i auto
+# Run headless CLI (input is a positional argument; default is "auto")
+cargo run -- --cli auto
 ```
 
 ---
@@ -49,10 +49,10 @@ cargo run -- --cli -i auto
    - Define abstract trait interfaces in `src/domain/ports/`.
    - Implement concrete I/O adapters in `src/infrastructure/`.
 3. **Application Use Cases**:
-   - Business workflows belong in `src/application/`.
+   - Business workflows belong in `src/application/` (`ExecuteRipPlanUseCase`, `RipLifecycleExecutor`, `RipSingleTitleUseCase`, `RipTvBatchUseCase`, `DumpIsoUseCase`, `DualOutputRipUseCase`, `ProbeDiscUseCase`).
    - Use cases must depend on traits (`Arc<dyn Port>`), never on concrete infrastructure structs.
 4. **Composition Root**:
-   - Service wiring occurs in `src/main.rs: AppContainer::production()`.
+   - Service wiring occurs in `src/lib.rs` via `AppContainer::build_production`, `AppContainer::build_from_args`, and `AppContainer::builder`.
 
 ---
 
@@ -64,14 +64,15 @@ cargo run -- --cli -i auto
    cargo fmt --all -- --check
    ```
 2. **Clippy Lints**:
-   Code must pass clippy with zero errors:
+   Code must pass Clippy with zero warnings across all features and headless `core` builds:
    ```bash
-   cargo clippy --all-targets --all-features
+   cargo clippy --all-targets --all-features -- -D warnings
+   cargo check --no-default-features --features core
    ```
 3. **Documentation**:
-   - Document all public items with doc comments (`///`).
+   - Document all public items with doc comments (`///`) and verify zero rustdoc warnings via `cargo doc --no-deps --all-features`.
    - Add module-level documentation (`//!`) to module entrypoints.
-   - Maintain clickable file links (`[filename](file:///path/to/file)`) in documentation.
+   - Use portable repository-relative Markdown links (e.g., `[ARCHITECTURE.md](docs/ARCHITECTURE.md)` or `../src/lib.rs`) — never machine-local `file:///` URIs.
 
 ---
 
@@ -80,14 +81,14 @@ cargo run -- --cli -i auto
 All contributions must include comprehensive automated tests.
 
 1. **Unit Tests**:
-   - Test domain heuristics (`speedup`, `cluster_detector`, `tv_detector`) for edge cases.
-   - Use mock adapters in `src/application/tests.rs` to verify new application use cases without launching external processes.
+   - Test domain heuristics (`speedup`, `cluster_detector`, `tv_detector`, `telecine`) for edge cases.
+   - Reuse centralized mock adapters in `crate::domain::ports::testing` (`MockTranscoder`, `VirtualOpticalDrive`, `InMemoryHistoryRepository`, `RecordingNotifier`, `FixedDiskSpaceGuard`, etc.) instead of defining ad-hoc duplicates.
 2. **Deterministic Execution**:
-   - Tests must run independently and leave zero temporary files on disk (use `TestTempDir` guards).
+   - Tests must run independently and leave zero temporary files on disk (use `crate::domain::ports::testing::TestTempDir`).
 3. **Test Suite Verification**:
-   Ensure all 163+ tests pass before submitting your PR:
+   Ensure all **387 automated tests** (`343` lib unit, `4` installer, `5` CLI integration, `15` LSP contract, `20` doc-tests) pass before submitting your PR:
    ```bash
-   cargo test
+   cargo test --all-features
    ```
 
 ---
@@ -95,8 +96,10 @@ All contributions must include comprehensive automated tests.
 ## 6. Pull Request Checklist
 
 When submitting a PR:
-- [ ] Code compiles without warnings (`cargo check`).
-- [ ] Code is formatted with `cargo fmt`.
-- [ ] All automated tests pass (`cargo test`).
-- [ ] Relevant documentation in `docs/` is updated.
+- [ ] Code compiles cleanly for both full and headless `core` features (`cargo check --no-default-features --features core`).
+- [ ] Code is formatted with `cargo fmt --all -- --check`.
+- [ ] Clippy passes with zero warnings (`cargo clippy --all-targets --all-features -- -D warnings`).
+- [ ] Rustdoc builds with zero warnings (`cargo doc --no-deps --all-features`).
+- [ ] All 387 automated tests and doc-tests pass (`cargo test --all-features`).
+- [ ] Relevant documentation in `docs/` (and `docs/README.md` if adding a guide) is updated.
 - [ ] Commit messages follow concise, imperative phrasing (e.g. `feat: add AV1 hardware encoding profile for VAAPI`).

@@ -1,6 +1,6 @@
 # Rust Library Crate Developer Guide - `dvd-ripper`
 
-`dvd-ripper` is designed as a modular, production-grade Rust library adhering to **Clean Architecture** and **SOLID Principles**. It allows external Rust applications, background services, and automated media pipelines to interact with physical optical media, execute transcoding engines, query metadata, and manage batch ripping workflows programmatically.
+`dvd-ripper` (`v0.4.0`, Rust Edition 2024) is designed as a modular Rust library adhering to **Clean Architecture** and **SOLID Principles**. It allows external Rust applications, background services, and automated media pipelines to inspect optical media, execute transcoding engines, query metadata, and orchestrate batch ripping workflows programmatically.
 
 ---
 
@@ -10,31 +10,33 @@ Add `dvd-ripper` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-# Headless CLI & daemon usage (recommended for servers and services)
-dvd-ripper = { version = "0.4.0", default-features = false, features = ["cli"] }
+# Headless library & CLI/API usage without desktop GUI crates (recommended for servers)
+dvd-ripper = { version = "0.4.0", default-features = false, features = ["cli", "api"] }
 
-# Minimal core library (pure domain entities, ports, and heuristics only)
+# Minimal headless library (omits eframe/image/rfd desktop GUI dependencies)
 # dvd-ripper = { version = "0.4.0", default-features = false, features = ["core"] }
 
-# Full desktop installation including native immediate-mode GUI
-# dvd-ripper = { version = "0.4.0", features = ["gui"] }
+# Full desktop distribution including the native immediate-mode GUI
+# dvd-ripper = { version = "0.4.0", features = ["full"] }
 ```
 
 ### Cargo Feature Flags
 
-| Feature | Description | Default |
-| :--- | :--- | :---: |
-| `cli` | Enables CLI parsing (`clap`), ANSI terminal formatting, and CLI runner use cases. | **Yes** (in `default`) |
-| `gui` | Compiles the native desktop GUI powered by `eframe`, `egui`, `rfd`, and `image`. | **Yes** (in `default`) |
-| `core` | Pure domain models, port interfaces, heuristics, and in-memory test doubles with zero GUI/CLI dependencies. | No |
-| `api` | Embedded HTTP REST server, SSE event stream, and Prometheus `/metrics` exporter. | No |
-| `full` | Complete distribution bundle combining `cli`, `gui`, and `api`. | No |
+In [`Cargo.toml`](../Cargo.toml), only the `gui` feature gates optional third-party crates (`eframe`, `image`, `rfd`). The `core`, `cli`, and `api` features act as logical marker flags (`[]`), and `full` is a convenience bundle:
+
+| Feature | Definition in `Cargo.toml` | Description | Default |
+| :--- | :--- | :--- | :---: |
+| `cli` | `[]` | Logical feature marker for CLI parsing (`clap`) and CLI runner utilities. | **Yes** (in `default`) |
+| `gui` | `["dep:eframe", "dep:image", "dep:rfd"]` | Compiles `dvd_ripper::gui` and pulls in the native desktop GUI crates (`eframe`, `image`, `rfd`). | **Yes** (in `default`) |
+| `core` | `[]` | Logical marker for headless library builds when paired with `default-features = false`. | No |
+| `api` | `[]` | Logical marker for the embedded zero-dep HTTP REST API, SSE stream (`/api/events`), and Prometheus `/metrics` module. | No |
+| `full` | `["cli", "gui", "api"]` | Convenience bundle enabling all features. | No |
 
 ---
 
 ## 2. The Library Prelude
 
-The [`prelude`](file:///c:/Users/User/.gemini/antigravity-ide/scratch/dvd-ripper/src/prelude.rs) module re-exports the most commonly used domain entities, port traits, application use cases, and testing doubles:
+The [`prelude`](../src/prelude.rs) module re-exports commonly used domain entities, port traits, heuristics, application use cases, infrastructure adapters, and reusable in-memory test doubles:
 
 ```rust
 use dvd_ripper::prelude::*;
@@ -42,17 +44,18 @@ use dvd_ripper::prelude::*;
 
 ### Exported Types Overview
 
-- **Domain Entities**: `DvdSource`, `DvdTitleInfo`, `TvEpisodeInfo`, `FilmMetadata`, `RipRecord`, `DiscInfo`, `DiscOptions`, `DriveStatusInfo`, `ProgressEvent`.
-- **Domain Ports**: `Transcoder`, `OpticalDrive`, `DiscInspector`, `TitleProber`, `TrayController`, `MetadataProvider`, `HistoryRepository`, `DiskSpaceGuard`, `Notifier`.
-- **Infrastructure Adapters**: `FfmpegTranscoder`, `NativeIfoTranscoder`, `HandBrakeTranscoder`, `MakeMkvTranscoder`, `MakeMkvFfmpegTranscoder`, `AutoFallbackTranscoder`.
-- **Composition Root**: `AppContainer`, `AppInitializer`.
+- **Domain Entities**: `BoxSetRecord`, `Chapter`, `DiscCopyProtectionReport`, `DiscInfo`, `DiscOptions`, `DriveBenchmarkReport`, `DriveStatusInfo`, `DvdError`, `DvdSource`, `DvdTitleInfo`, `FilmMetadata`, `JobItem`, `JobStatus`, `MediaType`, `ProgressEvent`, `RipProgress`, `RipRecord`, `SearchCandidate`, `TvEpisodeInfo`, `TvEpisodeMetadata`.
+- **Domain Ports**: `Transcoder`, `ProgressObserver`, `TranscodeJob`, `TranscodeOptions`, `OpticalDrive`, `DriveIdentity`, `TitleProber`, `ProtectionInspector`, `TrayOperator`, `DriveDetector`, `DiscInspector`, `TrayController`, `MetadataProvider`, `TvSeriesMetadataProvider`, `HistoryRepository`, `DiskSpaceGuard`, `Notifier`, `NotificationEvent`, `PostProcessor`, `PostProcessContext`, `OcrProcessor`, `AcousticSupervisor`, `DriveBenchmarkService`, `StreamProber`, `ThumbnailExtractor`, `FileDialogService`, `RosettaStoneRegistry`.
+- **Application Use Cases**: `ProbeDiscUseCase`, `RipSingleTitleUseCase`, `RipTvBatchUseCase`, `DumpIsoUseCase`, `DualOutputRipUseCase`, `DrivePool` (plus `ExecuteRipPlanUseCase` in `dvd_ripper::application`).
+- **Infrastructure Adapters**: `FfmpegTranscoder`, `FfmpegMediaProber`, `NativeIfoTranscoder`, `HandBrakeTranscoder`, `MakeMkvTranscoder`, `MakeMkvFfmpegTranscoder`, `AutoFallbackTranscoder`, `PhysicalOpticalDrive`, `PostProcessingPipeline`, `JsonHistoryRepository`, `SystemDiskSpaceGuard`, `TempResource`.
+- **Composition Root**: `AppContainer`, `AppContainerBuilder`, `AppInitializer`, `PathResolver`, `DefaultPathResolver`.
 - **Test Doubles**: `VirtualOpticalDrive`, `InMemoryHistoryRepository`, `RecordingNotifier`, `FixedDiskSpaceGuard`, `RecordingProgressObserver`.
 
 ---
 
 ## 3. The Composition Root (`AppContainer`)
 
-The `AppContainer` acts as the dependency injection composition root. It instantiates, configures, and wires concrete infrastructure adapters to abstract domain ports.
+`AppContainer` (defined in [`src/lib.rs`](../src/lib.rs)) is the dependency injection composition root. It wires concrete infrastructure adapters to abstract domain ports and exposes factory methods for application use cases.
 
 ### 3.1 Quick Start: Production Container
 
@@ -60,30 +63,36 @@ The `AppContainer` acts as the dependency injection composition root. It instant
 use dvd_ripper::prelude::*;
 
 fn main() -> anyhow::Result<()> {
-    // Builds production container with system FFmpeg binary
+    // Builds production container wired to the specified FFmpeg binary
     let container = AppContainer::build_production("ffmpeg");
 
-    // Retrieve configured use case instances
-    let probe_uc = container.probe_disc_use_case();
-    
+    // Retrieve configured use-case instances
+    let _probe_uc = container.probe_disc_use_case();
+    let _rip_uc = container.rip_single_title_use_case();
+    let _tv_uc = container.rip_tv_batch_use_case();
+    let _iso_uc = container.dump_iso_use_case();
+    let _dual_uc = container.dual_output_rip_use_case();
+
     Ok(())
 }
 ```
 
 ### 3.2 Fluent Builder Configuration
 
-For customized pipelines, use `AppContainer::builder()`:
+Use `AppContainer::builder(ffmpeg_bin)` to override individual domain ports while inheriting production defaults for all other ports:
 
 ```rust,no_run
 use dvd_ripper::prelude::*;
 use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
-    let container = AppContainer::builder()
-        .with_ffmpeg("/usr/local/bin/ffmpeg")
-        .with_disk_guard(Arc::new(FixedDiskSpaceGuard::new(50))) // 50 GB threshold
+    let container = AppContainer::builder("/usr/local/bin/ffmpeg")
+        .with_disk_guard(Arc::new(FixedDiskSpaceGuard::new(50)))
+        .with_history_repo(Arc::new(InMemoryHistoryRepository::new()))
+        .with_notifier(Arc::new(RecordingNotifier::new()))
         .build();
 
+    let _probe_uc = container.probe_disc_use_case();
     Ok(())
 }
 ```
@@ -94,23 +103,17 @@ fn main() -> anyhow::Result<()> {
 
 ### 4.1 Probing Optical Discs (`ProbeDiscUseCase`)
 
-Inspect optical disc volume labels, copy protection structures, and title durations:
+Inspect optical disc volume labels, copy protection structures, title durations, and online metadata:
 
 ```rust,no_run
 use dvd_ripper::prelude::*;
-use dvd_ripper::infrastructure::optical::PhysicalOpticalDrive;
-use std::path::Path;
 
 fn main() -> anyhow::Result<()> {
     let container = AppContainer::build_production("ffmpeg");
     let probe_uc = container.probe_disc_use_case();
 
-    // Wrap physical drive (Windows "D:\" or Linux "/dev/sr0")
-    let drive = PhysicalOpticalDrive::new(
-        "D:\\",
-        "ffmpeg",
-        container.acoustic_supervisor.clone(),
-    );
+    // Wrap physical drive (Windows "D:\" or Linux "/dev/sr0") with FFmpeg binary path
+    let drive = PhysicalOpticalDrive::new("D:\\", "ffmpeg");
 
     let probe_result = probe_uc.execute(&drive)?;
     println!("Volume Label: {:?}", probe_result.disc_info.volume_label);
@@ -123,75 +126,160 @@ fn main() -> anyhow::Result<()> {
 
 ### 4.2 Single Title Ripping (`RipSingleTitleUseCase`)
 
-Execute single movie or documentary title extraction with progress tracking:
+Execute single movie or documentary title extraction with optional `ProgressObserver` and `Arc<AtomicBool>` cancellation token:
 
 ```rust,no_run
 use dvd_ripper::prelude::*;
-use dvd_ripper::application::rip_single_title::RipSingleTitleRequest;
-use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
     let container = AppContainer::build_production("ffmpeg");
     let rip_uc = container.rip_single_title_use_case();
 
-    let request = RipSingleTitleRequest::builder("D:\\", PathBuf::from("C:\\Media\\DVD Rips"))
-        .title_number(1)
-        .film_name("Inception")
-        .film_year(2010)
-        .mkv(true)
-        .build();
+    let request = RipSingleTitleRequest::builder(
+        "D:\\",
+        1,
+        "C:\\Media\\DVD Rips\\Inception (2010)\\Inception (2010).mkv",
+    )
+    .display_title("Inception (2010)")
+    .expected_duration(8880.0)
+    .min_free_gb(10)
+    .build()?;
 
-    let outcome = rip_uc.execute(&request)?;
-    println!("Rip completed to: {}", outcome.output_file.display());
+    rip_uc.execute(&request, None, None)?;
+    println!("Rip completed to: {}", request.output_path.display());
     Ok(())
 }
 ```
 
 ### 4.3 Multi-Episode TV Series Batch Ripping (`RipTvBatchUseCase`)
 
-Extract multiple episodes with TVMaze metadata integration:
+Extract multiple TV episodes with optional TVMaze episode title lookup and cumulative box-set tracking:
 
 ```rust,no_run
 use dvd_ripper::prelude::*;
-use dvd_ripper::application::rip_tv_batch::RipTvBatchRequest;
-use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
     let container = AppContainer::build_production("ffmpeg");
     let batch_uc = container.rip_tv_batch_use_case();
 
-    let request = RipTvBatchRequest::builder("D:\\", PathBuf::from("C:\\Media\\TV"))
-        .series_title("Breaking Bad")
-        .series_year(2008)
+    let episodes = vec![
+        TvEpisodeInfo {
+            title_num: 1,
+            episode_num: 1,
+            duration_secs: 3480.0,
+            formatted_name: "Breaking Bad - S01E01".to_string(),
+        },
+        TvEpisodeInfo {
+            title_num: 2,
+            episode_num: 2,
+            duration_secs: 2880.0,
+            formatted_name: "Breaking Bad - S01E02".to_string(),
+        },
+    ];
+
+    let request = RipTvBatchRequest::builder("D:\\", "Breaking Bad", "C:\\Media\\TV")
         .season(1)
         .start_episode(1)
-        .all_episodes(true)
-        .build();
+        .episodes(episodes)
+        .file_extension("mkv")
+        .lookup_episode_titles(true)
+        .track_boxset(true)
+        .min_free_gb(20)
+        .build()?;
 
-    let results = batch_uc.execute(&request)?;
-    println!("Extracted {} TV episodes.", results.len());
+    let completed = batch_uc.execute(&request, None, None)?;
+    println!("Extracted {} TV episodes.", completed);
     Ok(())
 }
 ```
 
 ### 4.4 Bit-Exact Archival ISO Dumping (`DumpIsoUseCase`)
 
-Create 1:1 sector-by-sector archival ISO images:
+Create 1:1 sector-by-sector archival ISO images and receive the total bytes written:
 
 ```rust,no_run
 use dvd_ripper::prelude::*;
-use dvd_ripper::application::dump_iso::DumpIsoRequest;
-use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
     let container = AppContainer::build_production("ffmpeg");
     let iso_uc = container.dump_iso_use_case();
 
-    let request = DumpIsoRequest::builder("D:\\", PathBuf::from("C:\\Backups\\Disc.iso"))
-        .build();
+    let request = DumpIsoRequest::builder("D:\\", "C:\\Backups\\Disc.iso")
+        .volume_label("MY_ARCHIVE_DISC")
+        .min_free_gb(10)
+        .build()?;
 
-    iso_uc.execute(&request)?;
-    println!("ISO created successfully.");
+    let bytes_written = iso_uc.execute(&request, None, None)?;
+    println!("ISO created successfully ({} bytes).", bytes_written);
+    Ok(())
+}
+```
+
+### 4.5 Unified Cross-Surface Orchestration (`ExecuteRipPlanUseCase`)
+
+To run the full production pipeline — disk-space fallback checking, automatic ISO / TV batch / Movie 3-way dispatch, output path sanitization/containment, optional OCR sidecar generation, and the 8-stage `PostProcessingPipeline` — use [`ExecuteRipPlanUseCase`](../src/application/execute_rip_plan.rs):
+
+```rust,no_run
+use dvd_ripper::application::{ExecuteRipPlanUseCase, RipPlanRequest};
+use dvd_ripper::cli::Args;
+use dvd_ripper::prelude::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn main() -> anyhow::Result<()> {
+    let mut args = Args::default();
+    args.out_dir = "C:\\Media\\DVD Rips".to_string();
+    args.mkv = true;
+    args.checksum = true;
+
+    let container = Arc::new(AppContainer::build_from_args(&args));
+    let orchestrator = ExecuteRipPlanUseCase::new(container);
+
+    let plan = RipPlanRequest {
+        args,
+        dvd_path: PathBuf::from("D:\\"),
+        title_name: Some("Inception".to_string()),
+        title_year: Some(2010),
+        volume_label: Some("INCEPTION".to_string()),
+        expected_runtime_secs: Some(8880.0),
+        poster_bytes: None,
+        detected_episodes: Vec::new(),
+        tv_batch_extension_override: None,
+        run_post_processor: true,
+        run_ocr_sidecar: true,
+    };
+
+    let outcome = orchestrator.execute(&plan, None, None)?;
+    println!("Last output file: {:?}", outcome.last_output_file);
+    Ok(())
+}
+```
+
+### 4.6 Single-Pass Dual-Output Extraction (`DualOutputRipUseCase`)
+
+For simultaneous archival + compressed output via [`DualOutputRipUseCase`](../src/application/dual_output_rip.rs):
+
+```rust,no_run
+use dvd_ripper::prelude::*;
+use std::path::PathBuf;
+
+fn main() -> anyhow::Result<()> {
+    let container = AppContainer::build_production("ffmpeg");
+    let dual_uc = container.dual_output_rip_use_case();
+
+    let request = DualOutputRipRequest {
+        source_dvd: PathBuf::from("C:\\Backups\\Movie.iso"),
+        title_number: 1,
+        remux_output_path: PathBuf::from("C:\\Archive\\Movie_Master.mkv"),
+        transcode_output_path: PathBuf::from("C:\\Stream\\Movie_Stream.mp4"),
+        display_title: "Movie (2024)".to_string(),
+        expected_duration_secs: Some(7200.0),
+        metadata: None,
+        transcode_options: TranscodeOptions::default(),
+        min_free_gb: 20,
+    };
+
+    dual_uc.execute(&request, None, None)?;
     Ok(())
 }
 ```
@@ -223,7 +311,7 @@ assert_eq!(src3, DvdSource::IsoImage(PathBuf::from("C:\\Movies\\backup.iso")));
 
 ## 6. Testing Downstream Applications with Test Doubles
 
-`dvd-ripper` provides thread-safe in-memory test doubles that allow downstream crates and microservices to test ripping workflows in CI environments without physical optical drives, filesystems, or FFmpeg binaries:
+`dvd-ripper` ships thread-safe in-memory test doubles in [`src/domain/ports/testing.rs`](../src/domain/ports/testing.rs) (re-exported in `prelude`) so downstream crates can test ripping workflows in CI without physical optical drives, filesystems, or FFmpeg binaries:
 
 ```rust
 use dvd_ripper::prelude::*;
@@ -242,7 +330,7 @@ fn test_my_service_with_virtual_drive() {
             },
             DvdTitleInfo {
                 title_num: 2,
-                duration_secs: 300.0,  // Trailer
+                duration_secs: 300.0, // Trailer
             },
         ]);
 
@@ -258,10 +346,13 @@ fn test_my_service_with_virtual_drive() {
 
     // 3. Setup Recording Notifier
     let notifier = RecordingNotifier::new();
-    notifier.send(&NotificationEvent::RipSuccess {
-        title: "The Matrix".to_string(),
-        output_file: "out.mkv".to_string(),
-    });
+    notifier
+        .send(&NotificationEvent::RipSuccess {
+            title: "The Matrix",
+            output_file: "out.mkv",
+            duration_secs: 420.0,
+        })
+        .unwrap();
     assert_eq!(notifier.events().len(), 1);
 }
 ```
@@ -270,15 +361,29 @@ fn test_my_service_with_virtual_drive() {
 
 ## 7. Error Handling
 
-All use cases return standard `anyhow::Result<T>` with rich contextual errors. Specific domain errors are categorized in `DvdError`:
+All use cases return `anyhow::Result<T>`. Strongly typed domain failures can be inspected by downcasting to [`DvdError`](../src/domain/entities/error.rs):
 
-```rust
+```rust,no_run
 use dvd_ripper::prelude::*;
 
-match result {
-    Ok(path) => println!("Success: {}", path.display()),
-    Err(err) => {
-        eprintln!("Operation failed: {:#}", err);
+fn handle_rip_result(result: anyhow::Result<()>) {
+    match result {
+        Ok(()) => println!("Rip succeeded."),
+        Err(err) => {
+            if let Some(dvd_err) = err.downcast_ref::<DvdError>() {
+                match dvd_err {
+                    DvdError::InsufficientDiskSpace { required_gb, available_gb, path } => {
+                        eprintln!("Need {} GB in {}, only {:.2} GB free.", required_gb, path, available_gb);
+                    }
+                    DvdError::Cancelled => eprintln!("Rip cancelled by user."),
+                    other => eprintln!("Domain error: {}", other),
+                }
+            } else {
+                eprintln!("Operation failed: {:#}", err);
+            }
+        }
     }
 }
 ```
+
+For the complete 8-variant `DvdError` reference and circuit-breaker semantics, see [Domain Errors, Circuit Breakers & Fault Tolerance](ERROR_HANDLING_AND_DOMAIN_ERRORS.md).

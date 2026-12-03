@@ -1,8 +1,8 @@
 # UI Usability Heuristics Specification - `dvd-ripper`
 
-`dvd-ripper`'s native desktop GUI (built with [`eframe`/`egui`](https://github.com/emilk/egui)) and responsive embedded Web Dashboard (`http://localhost:8080/dashboard`) are engineered according to **Jakob Nielsen’s 10 Usability Heuristics** (as referenced in [`notes/UI.md`](file:///c:/Users/User/.gemini/antigravity-ide/scratch/dvd-ripper/notes/UI.md)).
+`dvd-ripper`'s native desktop GUI (built with [`eframe`/`egui`](https://github.com/emilk/egui)) and embedded Web Dashboard (`http://localhost:8080/dashboard`) are engineered around **Jakob Nielsen's 10 Usability Heuristics** (see the design principles in [`notes/UI.md`](../notes/UI.md)).
 
-This document provides a concrete architectural mapping of each usability heuristic to its implementation across the user interface.
+This document maps each heuristic directly to its concrete implementation in the codebase.
 
 ---
 
@@ -12,61 +12,64 @@ This document provides a concrete architectural mapping of each usability heuris
 
 ```mermaid
 graph LR
-    NoDisc["No Disc"] -->|Disc Inserted| Scanning["Detected - Scanning..."]
-    Scanning -->|Metadata Found| Ready["Ready to Rip"]
-    Ready -->|User Clicks Start| Ripping["Ripping (Progress %, FPS, Speed)"]
-    Ripping -->|Completed| Done["Done - Ejecting"]
-    Ripping -->|User Clicks Cancel| Cancelled["Cancelled"]
+    NoDisc["⚪ NO DISC"] -->|Disc Inserted| Scanning["🟡 SCANNING"]
+    Scanning -->|Disc Ready| Ready["🟢 READY"]
+    Ready -->|User Starts Rip| Ripping["🔵 RIPPING"]
+    Ripping -->|Completed| Ready
+    Ripping -->|Error / Failure| Error["🔴 ERROR"]
 ```
 
-### Implementation:
-- **Live Progress Gauges**: Displays active progress percentage (`0.0%` to `100.0%`), current encoding FPS, read speed multiplier (`2.4x`), and elapsed/estimated remaining time.
-- **Hardware Status Badges**: Clear visual status indicators (`No Disc`, `Detected - Search Required`, `Ready`, `Ripping`, `Done`, `Error`).
-- **Server-Sent Events (SSE)**: The Web Dashboard receives real-time telemetry from `/api/events` every second, updating progress without full-page reloads or polling latency.
-- **Live Log Streaming**: Stderr and engine diagnostics stream in real time into an expandable console view.
+### Implementation
+- **Header Status Pills (`src/gui/components/status_banner.rs`)**:
+  - **Drive Status Pill (`SystemDriveState`)**: `🟢 READY`, `🟡 SCANNING`, `🔵 RIPPING`, `⚪ NO DISC`, and `🔴 ERROR`.
+  - **Disc Format Pill (`OpticalDiscFormat`)**: Distinct high-contrast color badges for `📀 DVD-VIDEO`, `💠 BLU-RAY (BDMV)` / `💠 BLU-RAY (BDMV • AACS)`, `🎵 AUDIO CD`, and `⚪ NO DISC`, paired with an inline Disc Format Banner on the Rip tab.
+- **Progress & Telemetry Bar**: Displays animated percentage (`0.0%`–`100.0%`), elapsed wall-clock timer (`MM:SS`), speed-stabilized ETA, live FPS, speed multiplier (`1.9x`), and active status message.
+- **Collapsible Console Drawer**: Streams real-time engine and transcoder logs into a 500-line ring buffer (`Console Logs (N)`).
+- **Web Dashboard Telemetry**: Uses hybrid SSE (`/api/events`) and 3-second polling (`GET /api/status`) to keep remote clients synchronized.
 
 ---
 
 ## 2. Match Between System and the Real World
 
-> *Speak the user's language by using words, phrases, and concepts familiar to them rather than internal jargon. Follow real-world conventions so information flows naturally.*
+> *Speak the user's language by using words, phrases, and concepts familiar to them rather than internal jargon.*
 
-### Implementation:
-- **Optical Disc Terminology**: Uses standard physical media concepts: *Volume Label*, *Title Tracks*, *Chapters*, and *Audio Streams* (e.g., `Track #1: ENG (AC3 5.1)`).
-- **Media Server Taxonomies**: Output folder naming follows Plex, Jellyfin, and Emby industry conventions (`Films/<Title> (<Year>)/...` and `TV/<Show> (<Year>)/Season <SS>/...`).
-- **Universal Iconography**: Recognizable visual metaphors:
-  - `📂 Browse...` for folder selection.
-  - `↗ Open` to launch target directories in Windows Explorer / macOS Finder.
-  - `↺ Reset` to restore sensible default paths.
-  - `▶ Start Rip` and `⏹ Cancel` for playback/recording control.
-  - `⏏ Eject` for tray control.
+### Implementation
+- **Format-Adaptive Action Labels (`src/gui/theme.rs`)**: Primary buttons dynamically adapt to the loaded media (`▶ Rip DVD`, `▶ Rip Blu-ray`, `▶ Rip Audio CD`, `💠 Dump 1:1 Blu-ray ISO`, `🔍 Re-Scan Blu-ray`).
+- **Media Server Conventions**: Automatically organizes output folders for Plex, Jellyfin, and Emby (`Films/<Title> (<Year>)/...` and `TV/<Show> (<Year>)/Season <SS>/...`).
+- **Consistent Iconography**:
+  - `📂 Browse...` for OS-native folder/file pickers (`rfd`).
+  - `↗ Open` to reveal directories in File Explorer / Finder / Linux file managers.
+  - `▶ Rip ...` / `⏹ Cancel Ripping` for extraction lifecycle control.
+  - `❓ Help (F1)` and `ℹ️ About` for documentation and diagnostics.
 
 ---
 
 ## 3. User Control and Freedom
 
-> *Users often make mistakes and need a clearly marked "emergency exit" to leave unwanted actions immediately without an extended dialogue.*
+> *Users often make mistakes and need a clearly marked "emergency exit" to leave unwanted actions immediately.*
 
-### Implementation:
-- **Cooperative Cancellation**: Clicking `⏹ Cancel` immediately trips an `Arc<AtomicBool>` cancellation token. Active transcode processes (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`) are safely terminated in <100ms via `ChildGuard`.
-- **Immediate Optical Eject**: A dedicated `⏏ Eject` button is always accessible, allowing users to physically eject stuck discs at any time.
-- **Path Resetting**: Every customizable folder path features a `↺ Reset` button to immediately undo accidental changes.
+### Implementation
+- **Cooperative Cancellation**: Clicking **`⏹ Cancel Ripping`** or pressing **`Esc`** opens **`⚠️ Confirm Operation Cancellation`** (preventing accidental mid-rip aborts) and, once confirmed, sets an `Arc<AtomicBool>` cancellation flag to cleanly terminate child processes (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`) and remove incomplete output files.
+- **Safe Destructive Actions**: Clearing history (`🗑 Clear History`) triggers **`🗑 Confirm Clear History`**, explicitly clarifying that output video files are never deleted.
+- **Global Factory Reset**: The Settings tab provides **`↺ Reset to Factory Defaults`** to restore all persistent configuration, engine paths, and filter toggles without touching rip history or box set progress.
+- **Modal Escape Hatch**: Pressing `Esc` closes any open modal dialog (Help, About, OMDb Search Match, Cancel, or Clear History).
 
 ---
 
 ## 4. Consistency and Standards
 
-> *Users should not have to wonder whether different words, situations, or actions mean the same thing. Follow platform conventions and design systems.*
+> *Users should not have to wonder whether different words, situations, or actions mean the same thing.*
 
-### Implementation:
-- **Unified Navigation Tabs**: The desktop interface is divided into consistent, single-responsibility tabs:
-  - `💿 Rip`: Active drive, title selection, and live ripping progress.
-  - `📋 Queue`: Asynchronous batch job queue and autoloader coordination.
-  - `📦 BoxSets`: TV season multi-disc tracking.
-  - `📜 History`: Completed rip records and audit logs.
-  - `⚙ Settings`: Directory preferences, hardware acceleration, and acoustic profiles.
-  - `🔍 Diagnostics`: Drive benchmarking and copy-protection scanning.
-- **Platform File Dialogs**: Invokes OS-native file pickers via `rfd` (Windows File Explorer, macOS NSOpenPanel, Linux GTK Portal).
+### Implementation
+- **Unified 6-Tab Architecture (`ActiveTab::ALL` in [`src/gui/tabs/mod.rs`](../src/gui/tabs/mod.rs))**:
+  1. `🎬 Rip Disc` — Single movie extraction, Pro Video Pipeline, and 1:1 ISO archival.
+  2. `📺 TV Box Sets` — Multi-episode TV series scanning, range selection, and batch ripping.
+  3. `📋 Job Queue` — Decoupled batch job queue and Fast-Spool to SSD workflow.
+  4. `⚡ Benchmark` — 10-second optical drive read throughput diagnostic.
+  5. `📜 History` — Searchable persistent ripping ledger (`ripping_history.json`).
+  6. `⚙️ Settings` — Global engine paths, taxonomy, defaults, webhooks, and file logging.
+- **Shared Reusable Controls (`src/gui/components/`)**: Identical engine chip bar (`engine_selector.rs`), drive selector (`drive_selector.rs`), codec/profile/preset combos (`encoding_controls.rs`), and tracked modal chrome (`dialogs.rs`) across tabs.
+- **Native OS File Pickers**: Uses `rfd` for platform-native file and directory selection dialogs.
 
 ---
 
@@ -74,24 +77,29 @@ graph LR
 
 > *Even better than good error messages is a design that carefully prevents problems from occurring in the first place.*
 
-### Implementation:
-- **Start Rip Guard**: The `▶ Start Rip` button is strictly disabled and grayed out until:
-  1. An optical disc is physically loaded in the drive.
-  2. Disc titles have been successfully probed.
-  3. Online movie/TV candidate selection is confirmed.
-- **Pre-Flight Disk Space Guard**: Before launching any ripping process, [`check_free_space`](file:///c:/Users/User/.gemini/antigravity-ide/scratch/dvd-ripper/src/domain/ports/storage.rs) verifies that the target partition has sufficient free space (`--min-free-gb 10`), preventing partial rips and out-of-space crashes.
-- **Overwrite Collisions**: The `--no-overwrite` option automatically appends numeric suffixes (`Movie_1.mp4`, `Movie_2.mp4`) instead of silently destroying existing files.
+### Implementation
+- **Pre-Flight Validation Guard (`validate_rip_preflight` in [`src/gui/components/disk_guard.rs`](../src/gui/components/disk_guard.rs))**: The primary Start Rip button is disabled with a multi-bullet tooltip listing every unmet prerequisite until:
+  1. An input drive (`auto` or explicit path) is non-empty.
+  2. A Movie Title or TV Show Name is provided (bypassed in 1:1 ISO mode).
+  3. A destination output directory is specified.
+  4. The selected transcoder engine is compatible with the detected disc format and encryption state (e.g., blocking DVD-only `ffmpeg`/`native` on Blu-ray and `handbrake` on AACS-encrypted Blu-ray).
+- **Automatic Incompatible-Engine Reconciliation**: Inserting a Blu-ray while a DVD-only engine (`ffmpeg` or `native`) is selected automatically switches the engine to `auto` and surfaces an explanatory banner notice.
+- **Cached Free Disk Space Gauge & Runtime Guard**: Displays a color-coded disk gauge in the Rip tab (`10 GB` estimated for DVD, `45 GB` for Blu-ray) and enforces `check_disk_space_guard` ([`src/infrastructure/storage/disk_guard.rs`](../src/infrastructure/storage/disk_guard.rs)) before ripping starts.
+- **Busy-State UI Lockdown**: All tabs, inputs, and destructive buttons are disabled while `is_busy()` (`is_ripping || detecting`) is true.
+- **Collision Protection**: `--no-overwrite` appends numeric suffixes (`_1`, `_2`, ...) instead of clobbering existing files.
 
 ---
 
 ## 6. Recognition Rather Than Recall
 
-> *Minimize the user's memory load by making elements, actions, and options visible. The user should not have to remember information across different screens.*
+> *Minimize the user's memory load by making elements, actions, and options visible.*
 
-### Implementation:
-- **Visual Title Thumbnails**: The GUI displays instant JPEG video frame thumbnails captured from title tracks, allowing users to visually verify the feature film versus bonus features.
-- **Metadata Candidate Search Modal**: When an optical volume label is ambiguous, a popup modal presents online search candidates complete with high-resolution poster artwork, release years, directors, and plot summaries.
-- **Ripping History Ledger**: The `📜 History` tab keeps past rip logs visible and searchable, eliminating the need to remember previously processed discs.
+### Implementation
+- **Recent Folders Dropdown (`Recent Folders ▾`)**: Remembers up to 5 recently selected output directories directly beside the Base Folder input.
+- **Metadata & Artwork Preview**: Displays fetched movie posters, star ratings, genre, plot, director, and cast right inside the Rip tab, and shows multi-match candidates in the `🔍 Select Movie / TV Show Match` modal.
+- **Visual Title Thumbnails (`📸`)**: Captures JPEG preview frames from DVD titles on both the Rip and TV Box Sets tabs.
+- **Probed Stream Summary**: Displays chapter, audio track, subtitle track, and camera angle counts in the Pro Video Pipeline header.
+- **Searchable History Ledger**: Filter past rips by title, status, or output path (`🔍 Filter Records`) and open enclosing folders with one click (`↗ Open`).
 
 ---
 
@@ -99,32 +107,42 @@ graph LR
 
 > *Design the application to cater to both novice and expert users with shortcuts, accelerators, and advanced configurations.*
 
-### Implementation:
-- **Dual Execution Interfaces**: Novice users benefit from the one-click desktop GUI, while advanced users and homelab sysadmins can execute terminal commands (`--cli`) or run headless daemon services (`--daemon`).
-- **Acoustic Profile Selection**: Instant switching between `silent` (4x speed for quiet living rooms) and `turbo` (16x speed for maximum archival throughput).
-- **Multi-Drive Pooling**: Expert users with multiple optical drives can monitor and rip across all drives concurrently (`--drive-pool "D:,E:,F:"`).
+### Implementation
+- **Simple vs. Advanced Mode Toggle**: Novices stay in `✨ Simple Mode` (drive, title, destination, profile, and MKV toggle), while power users switch to `🛠️ Advanced Mode` for codec/preset controls, deinterlacing, denoising, OCR, Pro Video Pipeline (Auto-Crop, IVTC, chapters, angles, Auto-CRF SSIM), and 10-second live preview clips.
+- **Keyboard Accelerators (`src/gui/mod.rs`)**:
+  - `Ctrl + R` / `Enter`: Start Rip (when pre-flight checks pass)
+  - `Esc`: Dismiss active modal or prompt to cancel active rip
+  - `Ctrl + O`: Open destination folder
+  - `Ctrl + F`: Search OMDb metadata
+  - `Ctrl + B`: Browse destination directory
+  - `F1`: Open Help & Keyboard Shortcuts guide
+- **Fast-Spool to SSD & Multi-Mode Execution**: Batch users can spool discs to SSD in `📋 Job Queue`, while headless operators can run `--cli`, `--daemon`, `--drive-pool`, and `--acoustic-profile` via CLI/TOML/Web Dashboard.
+- **Persisted Window & Subwindow Geometry**: Restores main viewport and modal bounds automatically across sessions.
 
 ---
 
 ## 8. Aesthetic and Minimalist Design
 
-> *Interfaces should not contain information that is irrelevant or rarely needed. Every extra unit of information competes with relevant information.*
+> *Interfaces should not contain information that is irrelevant or rarely needed.*
 
-### Implementation:
-- **Dark-Mode Aesthetic**: Styled using egui's dark theme with clean visual contrast, generous whitespace, and readable typography.
-- **Progressive Disclosure**: Advanced video filter options (CRF slider, IVTC de-telecine, 3D denoising, crop coordinates) are collapsed by default under expandable sections, ensuring the primary interface remains focused on core ripping tasks.
+### Implementation
+- **Semantic Slate Dark Palette (`src/gui/theme.rs`)**: Cohesive dark slate surfaces with high-contrast semantic accents for status and optical disc formats (amber for DVD, royal blue for Blu-ray, emerald for Audio CD).
+- **Progressive Disclosure**: Advanced video filters, chapter/angle selectors, Auto-CRF, and OCR controls are hidden behind `🛠️ Advanced Mode`, and the console log drawer starts collapsed (`default_open(false)`).
+- **Context-Aware Controls**: Engine binary path fields in `⚙️ Settings` appear only when the selected engine uses them (`handbrake`, `makemkv`, `makemkv+ffmpeg`, or `auto`), and DVD-only tools (`📸 Preview`, `🎯 Auto-CRF`, `🎬 Preview 10s Sample`, `▶ Run 10s Benchmark`) cleanly disable with tooltips when a Blu-ray is inserted.
 
 ---
 
 ## 9. Help Users Recognize, Diagnose, and Recover from Errors
 
-> *Error messages should be expressed in plain language (no technical codes), precisely indicate the problem, and constructively suggest a solution.*
+> *Error messages should be expressed in plain language, precisely indicate the problem, and constructively suggest a solution.*
 
-### Implementation:
-- **Plain-Language Diagnostics**:
-  - *Bad Sector Warning*: *"Damaged optical sector encountered at 45.2%. Attempting auto-fallback to Native IFO cell extractor."*
-  - *Insufficient Space*: *"Insufficient disk space on target drive: 3.4 GB available, 10.0 GB required. Free up space or select a different output directory."*
-- **Auto-Fallback Recovery**: When FFmpeg fails on protected or scratched DVDs, the system automatically advances down the priority cascade ($\text{FFmpeg} \to \text{Native IFO} \to \text{HandBrake} \to \text{MakeMKV}$) without halting the application.
+### Implementation
+- **Plain-Language Safeguard Messages**:
+  - *Disk Space Guard* ([`src/infrastructure/storage/disk_guard.rs`](../src/infrastructure/storage/disk_guard.rs)):
+    `"Disk Space Guard Safeguard Triggered: Only 3.40 GB free space available in '...', but minimum threshold is 10 GB."`
+  - *Incompatible Engine* ([`src/infrastructure/engines/registry.rs`](../src/infrastructure/engines/registry.rs)):
+    Explains exactly why an engine cannot process the inserted format (e.g., `"AACS copy protection detected on this Blu-ray disc. HandBrakeCLI cannot decrypt commercial AACS/BD+ discs — use MakeMKV, MakeMKV + FFmpeg, or Auto."`).
+- **Format-Aware Auto-Fallback**: In `auto` mode, DVD failures cascade automatically (`ffmpeg → native → handbrake → makemkv / makemkv+ffmpeg`), while Blu-ray rips route directly to compatible engines (`makemkv / makemkv+ffmpeg` and, when unencrypted, `handbrake`).
 
 ---
 
@@ -132,7 +150,7 @@ graph LR
 
 > *Provide information that is easy to search, focused on the user's task, and lists concrete steps.*
 
-### Implementation:
-- **Inline Tooltips**: Every checkbox, slider, and button in the GUI features descriptive hover tooltips explaining the function, recommended settings, and CLI flag equivalents.
-- **Embedded Web Documentation**: The Web Dashboard includes direct navigation to the OpenAPI interactive documentation (`/api/openapi.json`), health metrics (`/metrics`), and troubleshooting guides.
-- **Comprehensive CLI Help**: Detailed terminal documentation via `dvd-ripper --help`.
+### Implementation
+- **Built-In `❓ Help (F1)` Modal (`src/gui/components/dialogs.rs`)**: Always accessible from the top-right header or via `F1`, containing a 3-step quick start, keyboard shortcut table, and plain-English glossary (Deinterlacing, Transcoding, Stream Copy, Audio Normalization, and 1:1 ISO Dump).
+- **Rich Hover Tooltips**: Every button, disabled guard, engine chip, checkbox, and drag control carries contextual hover help.
+- **Interactive API Docs & CLI Help**: Daemon mode serves RapiDoc interactive docs at `GET /docs` and OpenAPI JSON at `GET /api/openapi.json`; terminal users can run `dvd-ripper --help`. See also the [Desktop GUI Guide](GUI_GUIDE.md) and [Documentation Index](README.md).

@@ -1,6 +1,5 @@
 # Custom Media Taxonomy & Library Naming Guide - `dvd-ripper`
 
-> **Document Version**: 1.0.0  
 > **Applies to**: `dvd-ripper` v0.4.0+  
 > **Standard Compliance**: Plex Media Server, Jellyfin, Emby, & Kodi Standards  
 
@@ -8,19 +7,17 @@
 
 ## 1. Overview
 
-`dvd-ripper` features a pure domain naming engine located at [`src/domain/naming.rs`](../src/domain/naming.rs) that ensures optical disc rips are systematically structured for zero-configuration ingestion by modern home theater media servers.
+`dvd-ripper` separates pure domain naming rules ([`src/domain/naming.rs`](../src/domain/naming.rs) and [`src/domain/value_objects/sanitized_name.rs`](../src/domain/value_objects/sanitized_name.rs)) from filesystem containment and collision handling ([`src/infrastructure/storage/output_paths.rs`](../src/infrastructure/storage/output_paths.rs)).
 
 Media is categorized into two top-level collections:
-- **Feature Films / Movies**: Formatted as `<out_dir>/<films_dir>/<Movie Title> (<Year>)/<Movie Title> (<Year>).<ext>`
-- **Television Series**: Formatted as `<out_dir>/<tv_dir>/<Show Name> (<Year>)/Season <SS>/<Show Name> - S<SS>E<EE> - <Episode Title>.<ext>`
+- **Feature Films / Movies**: `<out_dir>/<films_dir>/<Movie Title> (<Year>)/<Movie Title> (<Year>).<ext>`
+- **Television Series**: `<out_dir>/<tv_dir>/<Show Name> (<Year>)/Season <SS>/<Show Name> - S<SS>E<EE> [- <Episode Title>].<ext>`
 
-Both subfolder names (`films_dir` and `tv_dir`) default to `"Films"` and `"TV"` respectively, but can be customized to any directory name (such as `"Movies"`, `"Cinema"`, `"Series"`, `"TV Shows"`, or language-specific titles) via CLI parameters, configuration files, or the desktop GUI.
+Both subfolder names (`films_dir` and `tv_dir`) default to `"Films"` and `"TV"`, and can be customized to any directory name (such as `"Movies"`, `"Cinema"`, `"Series"`, or `"TV Shows"`).
 
 ---
 
 ## 2. Configuration & Priority Cascade
-
-The naming engine resolves the target root subdirectories through an unambiguous 3-tier priority cascade:
 
 ```mermaid
 graph TD
@@ -35,27 +32,24 @@ graph TD
 ### 2.1 CLI Flags
 ```bash
 # Custom subfolders: 'Movies' for films and 'Series' for TV shows
-dvd-ripper -i D:\ -d "C:\Media" --films-dir "Movies" --tv-dir "Series"
+dvd-ripper --cli D:\ -d "C:\Media" --films-dir "Movies" --tv-dir "Series"
 ```
 
 ### 2.2 Configuration File (`~/.dvd-ripper/config.toml` or `./dvd-ripper.toml`)
 ```toml
-# Base output directory
 out_dir = "C:\\Media"
-
-# Custom library subfolder names
 films_dir = "Movies"
 tv_dir = "Series"
 ```
 
 ### 2.3 Desktop GUI
-In the **⚙️ Settings & Preferences** tab under the **📁 Storage & Paths** section, enter your preferred names in the **Films Subfolder Name** and **TV Subfolder Name** fields. The choices are instantly flushed to `config.toml` and previewed live on the **🎬 Disc Extraction** tab.
+In **`⚙️ Settings`** under **`📁 Storage & Paths`**, set **Films Subfolder Name** and **TV Subfolder Name**. Changes persist automatically to `config.toml` and preview live in **`🎬 Rip Disc`**.
 
 ---
 
 ## 3. Intelligent Sibling Directory Resolution
 
-To prevent pathological nesting errors (such as `Movies/Movies/...` or `Movies/Series/...`), `dvd-ripper` implements an intelligent bi-directional sibling resolution algorithm ([`src/domain/naming.rs: resolve_films_root_with_tv`](../src/domain/naming.rs)):
+To prevent duplicate or cross-nested folders (such as `Movies/Movies/...` or `Movies/Series/...`), [`resolve_films_root_with_tv` and `resolve_tv_root_with_films`](../src/domain/naming.rs) apply bi-directional sibling resolution:
 
 ```mermaid
 flowchart TD
@@ -91,61 +85,63 @@ flowchart TD
 
 ## 4. Feature Film Taxonomy Specifications
 
-### 4.1 Folder and File Structure
+### 4.1 Folder and Sidecar Layout
 ```text
 <out_dir>/<films_dir>/
 └── <Sanitized Title> (<Release Year>)/
-    ├── <Sanitized Title> (<Release Year>).<ext>     # Primary video stream (.mp4 / .mkv / .iso)
-    ├── <Sanitized Title> (<Release Year>).nfo       # Kodi/Jellyfin XML metadata sidecar
-    ├── <Sanitized Title> (<Release Year>).en.srt    # Normalized OCR text subtitle sidecar
-    ├── poster.jpg                                   # Front cover artwork (JPEG)
-    ├── fanart.jpg                                   # Background backdrop artwork
-    └── <Sanitized Title> (<Release Year>).sha256    # Cryptographic SHA-256 verification hash
+    ├── <Sanitized Title> (<Release Year>).<ext>         # Primary video stream (.mp4 / .mkv / .mpg / .iso)
+    ├── <Sanitized Title> (<Release Year>).nfo           # Optional XML metadata sidecar (--nfo)
+    ├── <Sanitized Title> (<Release Year>).eng.srt       # Optional OCR/external subtitle sidecar (.<ocr-lang>.srt)
+    ├── <Sanitized Title> (<Release Year>).<ext>.sha256  # Optional FIPS 180-4 SHA-256 checksum (--checksum)
+    ├── cover.jpg                                        # Poster artwork (JPEG)
+    └── folder.jpg                                       # Folder thumbnail copy (JPEG)
 ```
 
-### 4.2 Sanitization Rules
-The title sanitizer (`src/utils.rs: sanitize_filename`):
-1. **Illegal Character Replacement**: Replaces OS-restricted characters (`< > : " / \ | ? *`) with space or underscores.
-2. **Control Character Stripping**: Removes all non-printable ASCII/Unicode control characters (`\x00..\x1F`, `\x7F`).
-3. **Punctuation Trimming**: Trims trailing periods, spaces, and duplicate whitespace.
-4. **Year Parsing**: Verifies release years ($\ge 1888$) and prevents redundant parentheses (e.g., `Movie (1999) (1999)` $\to$ `Movie (1999)`).
+### 4.2 Sanitization & Path Containment Rules
+The domain sanitizer (`sanitize_filename` / `SanitizedName` in [`src/domain/value_objects/sanitized_name.rs`](../src/domain/value_objects/sanitized_name.rs)) and infrastructure path resolver ([`src/infrastructure/storage/output_paths.rs`](../src/infrastructure/storage/output_paths.rs)) enforce:
+
+1. **Colon & Illegal Character Replacement**: Replaces `:` with a space and OS-restricted characters (`\`, `/`, `*`, `?`, `"`, `<`, `>`, `|`) with `_`.
+2. **Control Character Stripping**: Converts ASCII/Unicode control characters (`c.is_control()`) into spaces.
+3. **Whitespace Normalization**: Splits on whitespace and joins with single spaces, trimming leading/trailing spaces and collapsing runs of multiple spaces.
+4. **Release Year Validation**: Appends `(<Year>)` only when `year >= 1888` and the year tag is not already present in the stem (`format_media_stem`).
+5. **Collision Handling & Traversal Containment**: When `--no-overwrite` is set, `ensure_absolute_parent_dir` appends `_1`, `_2`, ... before `ensure_path_contained` verifies the resolved target remains inside the configured library root.
 
 ---
 
 ## 5. Television Series Taxonomy Specifications
 
 ### 5.1 Episode Code Formatting
-Episodes are standardized using the canonical `S<SS>E<EE>` format:
-- `Season 1, Episode 5` $\implies$ `S01E05`
-- Zero-padded to 2 digits for season numbers up to 99 and episode numbers up to 999.
+Episodes use canonical `S<SS>E<EE>` formatting (`format_episode_code` in [`src/domain/naming.rs`](../src/domain/naming.rs)):
+- Season 1, Episode 5 → `S01E05`
+- Zero-padded to at least 2 digits for seasons and episodes.
 
 ### 5.2 Multi-Episode Batch Structure
 ```text
 <out_dir>/<tv_dir>/
 └── <Show Name> (<Release Year>)/
-    ├── tvshow.nfo                                   # Series-level metadata sidecar
-    ├── poster.jpg                                   # Series poster artwork
     └── Season <SS>/
-        ├── <Show Name> - S<SS>E01 - <Title>.mp4     # Episode 1 with optional TVMaze title
-        ├── <Show Name> - S<SS>E01 - <Title>.nfo     # Episode 1 metadata sidecar
-        ├── <Show Name> - S<SS>E01 - <Title>.en.srt  # Episode 1 subtitle sidecar
-        ├── <Show Name> - S<SS>E02 - <Title>.mp4     # Episode 2
-        └── <Show Name> - S<SS>E03 - <Title>.mp4     # Episode 3
+        ├── <Show Name> - S<SS>E01 - <Title>.mp4         # Episode 1 (with TVMaze title when online)
+        ├── <Show Name> - S<SS>E01 - <Title>.nfo         # Optional <video_stem>.nfo sidecar (--nfo)
+        ├── <Show Name> - S<SS>E01 - <Title>.eng.srt     # Optional subtitle sidecar (.<ocr-lang>.srt)
+        ├── <Show Name> - S<SS>E01 - <Title>.mp4.sha256  # Optional SHA-256 checksum (--checksum)
+        ├── cover.jpg                                    # Series poster artwork
+        ├── folder.jpg                                   # Folder artwork copy
+        ├── <Show Name> - S<SS>E02 - <Title>.mp4         # Episode 2
+        └── <Show Name> - S<SS>E03 - <Title>.mp4         # Episode 3
 ```
 
 ### 5.3 TVMaze Automated Episode Title Resolution
-When an online connection is available, `dvd-ripper` queries the public TVMaze API:
-- Discovered track: `Title #1 (2850s)` $\implies$ Identified as Season 1, Episode 1.
-- TVMaze query result: `"Pilot"`.
-- Formatted output file: `The Office - S01E01 - Pilot.mp4`.
-- If offline, graceful fallback preserves the standardized numbering: `The Office - S01E01.mp4`.
+When online, `dvd-ripper` queries the public TVMaze API ([`src/infrastructure/metadata/tvmaze.rs`](../src/infrastructure/metadata/tvmaze.rs)):
+- Discovered track mapped to Season 1, Episode 1 + TVMaze title `"Pilot"` → `The Office - S01E01 - Pilot.mp4`.
+- When offline or unmatched, falls back cleanly to `The Office - S01E01.mp4`.
 
 ---
 
-## 6. Verification & Automated Contract Testing
+## 6. Verification & Automated Unit Testing
 
-The custom taxonomy engine is validated by automated unit tests in [`src/domain/naming.rs`](../src/domain/naming.rs) and [`src/ffmpeg.rs`](../src/ffmpeg.rs):
-- `test_domain_naming_conventions`: Validates Plex standard stem and extension formatting.
-- `test_domain_naming_films_root_handling`: Validates nested folder resolution and sibling detection.
-- `test_domain_naming_custom_folders`: Validates arbitrary custom folder names (`Movies` / `Series`) across all sibling and parent traversal scenarios.
+The taxonomy and path containment rules are covered by unit tests in:
+- [`src/domain/value_objects/sanitized_name.rs`](../src/domain/value_objects/sanitized_name.rs) (`test_sanitize_filename`, `test_sanitized_name_value_object`)
+- [`src/domain/naming.rs`](../src/domain/naming.rs) (`test_domain_naming_conventions`, `test_domain_naming_films_root_handling`, `test_domain_naming_custom_folders`, `test_domain_naming_tv_episode_output_path`)
+- [`src/infrastructure/storage/output_paths.rs`](../src/infrastructure/storage/output_paths.rs) (`test_resolve_movie_and_tv_output_paths_and_no_overwrite`)
 
+See also [Media Organization](MEDIA_ORGANIZATION.md), [Security & Path Traversal](SECURITY_AND_PATH_TRAVERSAL.md), [Post-Processing Pipeline](POST_PROCESSING_PIPELINE.md), and [Metadata & Disc Caching](METADATA_AND_DISC_CACHING.md).

@@ -1,103 +1,119 @@
-# Optical Drive Acoustic & Thermal Supervisor Guide - `dvd-ripper`
+# Optical Drive Acoustic & Thermal Management Guide - `dvd-ripper`
 
-`dvd-ripper` features an enterprise-grade **Optical Drive Acoustic & Thermal Supervisor** (`src/infrastructure/optical/scsi_controller.rs` and `src/domain/ports/acoustic_supervisor.rs`). It gives users dynamic control over optical drive rotational speeds, eliminates jet-engine spindle noise during living-room playback or home server ripping, and actively protects optical pickup lasers from thermal focus-coil burnout on damaged or copy-protected discs.
+`dvd-ripper` includes an **Optical Drive Acoustic & Thermal Supervisor** ([`scsi_controller.rs`](../src/infrastructure/optical/scsi_controller.rs) and [`acoustic_supervisor.rs`](../src/domain/ports/acoustic_supervisor.rs)) to negotiate optical spindle speed via OS IOCTLs and provide a progressive laser focus-coil cool-down helper for read-error bursts.
 
 ---
 
 ## 1. The Optical Noise & Thermal Challenge
 
-Standard optical DVD drives operate using Constant Angular Velocity (CAV) or Constant Linear Velocity (CLV). When reading at maximum speeds (16x+):
-1. **Acoustic Noise**: The spindle rotates up to 9,200 RPM, producing intrusive mechanical vibration and acoustic noise (>50 dB), making living room or home office ripping disruptive.
-2. **Thermal Stress**: When reading unreadable copy-protection sectors (such as Sony ARccOS intentionally damaged mastering sectors), the optical pick-up unit (OPU) executes thousands of rapid microscopic seek oscillations. The electromagnetic focus coil rapidly heats up without airflow, which can permanently burn out the laser diode or degrade reading calibration.
-3. **Mechanical Disc Wear**: Unbalanced or micro-cracked discs spinning at 16x experience severe centrifugal strain, increasing jitter and the risk of read failure.
+Optical DVD drives operating at maximum CAV/CLV speeds (16x+) can spin above 9,000 RPM, creating:
+1. **Acoustic Noise**: Loud aerodynamic turbulence and chassis vibration unsuitable for living rooms, offices, or quiet homelab shelves.
+2. **Mechanical Strain**: Slightly unbalanced or scratched discs suffer higher tracking jitter at maximum rotational speed; stepping down to 4x (`silent`) often improves readability on marginal media.
+3. **Focus-Coil Thermal Load**: Repeated focus/tracking retries over severely scratched sectors heat the optical pickup unit (OPU) actuator coils.
 
 ---
 
-## 2. Acoustic Profiles
+## 2. Acoustic Profiles (`DriveAcousticProfile`)
 
-`dvd-ripper` defines three discrete acoustic profiles (`DriveAcousticProfile`):
+Three acoustic profiles are defined in [`src/domain/ports/acoustic_supervisor.rs`](../src/domain/ports/acoustic_supervisor.rs):
 
-| Profile | Target Speed | Target Throughput | Typical Acoustic Level | Primary Use Case |
+| Profile | Accepted Aliases | Target Read Speed (`target_dvd_read_kbps`) | Display Label | Primary Use Case |
 |---|---|---|---|---|
-| **`silent`** | ~4x | ~5,540 KB/s | Whisper-Quiet (<20 dB) | Home servers, living rooms, overnight un-attended batch jobs |
-| **`balanced`** (Default) | ~8x | ~11,080 KB/s | Moderate (<32 dB) | Standard day-to-day desktop ripping |
-| **`turbo`** | 16x+ (Max capability) | Max drive limit | High (~50 dB) | Rapid high-throughput bulk archival ingest |
+| **`silent`** | `quiet`, `4x` | `5,540 KB/s` (~4x DVD) | `Silent (4x Whisper-Quiet)` | Living rooms, quiet homelabs, overnight batch jobs, scratched discs |
+| **`balanced`** *(Default)* | `standard`, `normal`, `8x` | `11,080 KB/s` (~8x DVD) | `Balanced (8x Standard)` | Standard day-to-day ripping |
+| **`turbo`** | `max`, `fast`, `16x` | `0xFFFF` (max drive speed) | `Turbo (Maximum Speed)` | Server racks and fast archival ingest |
 
-*(Note: 1x DVD read speed = 1,385 KB/s).*
+*(Reference: 1x DVD speed = 1,385 KB/s.)*
 
 ---
 
-## 3. SCSI & Operating System Speed Negotiation
+## 3. OS-Level Speed Negotiation (`ScsiSpeedController::apply_profile`)
 
-Speed negotiation is negotiated directly with drive firmware via standard SCSI / ATAPI commands:
-
-### Windows Implementation
-On Windows, `dvd-ripper` issues the IOCTL control code `IOCTL_CDROM_SET_SPEED` (`0x0002403E`) to the volume device handle (`\\.\D:`):
+### Windows Implementation (`IOCTL_CDROM_SET_SPEED`)
+On Windows, `ScsiSpeedController` formats the raw volume device path (`\\.\<LETTER>:`) and opens it via `CreateFileW` with `GENERIC_READ | GENERIC_WRITE` (falling back to `GENERIC_READ` if write access is unavailable). It then issues `DeviceIoControl` with `IOCTL_CDROM_SET_SPEED` (`0x0002403E`):
 
 ```rust
 #[repr(C)]
 struct CdromSetSpeed {
-    request_type: u32,      // CdromSetSpeed (0)
-    read_speed: u16,        // Speed in KB/s (e.g. 5,540 KB/s for 4x)
-    write_speed: u16,       // Unchanged (0)
-    rotation_control: u32,  // Default rotation control (0)
+    request_type: u32,      // 0 = CdromSetSpeed
+    read_speed: u16,        // (kbps.min(0xFFFF)) as u16 (e.g., 5540 for 4x)
+    write_speed: u16,       // 0xFFFF = default write speed
+    rotation_control: u32,  // 0 = CdromDefaultRotation
 }
 ```
 
-If the operating system or virtual drive returns `ERROR_NOT_SUPPORTED` or `ERROR_INVALID_FUNCTION` (e.g., when mounting an `.iso` file via virtual drive software), the supervisor logs a debug message and gracefully falls back to normal execution without breaking the pipeline.
+- When `DeviceIoControl` succeeds, the supervisor logs `[Optical Supervisor] Applied acoustic profile '...' (Target: ... KB/s) to drive <X>:`.
+- If opening the device or `DeviceIoControl` fails (for example on mounted `.iso` virtual drives or restricted permissions), errors are silently ignored and `apply_profile` returns `Ok(())` so ripping is never interrupted.
 
-### Linux Implementation
-On Linux, speed negotiation delegates to `ioctl(fd, CDROM_SELECT_SPEED, speed)` or invokes `/usr/bin/setcd -x <speed> /dev/sr0`.
+### Linux Implementation (`CDROM_SELECT_SPEED`)
+On Linux, `ScsiSpeedController` opens the optical device node (e.g., `/dev/sr0`) with `O_RDONLY | O_NONBLOCK`, calculates `target_x = (kbps / 1385).max(1) as i32`, and invokes:
+
+```rust
+const CDROM_SELECT_SPEED: u64 = 0x5322;
+libc::ioctl(file.as_raw_fd(), CDROM_SELECT_SPEED as _, target_x);
+```
+
+*(Speed negotiation on Linux uses `libc::ioctl` directly and does not spawn any external CLI utilities.)*
+
+### macOS & Other Platforms
+On non-Windows / non-Linux targets (including macOS), `apply_profile` is a safe no-op returning `Ok(())`.
 
 ---
 
-## 4. Laser Focus-Coil Thermal Cool-Down
+## 4. Laser Focus-Coil Thermal Cool-Down (`handle_read_error_thermal_rest`)
 
-When copy-protected bad sectors or surface scratches cause repeated read retries, `dvd-ripper`'s thermal guard intervenes:
+[`ScsiSpeedController::handle_read_error_thermal_rest`](../src/infrastructure/optical/scsi_controller.rs) implements a progressive sleep interval based on the consecutive read error count:
 
 ```mermaid
 flowchart TD
-    Read["Read Sector Block"] --> Check{"Read Succeeded?"}
-    Check -- Yes --> Reset["consecutive_errors = 0"] --> Next["Next Sector"]
-    Check -- No --> Inc["consecutive_errors += 1"]
-    Inc --> Threshold{"consecutive_errors >= 20?"}
-    Threshold -- No --> Retry["Standard Sector Retry"]
-    Threshold -- Yes --> Pause["handle_read_error_thermal_rest()<br/>Pause 200ms - 1000ms<br/>Laser Focus Coil Cools Down"]
-    Pause --> Reset
+    ErrCount["consecutive_errors"] --> Check{"consecutive_errors >= 20?"}
+    Check -- No --> Zero["Return 0 ms (no pause)"]
+    Check -- Yes --> Formula["multiplier = (consecutive_errors / 20).min(5)<br/>pause_ms = multiplier * 200"]
+    Formula --> Sleep["std::thread::sleep(pause_ms)<br/>(200ms, 400ms, 600ms, 800ms, or 1000ms cap)"]
 ```
 
-- When 20 consecutive read errors occur, the supervisor inserts a 200ms cool-down sleep.
-- For severe sector storms (>50 errors), the supervisor inserts a 500ms–1000ms pause.
-- Thermal dissipation prevents the objective lens suspension wires from fatiguing, drastically improving reading success on marginal discs.
+Exact pause calculation:
+
+$$\text{pause\_ms} = \begin{cases} 0 & \text{if } \text{errors} < 20 \\ \min\!\left(\left\lfloor\frac{\text{errors}}{20}\right\rfloor,\; 5\right) \times 200 & \text{if } \text{errors} \ge 20 \end{cases}$$
+
+| Consecutive Errors | Cool-Down Pause |
+|---|---|
+| `0 – 19` | `0 ms` |
+| `20 – 39` | `200 ms` |
+| `40 – 59` | `400 ms` |
+| `60 – 79` | `600 ms` |
+| `80 – 99` | `800 ms` |
+| `100+` | `1,000 ms` *(capped)* |
+
+> **Current Wiring Status**: `handle_read_error_thermal_rest` is implemented on `ScsiSpeedController` (`AcousticSupervisor` port) and unit-tested for library callers, but is **not yet wired** into the built-in sector read loops of `native_cell_extractor.rs` or `iso_archiver.rs` (which currently use 2-sector short-circuit skipping, 8-block bailout, and multi-pass `--sector-retries`).
 
 ---
 
-## 5. User Configuration
+## 5. User Configuration & Remote Control
 
 ### CLI
 ```bash
-# Whisper-quiet living room rip
-dvd-ripper --input D:\ --acoustic-profile silent
+# Whisper-quiet living-room rip (positional input)
+dvd-ripper --cli D:\ --acoustic-profile silent
 
-# Max speed archival rip
-dvd-ripper --input /dev/sr0 --acoustic-profile turbo
+# Max-speed archival rip on Linux
+dvd-ripper --cli /dev/sr0 --acoustic-profile turbo
 ```
 
 ### TOML Configuration (`dvd-ripper.toml`)
 ```toml
-# Set persistent default acoustic profile
+# Persistent default acoustic profile: "silent", "balanced", or "turbo"
 acoustic_profile = "silent"
 ```
 
-### Desktop GUI
-In the **Main Rip Panel**, select the **Drive Acoustic Profile** dropdown to toggle between **🔇 Silent (4x)**, **⚖️ Balanced (8x)**, or **🚀 Turbo (16x)**.
+### Web Dashboard & REST API
+In headless daemon/appliance mode (`--daemon`), acoustic profiles can be switched live without restarting via the **Web Dashboard** (**Drive Acoustic Profile** buttons: `Silent`, `Balanced`, `Turbo`) or directly via REST:
 
-### REST API
-Switch drive speeds on the fly without restarting the daemon:
 ```http
 POST /api/acoustic?profile=silent&drive=D:
 ```
-**Response**:
+
+**Response (`200 OK`)**:
 ```json
 {
   "success": true,
@@ -107,3 +123,4 @@ POST /api/acoustic?profile=silent&drive=D:
 }
 ```
 
+*(Note: Acoustic profile selection is exposed via CLI, `dvd-ripper.toml`, the Web Dashboard, and `POST /api/acoustic`; it is not currently a widget in the Desktop GUI.)*

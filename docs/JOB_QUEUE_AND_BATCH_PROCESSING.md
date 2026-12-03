@@ -1,94 +1,112 @@
 # Job Queue & Batch Processing Guide - `dvd-ripper`
 
-`dvd-ripper` features a robust, multi-job asynchronous Queue Management system designed for unattended bulk ripping, multi-title TV series extraction, and disc autoloader processing.
+`dvd-ripper` includes a persistent, priority-ordered Job Queue and **Fast-Spool to SSD** workflow designed for back-to-back optical disc ingestion, multi-title extraction, and unattended background transcoding.
 
 ---
 
-## 1. Overview & Architecture
+## 1. Overview & Persistence Architecture
 
-When ripping DVDs containing multiple episodes, bonus features, or multi-angle cuts, processing titles one by one manually is time-consuming. The Job Queue system decouples title extraction configuration from execution:
+Optical disc drives read sequentially in ~5–15 minutes, whereas CPU/GPU video encoding can take significantly longer. The Job Queue decouples disc reading from encoding via [`FileJobQueueRepository`](../src/infrastructure/storage/job_queue.rs):
 
-- **Enqueue Any Title or Disc**: Configure ripping options, audio/subtitle tracks, and destination filenames for each job independently, then append them to the queue.
-- **Asynchronous Execution**: The queue runs sequentially in a dedicated background worker thread, ensuring the GUI remains 100% responsive at 60 FPS.
-- **Drive Tray Management & Ejection Suppression**: During multi-job queue execution on a single optical disc, automatic drive tray ejection is intelligently **suppressed** between jobs. The tray only ejects after the final queued job completes (unless `--no-eject` is active), preventing aborted jobs due to premature disc ejection.
-- **Fault-Tolerant Progress**: If a single job encounters an unrecoverable optical read error or fails, the queue logs the error, flags the item as `Failed`, and automatically progresses to the remaining queued jobs without halting the entire batch.
+- **Persistent JSON Storage**: Queued jobs (`JobItem` in [`src/domain/entities/job.rs`](../src/domain/entities/job.rs)) are persisted atomically to `~/.dvd-ripper/job_queue.json` (`%USERPROFILE%\.dvd-ripper\job_queue.json` on Windows) so pending work survives restarts.
+- **Fast-Spool to SSD (`--spool` / Spool-Then-Encode)**: Dumps raw optical sectors into `<spool_root>/.spool/<job_id>/spooled_disc.iso` so the physical disc can be ejected immediately and swapped while background encoding runs from fast local SSD storage.
+- **Spooled-First Priority Scheduling**: `next_ready_job()` automatically prioritizes jobs in `"Spooled (Ready to Encode)"` state ahead of `"Queued"` jobs awaiting a physical optical drive.
+- **Same-Drive Ejection Suppression**: When multiple jobs target the same optical drive (`has_queued_jobs_for_drive`), automatic tray ejection is suppressed between jobs and only fires after the final queued job finishes (unless `--no-eject` is set).
+- **Fail-Safe Stop on Error**: If a queued job fails or is cancelled (`ProgressEvent::Error`), queue progression halts immediately (`is_processing_queue = false`) and logs the diagnostic error so you can inspect the failure before continuing.
 
 ---
 
-## 2. Using the Job Queue in the GUI
+## 2. Using the `📋 Job Queue` Tab in the Desktop GUI
 
-The graphical interface provides a dedicated **📋 Job Queue** tab (Tab 6):
+The **`📋 Job Queue`** tab is **Tab 3** in `ActiveTab::ALL` (`🎬 Rip Disc` → `📺 TV Box Sets` → **`📋 Job Queue`** → `⚡ Benchmark` → `📜 History` → `⚙️ Settings`).
 
 ### 2.1 Adding Jobs to the Queue
-1. Scan your DVD in the **💿 Disc & Ripping** tab.
-2. Select a title track, audio stream, subtitle preferences, and output filename.
-3. Click **➕ Add to Queue** (instead of "Rip Now").
-4. Repeat for any additional titles or episodes you wish to process from the disc.
-5. In the **📋 Job Queue** tab, review the pending jobs.
+1. Configure your disc in **`🎬 Rip Disc`** (Tab 1) or **`📺 TV Box Sets`** (Tab 2).
+2. Add the configured disc to the queue via either:
+   - **`➕ Add to Queue`** in the `🔬 Pro Video Pipeline` card (Advanced Mode on `🎬 Rip Disc`), or
+   - **`➕ Add Current Disc Configuration to Queue`** on **`📋 Job Queue`** (Tab 3).
+3. Optionally check **`⚡ Fast-Spool to SSD & Eject Immediately (Spool-Then-Encode)`** to enable spooling mode (`spool_mode`).
 
-### 2.2 Managing the Queue
-- **▶ Start Queue**: Dispatches the first `Pending` job to the background transcoder engine.
-- **⏸ Pause / Resume Queue**: Pauses dispatching of subsequent jobs after the active job finishes, or resumes processing.
-- **⏹ Cancel Current Job**: Cancels the actively running rip and moves the queue forward or pauses.
-- **❌ Remove Selected**: Removes highlighted pending jobs from the queue list.
-- **🗑 Clear Completed**: Cleans up finished or failed jobs from the view.
-- **⬆ Move Up / ⬇ Move Down**: Reorders the priority of pending jobs.
+### 2.2 Managing & Running the Queue
+The `📋 Job Queue` tab ([`src/gui/tabs/queue_tab.rs`](../src/gui/tabs/queue_tab.rs)) provides:
 
-### 2.3 Job Status Lifecycle
+- **`➕ Add Current Disc Configuration to Queue`**: Appends the active Movie or TV configuration (including title number, season, and starting episode) as a `"Queued"` job.
+- **`⚡ Fast-Spool to SSD & Eject Immediately (Spool-Then-Encode)`**: Toggles `spool_mode` for subsequent encoding tasks.
+- **`⬆` / `⬇` (Move Up / Move Down)**: Swaps job ordering in `job_queue.json`.
+- **`✖` (Remove Job)**: Removes an individual job from the queue.
+- **`🗑 Clear Queue`**: Removes all jobs from `job_queue.json`.
+- **`▶ Process Next Queued / Spooled Job`**: Pops the highest-priority ready job (spooled first, then queued), starts background transcoding, cleans up `.spool/<job_id>` once dispatched, and automatically advances to the next ready job upon `ProgressEvent::Success`.
 
+### 2.3 Job Lifecycle & Status Values
+
+```text
+[Queued] ──(optional spool)──▶ [Spooled (Ready to Encode)] ──▶ [Encoding...] ──▶ (Removed on dispatch / Logged to ripping_history.json)
 ```
-[Pending] ──▶ [Processing] ──┬──▶ [Completed]
-                             ├──▶ [Failed]
-                             └──▶ [Cancelled]
-```
 
-- `Pending`: Waiting in queue for an available processing slot.
-- `Processing`: Actively demuxing/transcoding; shows live frame rate, elapsed time, and percentage progress.
-- `Completed`: Successfully transcoded, tagged, and finalized with NFO/checksum sidecars.
-- `Failed`: Encountered an unrecoverable demux/encoding error; detailed diagnostic log recorded.
-- `Cancelled`: Terminated by user interaction before completion.
+| Status | Meaning |
+|---|---|
+| `Queued` | Saved in `job_queue.json`, awaiting dispatch. |
+| `Spooling Optical Disc...` | Actively dumping optical sectors to `.spool/<job_id>/spooled_disc.iso`. |
+| `Spooled (Ready to Encode)` | Local ISO spool complete; prioritized ahead of unspooled `Queued` jobs. |
+| `Encoding...` | Popped for transcoding via `ExecuteRipPlanUseCase`; outcome is recorded in `ripping_history.json`. |
 
 ---
 
 ## 3. Disc Tray Ejection Suppression Logic
 
-A common pitfall with automated disc rippers is ejecting the optical disc drive tray after the first title finishes, corrupting or failing subsequent titles in the queue.
-
-`dvd-ripper` implements automated ejection suppression:
-1. When starting a job from the queue, `state.is_processing_queue` is flagged as `true`.
-2. When an individual job finishes, the engine checks whether additional pending jobs targeting the same physical optical drive remain in the queue:
-   - **If more jobs exist**: The completion handler suppresses optical tray ejection, resets the engine state, and dispatches the next job immediately.
-   - **If no jobs remain**: The queue processing concludes, and tray ejection proceeds according to the user's `--no-eject` and `eject_autoclose` preferences.
+When ripping multiple queued jobs from the same physical drive:
+1. Clicking **`▶ Process Next Queued / Spooled Job`** sets `is_processing_queue = true`.
+2. Before launching each job, `has_queued_jobs_for_drive(&self.input_drive)` checks whether additional unfinished jobs remain for that normalized drive path.
+3. If additional jobs exist for the same drive, `no_eject` is temporarily forced to `true` for that run so the disc stays loaded.
+4. Once `next_ready_job()` returns `None`, `is_processing_queue` resets to `false` and the tray ejects normally (unless `no_eject` is enabled in Settings).
 
 ---
 
-## 4. TV Series Box Set Auto-Batching
+## 4. TV Series Multi-Episode Batching
 
-For multi-disc TV box sets, the queue works seamlessly with the **📺 TV Box Sets** tab:
-1. Scan a multi-episode disc.
-2. The TV title matcher maps Title 1, 2, 3, 4 to `S01E01`, `S01E02`, `S01E03`, `S01E04`.
-3. Click **Enqueue All Detected Episodes**: All detected episodes are parsed and pushed into the Job Queue as discrete jobs with correct Plex/Kodi season/episode filenames.
-4. Click **Start Queue** in Tab 6: The entire disc is ripped sequentially into your organized library folder without any manual intervention.
+Multi-episode TV discs are batched directly from **`📺 TV Box Sets`** (Tab 2):
+1. Enter the Show Title, Season #, and Start/End Episode range, and click **`🔍 Scan Disc for Episodes`**.
+2. Click **`▶ Batch Rip Episodes (...)`** / **`▶ Batch Rip All Episodes (...)`** to rip all selected episodes sequentially in a single batch run (with `📦 Auto BoxSet Mode` tracking across discs).
+3. To queue an entire disc alongside other discs, configure the show and click **`➕ Add Current Disc Configuration to Queue`** on **`📋 Job Queue`**.
+
+See the [TV Box Set Guide](TV_BOXSET_GUIDE.md) for chapter segmentation and Play-All heuristics.
 
 ---
 
-## 5. Headless & CLI Batch Execution
+## 5. CLI & Fast-Spool Batch Execution
 
-In CLI mode, multi-title ripping can be executed via the TV batch mode or by chaining commands:
+In headless CLI mode, combine positional `[INPUT]` with `--spool`, TV batch flags, and `--no-eject`:
 
 ```bash
-# Batch rip all episodes on DVD drive D: matching duration filter (20 to 65 minutes)
-dvd-ripper -i D:\ --auto-boxset --min-duration 1200 --max-duration 3900 --no-eject
+# Fast-spool a movie disc to local SSD before encoding
+dvd-ripper --cli D:\ --search "The Matrix" --transcode --spool --out-dir "C:\Media"
 
-# Batch rip entire TV series disc with error tolerance and subrip extraction
-dvd-ripper -i D:\ --auto-boxset --ignore-errors --subtitles --sub-format subrip --out-dir "C:\Media\TV"
+# Batch rip episodes 1 through 4 of Season 1 on a TV disc
+dvd-ripper --cli D:\ --tv --season 1 --start-episode 1 --end-episode 4 --all-episodes --auto-boxset --no-eject
+
+# Batch rip an entire TV disc with subtitle extraction and external SRT
+dvd-ripper --cli D:\ --tv --season 1 --auto-boxset --all-episodes --subtitles --sub-external-srt --out-dir "C:\Media"
 ```
 
 ---
 
-## 6. Historical Logging & Queue Auditing
+## 6. REST API Queue Endpoints
 
-Every queued job records execution metrics:
-- Logged into the unified application file log (`dvd-ripper.log`).
-- Recorded into persistent history (`ripping_history.json`) with start time, completion duration, output file size, and target engine.
-- Emits structured JSON-Lines events when configured with `--audit-log audit.jsonl`.
+When running in daemon mode (`dvd-ripper --daemon`), external scripts and home automation tools can manage `job_queue.json` over HTTP (see [REST API Reference](API_REFERENCE.md)):
+
+| Method & Route | Purpose |
+|---|---|
+| `GET /api/queue/list` | Returns the JSON array of all `JobItem` entries in `job_queue.json`. |
+| `POST /api/queue/add` | Enqueues a single job (`title`, `type` query/JSON params). Returns `{"success": true, "job_id": "job_..."}`. |
+| `POST /api/queue/batch` | Enqueues an array of jobs (`[{"title": "...", "media_type": "Movie", "drive": "D:\\"}]`). Returns `{"success": true, "job_ids": [...], "count": N}`. |
+| `POST /api/queue/remove` | Removes a job by `id`. Returns `{"success": true\|false}`. |
+
+---
+
+## 7. Related Guides
+
+- [Desktop GUI Guide](GUI_GUIDE.md)
+- [ISO Archival & Sector Rescue](ISO_ARCHIVAL_AND_SECTOR_RESCUE.md)
+- [Ripping History & Logging](RIPPING_HISTORY_AND_LOGGING.md)
+- [REST API Reference](API_REFERENCE.md)
+- [Documentation Index](README.md)

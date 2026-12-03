@@ -6,6 +6,9 @@ services:
     image: dvd-ripper:latest
     container_name: dvd-ripper
     restart: unless-stopped
+    ports:
+      # Embedded Web Dashboard, REST API, SSE stream, and Prometheus /metrics
+      - "8080:8080"
     devices:
       # Pass through optical disc drive
       - /dev/sr0:/dev/sr0
@@ -14,5 +17,16 @@ services:
       - ./output:/output
       # Configuration directory (e.g. dvd-ripper.toml)
       - ./config:/config
-    environment:
-      - RUST_LOG=info
+    command:
+      - "--daemon"
+      - "/dev/sr0"
+      - "--out-dir"
+      - "/output"
+      - "--config"
+      - "/config/dvd-ripper.toml"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

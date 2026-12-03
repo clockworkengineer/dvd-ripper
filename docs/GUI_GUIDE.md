@@ -1,232 +1,204 @@
 # Desktop Graphical User Interface (GUI) Guide
 
-`dvd-ripper` features a portable immediate-mode Desktop GUI powered by [`eframe`](https://github.com/emilk/egui/tree/master/crates/eframe) and [`egui`](https://github.com/emilk/egui). It provides a responsive interface with zero C++ runtime or WebKit dependencies, compiling directly into a single standalone executable.
+`dvd-ripper` includes a portable immediate-mode Desktop GUI built with [`eframe`](https://github.com/emilk/egui/tree/master/crates/eframe) and [`egui`](https://github.com/emilk/egui). It compiles directly into a single standalone binary with zero WebView or external UI runtime dependencies.
 
 ---
 
-## 1. Launching the Desktop GUI
+## 1. Launching & Window Persistence
 
-By default, launching `dvd-ripper` without command-line flags opens the Graphical User Interface:
+Launching `dvd-ripper` without CLI arguments starts the native desktop window (default size **`880×920`**, minimum **`800×800`**, window title **`"DVD & Blu-ray Ripper (Movies & TV Series)"`**):
 
 ```bash
-# Launch Desktop GUI directly
 dvd-ripper
 ```
 
-If launching from a terminal or script where command-line flags might be present, you can launch without flags or build with `--features gui` (enabled by default).
+### Automatic Window & Subwindow Geometry Persistence
+The GUI automatically saves and restores:
+- Main window position (`window_pos_x`, `window_pos_y`), dimensions (`window_width`, `window_height`), and maximized state (`window_maximized`).
+- Movable modal/subwindow positions and sizes (`subwindow_rects` for Help, About, Search Match, Cancel Confirmation, and Clear History dialogs).
+
+Geometry changes are sanitized against multi-monitor bounds, debounced (1-second interval), flushed on exit via `eframe::App::on_exit`, and persisted to `~/.dvd-ripper/config.toml`.
 
 ---
 
-## 2. Interface Overview & Tab Navigation
+## 2. Interface Overview & 6-Tab Navigation
 
-The desktop interface is organized into **6 core workflow tab views**:
+The desktop interface exposes **6 top-level workflow tabs** defined in `ActiveTab::ALL` ([`src/gui/tabs/mod.rs`](../src/gui/tabs/mod.rs)):
 
 ```text
-┌────────────────────────────────────────────────────────────────────────┐
-│ 📀 DVD Ripper Desktop                                        [ℹ️ About]│
-├────────────────────────────────────────────────────────────────────────┤
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ 📀 DVD & Blu-ray Ripper  [🟢 READY] [📀 DVD-VIDEO]   [❓ Help (F1)] [ℹ️ About] │
+├──────────────────────────────────────────────────────────────────────────────┤
 │ [🎬 Rip Disc] [📺 TV Box Sets] [📋 Job Queue] [⚡ Benchmark] [📜 History] [⚙️ Settings] │
-├────────────────────────────────────────────────────────────────────────┤
-│ 1. Drive & Input:  Drive: [ auto ▾ ]   Out Dir: [ Films ]             │
-│ 2. Metadata:      Title: [ Kill Bill ] Year: [ 2003 ] [🔍 Search OMDb] │
-│ 3. Transcode:     [✓] Transcode   Codec: [ H.264 ▾ ]  Profile: [ Standard ▾ ]
-│ 4. Audio & Subs:  [✓] All Audio   [✓] Subtitles    Format: [ dvdsub ▾ ] │
-│ 5. Controls:      [🔍 Scan Disc]  [▶ Start Rip]    [➕ Add to Queue]    │
-├────────────────────────────────────────────────────────────────────────┤
-│ Target Path: 📁 C:\Media\Films\Kill Bill (2003)\Kill Bill (2003).mp4  │
-│ Progress: [=====================>                  ] 45.2% (28.5 fps) │
-│ Console:  [16:04:12] [INFO] FFmpeg demuxer initialized...              │
-└────────────────────────────────────────────────────────────────────────┘
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 🎬 Disc Extraction                             [Switch to 🛠️ Advanced Mode]  │
+│ 1. Optical Drive & Disc Source  [📀 DVD-VIDEO]                               │
+│    Drive: [ auto ▾ ] [🔍 Re-Scan DVD] | [ ] 📀 1:1 Archival ISO Dump         │
+│    ┌─ 📀 DVD-Video Disc in Drive (VIDEO_TS) • Volume: MATRIX (D:\) ────────┐ │
+│    │ All transcoders enabled: Auto, FFmpeg, Native IFO, HandBrake, MakeMKV │ │
+│    └───────────────────────────────────────────────────────────────────────┘ │
+│ 2. Movie Identification & Artwork                                            │
+│    [Poster] Movie Title: [ The Matrix ] Year: [ 1999 ] [🔍 Search OMDb]      │
+│ 3. Destination Base Directory                                                │
+│    Base Folder: [ ... ] [Recent Folders ▾] [📂 Browse...] [↗ Open]           │
+│    💾 Free Disk Space: 240.5 GB (10 GB estimated needed)                     │
+│ 4. Transcoder & Video Quality Profile                                        │
+│    Transcoder: [⚡ Auto] [🎬 FFmpeg] [🦀 Native IFO] [🍍 HandBrake]          │
+│                [💿 MakeMKV] [🔀 MakeMKV + FFmpeg]                            │
+│    Quality Profile: [ standard ▾ ]  [ ] Use .mkv format                      │
+│ 5. Execution:  [▶ Rip DVD]                                                   │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Progress & Telemetry                                    ⏱ Elapsed: 01:24     │
+│ [=====================>                                ] 45.2% • ETA: 01:42  │
+│ FPS: 42.1 | Speed: 1.9x | Ripping in progress... (45.2%)                     │
+│ ▶ Console Logs (14)                                                          │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
----
-
-## 2.1 ℹ️ About Box Modal
-
-Clicking the **`ℹ️ About`** button in the top-right header opens the application info dialog displaying:
-- Application version (`v0.4.0`) and description.
-- Dual open-source licenses (`MIT OR Apache-2.0`).
-- Direct hyperlink to the **[GitHub Repository](https://github.com/clockworkengineer/dvd-ripper)**.
-- Direct hyperlink to **[Buy Me a Coffee](https://buymeacoffee.com/roberttizz1)** support page.
-- Configured system FFmpeg executable path.
-
----
-
-## 3. Main Rip Panel Setup
-
-### 3.1 Input Drive & Output Directory Selection
-- **Input Drive**: Dropdown menu allowing selection of `auto` drive detection, explicit optical drive letters (`D:\`, `E:\`), or Linux block devices (`/dev/sr0`).
-- **Base Output Directory (`out_dir`)**: Configures the base media library directory (defaults to `%USERPROFILE%\Videos\DVD Rips` on Windows or `~/Videos/DVD Rips` on Linux/macOS).
-  - **`📂 Browse...`**: Opens the system-native folder picker dialog.
-  - **`↗ Open`**: Immediately launches Windows File Explorer or the Linux desktop file manager in the active output folder.
-  - **`↺ Reset`**: Restores the output folder setting to the OS default Videos directory.
-  - **Routing Caption**: An informational indicator displays: `ℹ Films are saved to /Films and TV Shows to /TV within this directory` (or custom names configured in Settings). TV series rips automatically resolve to a sibling `TV` folder if `Films` is selected.
-  - **Dynamic Output Path Preview**: A prominent status badge displays the exact resolved destination path in real time as the movie title, year, or container settings are edited (e.g. `📁 Output: C:\Media\Films\Kill Bill (2003)\Kill Bill (2003).mp4`).
-
-### 3.2 Movie Metadata & Candidate Search Modal
-- **Movie Title & Release Year**: Enter the title name and release year for Plex/Jellyfin naming compatibility.
-- **🔍 Search OMDb / IMDb Candidate Modal**: Click **Search OMDb** to open the interactive search candidate popup.
-  - Queries OMDb and IMDb APIs.
-  - Displays movie posters, release years, IMDb IDs (`tt0266697`), and plot summaries.
-  - Clicking **Select** populates the title, year, genre, director, cast, plot summary, and fetches high-resolution poster artwork.
-
-### 3.3 Transcoding & Video Filter Quality Suite
-- **Transcoding Engine Selector**:
-  - **Auto Fallback (Recommended)**: Automatically tries FFmpeg first. If an invalid IFO, demuxer crash, or copy protection bad sector is encountered, it seamlessly falls back to the Native Rust IFO Cell Extractor, HandBrakeCLI, or MakeMKV.
-  - **FFmpeg (`ffmpeg`)**: Full filter pipeline with motion-adaptive deinterlacing, 3D denoising, crop detection, and GPU hardware acceleration.
-  - **Native IFO Extractor (`native`)**: Pure Rust sector cell extractor that reads DVD Program Chains (`VTS_PGCITI`) directly, bypassing FFmpeg demuxer bugs and ARccOS bad-sector traps with `.BUP` backup table support.
-  - **HandBrakeCLI (`handbrake`)**: Advanced transcoding using HandBrake's native `libdvdnav` menu navigation and motion-adaptive decombing.
-  - **MakeMKV (`makemkv`)**: Bit-for-bit lossless robot-mode remuxing into Matroska (`.mkv`) with optical drive hardware bus key decryption (AACS, BD+, CSS).
-- **Transcode Toggle (`--transcode`)**: Enable to re-encode video streams using `libx264`, `libx265`, or `libsvtav1`. Leave unchecked for fast, lossless remuxing (`-c copy`).
-- **Single-Pass Dual Output (`--dual-output`)**: Enable to simultaneously generate both a bit-for-bit archival master (`.mkv`/`.iso`) and a lightweight compressed streaming file (`.mp4`) in a single read pass, cutting laser exposure and mechanical wear by 50%.
-- **Drive Acoustic Profile Selector (`--acoustic-profile`)**: Select spindle noise and speed negotiation:
-  - **🔇 Silent**: Throttles spindle to ~4x (~5,540 KB/s) for whisper-quiet living room ripping.
-  - **⚖️ Balanced**: Standard ~8x (~11,080 KB/s) operation.
-  - **🚀 Turbo**: Maximum 16x+ hardware drive capability for fastest possible archival ingest.
-- **Cadence-Aware 3:2 Pulldown IVTC (`--detelecine`)**: Automatically inspects MPEG-2 RFF/TFF flags and applies field matching + frame decimation to eliminate judder and recover pristine 23.976p film.
-- **MKV Container (`--mkv`)**: Force output into a Matroska (`.mkv`) container format instead of MP4 (`.mp4`).
-- **Video Codec Selector**: Choose between `h264`, `hevc`, `av1`, or `copy`.
-- **Profile Presets**: Choose preset profiles (`standard`, `archival`, `plex`, `mobile`).
-- **Deinterlacing Suite**: Enable motion-adaptive deinterlacing (`--deinterlace`) and select algorithms (`bwdif`, `yadif`, `w3fdif`) to remove comb artifacts from 480i/576i streams.
-- **3D Denoising Filter**: Enable spatial/temporal noise reduction (`--denoise hqdn3d`) to clean up analog tape or film grain noise.
-
-### 3.4 Audio & Subtitle Stream Selection
-- **Include All Audio Tracks (`--all-audio`)**: Preserve all multi-language audio streams present on the DVD.
-- **EBU R128 Audio Normalization (`--normalize-audio`)**: Apply loudness normalization filter (`loudnorm`) for consistent volume across scenes.
-- **Dual Audio Streams (`--dual-audio`)**: Output both normalized 2.0 AAC stereo and raw 5.1 AC3 passthrough audio streams.
-- **Subtitle Extraction (`--subtitles`)**: Extract DVD bitmap subtitle streams (`dvdsub`) or convert to text SRT format (`subrip`).
+### Header Status Pills & Modals
+- **Drive Status Pill (`SystemDriveState`)**: Displays `🟢 READY`, `🟡 SCANNING`, `🔵 RIPPING`, `⚪ NO DISC`, or `🔴 ERROR`.
+- **Disc Format Pill (`OpticalDiscFormat`)**: Automatically polls the selected drive every 3 seconds in the background (off the UI thread) and shows:
+  - `📀 DVD-VIDEO` (amber/gold)
+  - `💠 BLU-RAY (BDMV)` or `💠 BLU-RAY (BDMV • AACS)` (royal blue when AACS copy protection is present)
+  - `🎵 AUDIO CD` (emerald)
+  - `⚪ NO DISC` (slate)
+- **`❓ Help (F1)` Modal**: Interactive 3-step quick start, keyboard shortcut reference, and plain-English media glossary.
+- **`ℹ️ About` Modal**: Displays crate version, `MIT OR Apache-2.0` license, configured `FFmpeg` path, and project links.
 
 ---
 
-## 4. TV Series Multi-Episode Batch Ripping
+## 3. `🎬 Rip Disc` Tab (Simple vs. Advanced Mode)
 
-To rip TV show season box sets with custom episode ranges:
+Click **`Switch to 🛠️ Advanced Mode`** / **`Switch to ✨ Simple Mode`** in the top-right corner of the Rip tab to toggle progressive disclosure.
 
-1. Switch to the **📺 TV Box Sets** tab in the navigation bar.
-2. Enter the **Show Title** (e.g. `The Office`) and **Season Number** (e.g. `1`).
-3. Set your target **Episode Range**:
-   - **`Start Ep #`**: Starting episode number on this DVD (e.g. `1` for Disc 1, `5` for Disc 2).
-   - **`End Ep #`**: Ending episode number to extract (e.g. `4`). When episodes are scanned, the UI automatically calculates the natural ending episode, but you can adjust it to restrict extraction to a specific sub-range.
-   - A live range badge displays the exact span, e.g. `(S01E01..S01E04 • 4 eps)`.
-4. Check **📦 Auto BoxSet** mode to enable automatic episode offset tracking across multi-disc box sets (`boxsets.json`).
-5. Click **🔍 Scan Disc for Episodes**: The heuristics engine automatically discards menu loops, bumpers, and duplicate "Play All" tracks.
-6. Review the discovered episode tracks:
-   - Included episodes within the Start–End range are marked with a green checkmark (`✓`).
-   - Episodes outside the range are struck through and marked `[Excluded]` (`✗`).
-   - Click the camera icon (`📸`) to generate real-time visual thumbnail previews.
-7. Click **▶ Batch Rip Episodes (S01E01..S01E04 • 4 tracks)** to execute automated sequential transcoding.
+### 3.1 Optical Drive, Disc Banner & 1:1 ISO Toggle
+- **Drive Selector**: Dropdown listing `auto` plus detected optical drives (refreshed every 5 seconds via a background cache to prevent per-frame OS I/O).
+- **Format-Aware Rescan Button**: Adapts label to `🔍 Re-Scan DVD`, `🔍 Re-Scan Blu-ray`, `🔍 Re-Scan CD`, or `🔍 Detect Disc`.
+- **1:1 Archival ISO Dump Checkbox**: Switches to bit-for-bit ISO archival (hides movie metadata and transcoder cards; label adapts to `💠 1:1 Archival Blu-ray ISO Dump` on Blu-ray discs).
+- **Disc Format Banner**: Displays detected format, volume label, drive path, and which transcoders are enabled or disabled for the inserted disc.
 
----
+### 3.2 Movie Identification & Artwork
+- **Movie Title & Year** inputs with **`🔍 Search OMDb`** trigger.
+- When multiple candidates match, the **`🔍 Select Movie / TV Show Match`** modal lets you pick the exact IMDb ID (`Select ▶`).
+- Populates poster artwork, IMDb star rating, genre, plot summary, director, and cast.
 
-## 5. Progress Tracking, Live Logs & Cooperative Cancellation
+### 3.3 Destination Base Directory & Cached Disk Gauge
+- **Base Folder** input with **`Recent Folders ▾`** dropdown (stores up to 5 recent folders), **`📂 Browse...`** OS folder picker, and **`↗ Open`** file-manager launcher.
+- Live routing summary showing resolved `Films` and `TV` destination paths.
+- **Cached Free Disk Space Gauge**: Color-coded (`💾` green, `ℹ️` amber, `⚠️` red) with format-aware size estimates (`10 GB` for DVD, `45 GB` for Blu-ray).
 
-- **Real-Time Progress Bar**: Visual percentage bar (0.0% to 100.0%) updated via thread-safe crossbeam channels.
-- **Dual-Stage Hybrid Progress**: When using the **MakeMKV + FFmpeg** pipeline, the progress bar seamlessly reflects both stages:
-  - **Stage 1 (MakeMKV Rip)**: Displays `[Stage 1/2: MakeMKV Rip]` scaled to **0.0%–50.0%** while MakeMKV decrypts CSS/ARccOS keys and rips the title to an intermediate file.
-  - **Stage 2 (FFmpeg Compress)**: Displays `[Stage 2/2: FFmpeg Compress]` scaled to **50.0%–100.0%** while FFmpeg compresses the clean intermediate stream into the target container with live FPS and speed metrics.
-- **Performance Indicators**: Live FPS rendering counter and encoding speed multiplier (`2.4x`).
-- **Ring Buffer Log Console**: Live scrollable terminal log window capturing FFmpeg stdout/stderr diagnostics.
-- **Cooperative Cancellation Flow (`⏹ Cancel Ripping`)**:
-  - **Ubiquitous Visibility**: Prominent red `⏹ Cancel Ripping` buttons are active across the top header bar, the live Progress & Telemetry bar, the Rip tab, and the TV Series batch rip tab.
-  - **Complete UI Lockdown**: While ripping is in progress, all other UI elements (tab bar navigation, input fields, checkboxes, drag values, and action buttons) are systematically disabled to prevent accidental state modifications or conflicting operations. Only the Cancel button remains active.
-  - **Confirmation Dialog**: Clicking **⏹ Cancel Ripping** or pressing **Escape** brings up a modal confirmation dialog to verify cancellation and prevent unintended aborts.
-  - **Clean Termination**: Confirming cancellation sets an atomic `cancel_flag` observed cooperatively by background threads and child processes. The UI cleanly terminates FFmpeg, removes incomplete files, releases optical drive locks, and records `"Cancelled"` in `ripping_history.json`.
+### 3.4 Disc-Format-Aware Engine Chip Bar & Quality Profile
+- **Engine Chip Bar (`render_engine_selector`)**: Displays selectable chips for **`⚡ Auto`**, **`🎬 FFmpeg`**, **`🦀 Native IFO`**, **`🍍 HandBrake`**, **`💿 MakeMKV`**, and **`🔀 MakeMKV + FFmpeg`**.
+  - On **Blu-ray (`BDMV`)**, `🎬 FFmpeg` and `🦀 Native IFO` are automatically disabled and struck through with an explanatory tooltip, and MakeMKV chips are marked with `★`. If AACS encryption is detected, `🍍 HandBrake` is also disabled.
+  - If an incompatible engine was previously selected when a Blu-ray is inserted, the GUI automatically switches to `auto` and displays a warning notice.
+  - On **Audio CD (`CDDA`)**, only `⚡ Auto` and `🎬 FFmpeg` are enabled.
+- **Simple Mode** displays only the **Quality Profile** dropdown (`standard`, `archival`, `plex`, `mobile`) and **`Use .mkv format`** checkbox.
+- **Advanced Mode** reveals:
+  - **Video & Encoding**: `Re-encode Video Streams`, `Matroska Container (.mkv)`, `Codec` (`h264`, `hevc`, `av1`, `copy`), `Speed` (`ultrafast`, `superfast`, `veryfast`, `fast`, `medium`).
+  - **Filters & GPU**: `🧹 Motion-Adaptive Deinterlacing` (`bwdif`, `yadif`, `w3fdif`), `✨ Noise Reduction (hqdn3d)`, and `⚡ GPU Acceleration` (enables `hwaccel_fallback`).
+  - **Audio**: `All Audio Tracks`, `🔊 Normalize Volume` + LUFS slider (`-30.0` to `-10.0`, default `-23.0`), `📻 Dual Audio`, and audio `Lang` filter.
+  - **Subtitles & OCR**: `Extract Subtitles`, `Forced Only`, `External .srt`, `🔤 OCR (.srt)` + `OCR Lang`, `Sub Lang`, and `Format` (`Bitmap (dvdsub)` / `PGS Bitmap (Blu-ray)` vs `Text (.srt)`).
+  - **Title Selection #**: Manual title override (`0` = auto-rank feature film) plus `📸 Preview` frame snapshot button (DVD-Video only).
 
----
+### 3.5 `🔬 Pro Video Pipeline, Chapters & Live Preview` Card (Advanced Mode)
+When in Advanced Mode (and not in ISO mode), a dedicated Pro Video Pipeline card appears with:
+- Probed stream badge (`• N Chapters | N Audio | N Subtitles | N Angle(s)`).
+- **`✂ Auto-Crop Black Bars`** (`-vf cropdetect`).
+- **`🎞 Inverse Telecine (IVTC)`** (`-vf fieldmatch,yadif,decimate`).
+- **`🔪 Split by Chapters`**, **`Ch Start`**, **`End`**, and multi-camera **`Angle`** (`1..9`) controls.
+- **`CRF`** override (`0..40`, where `0` uses profile default) and **`🎯 Auto-CRF (SSIM)`** (probes video complexity off the UI thread to tune CRF for 98% SSIM — DVD-Video only).
+- **`🎬 Preview 10s Sample`** (encodes a 10-second live clip with active filters and opens its folder — DVD-Video only).
+- **`➕ Add to Queue`** button to append the configured disc to the batch queue.
 
-## 6. Auxiliary GUI Tabs
-
-### 6.1 📋 Job Queue Tab
-The **Job Queue** allows asynchronous batch processing of multiple DVD titles, bonus features, and multi-episode box sets without manual intervention:
-- **Adding to Queue**: From the **🎬 Rip Disc** tab, configure title, audio, subtitle, and output filename, then click **➕ Add to Queue**.
-- **Queue Controls**:
-  - **▶ Start Queue**: Starts executing the pending jobs sequentially.
-  - **⏸ Pause / Resume Queue**: Suspends the queue after the current title completes, or resumes dispatching.
-  - **⏹ Cancel Current Job**: Cancels the actively running rip and moves the queue forward.
-  - **❌ Remove Job**: Deletes the selected pending job from the queue list.
-  - **⬆ Move Up / ⬇ Move Down**: Reorders the priority of pending jobs.
-  - **🗑 Clear Completed**: Removes all finished, failed, or cancelled jobs from view.
-- **Smart Optical Tray Management**: When ripping multiple jobs from the same optical disc, automatic disc tray ejection is **suppressed** between jobs. The tray is only ejected when the final queued job completes (unless `--no-eject` is enabled).
-- For complete operational details, see the dedicated [Job Queue & Batch Processing Guide](file:///c:/Users/User/.gemini/antigravity-ide/scratch/dvd-ripper/docs/JOB_QUEUE_AND_BATCH_PROCESSING.md).
-
-### 6.2 ⚡ Optical Drive Speed Benchmark Tab
-Execute raw sector throughput diagnostics:
-- Click **⚡ Run Benchmark** to launch a 10-second sector read speed test.
-- Displays read throughput (MB/s), demuxer FPS, and drive rating (`RipLocked`, `Standard 8x`, or `High Speed 16x+`).
-
-### 6.3 📜 History Tab
-Browse persistent historical ripping records from `ripping_history.json`:
-- View past completed, cancelled, or failed rip jobs.
-- Displays timestamps, target movie titles, runtime duration, output file paths, and file size in megabytes.
-- Includes **Clear History Log** button.
+> [!NOTE]
+> Optical drive acoustic profiles (`--acoustic-profile`) and single-pass dual output (`--dual-output`) are configured via CLI flags, `dvd-ripper.toml`, or the Web Dashboard / REST API (`POST /api/acoustic`) rather than Desktop GUI widgets.
 
 ---
 
-## 7. ⚙️ Global Settings & Preferences Tab
+## 4. `📺 TV Box Sets` Tab
 
-The **Settings Tab** provides centralized configuration for engine preferences, binary overrides, custom media taxonomy, diagnostic logging, and audio mastering profiles. All modifications are automatically persisted to `~/.dvd-ripper/config.toml`.
+1. Enter **Show Title**, **Season #**, **Start Ep #**, and optional **End Ep #** (displays a live span badge such as `(S01E01..S01E04 • 4 eps)`).
+2. Enable **`📦 Auto BoxSet Mode`** to persist cumulative episode counts across discs in `boxsets.json`, and **`Extract All Discovered Episodes`** for sequential ripping.
+3. Select the ripping engine via the disc-format-aware **Transcoder** chip bar.
+4. Click **`🔍 Scan Disc for Episodes`** (uses duration clustering, Play-All chapter segmentation fallback, and TVMaze episode title enrichment).
+5. Review each episode row (`✅ Done`, `⏳ Ripping...`, `✓ Queued`, or `✗ Excluded`) and optionally capture **`📸`** DVD thumbnails.
+6. Click **`▶ Batch Rip Episodes (...)`** or **`▶ Batch Rip All Episodes (...)`**.
 
-```text
-┌────────────────────────────────────────────────────────────────────────┐
-│ ⚙️ Global Settings & Configuration                                      │
-├────────────────────────────────────────────────────────────────────────┤
-│ 1. Engine & Binary Overrides:                                          │
-│    Primary Engine:   [ auto ▾ ]                                        │
-│    HandBrake Path:   [ C:\HandBrake\HandBrakeCLI.exe     ] [📂 Browse...]│
-│    MakeMKV Path:     [ C:\Program Files\MakeMKV\makemkvcon64.exe] [📂 Browse...]│
-│ 2. Storage & Paths:                                                    │
-│    Default Out Dir:  [ C:\Media                          ] [📂 Browse...]│
-│    Films Subfolder:  [ Films               ] (Default: Films)          │
-│    TV Subfolder:     [ TV                  ] (Default: TV)             │
-│    Min Free Space:   [ 10 GB               ]                           │
-│ 3. Default Transcoding Profile:                                        │
-│    Video Codec: [ H.264 ▾ ]  Profile: [ Standard ▾ ]  Preset: [ veryfast ▾ ]│
-│ 4. Automation & Sidecars:                                              │
-│    [✓] EBU R128 Loudness Normalization [-23.0 LUFS]                    │
-│    [✓] Generate .nfo   [✓] Generate .sha256   [ ] Do not eject disc    │
-│ 5. Automation & Webhooks:                                              │
-│    Webhook URL:      [ https://discord.com/api/webhooks/...          ] │
-│ 6. 📝 Application Logging:                                             │
-│    [✓] Enable Logging to File                                          │
-│    Log File Path:    [ C:\Users\User\.dvd-ripper\dvd-ripper.log]       │
-│                      [📂 Browse...] [📄 Open Log File]                 │
-│ 7. Maintenance:                                                        │
-│    [↺ Reset to Factory Defaults]                                       │
-└────────────────────────────────────────────────────────────────────────┘
-```
+During multi-disc box set sessions, when you swap discs after completing episodes, background disc-fingerprint polling automatically detects the new disc, advances `Start Ep #`, and resets completion marks.
 
-### 7.1 Engine & Binary Path Configuration
-- **Primary Engine**: Choose the default extraction pipeline:
-  - **`Auto (Smart Fallback)`**: Dynamically attempts FFmpeg $\rightarrow$ Native IFO $\rightarrow$ HandBrake $\rightarrow$ MakeMKV (or MakeMKV+FFmpeg when compression is enabled).
-  - **`FFmpeg (Standard)`**: Direct optical demuxing and transcoding via FFmpeg.
-  - **`Native IFO Cell Extractor (Pure Rust)`**: Pure Rust sector extraction bypassing demuxer bugs.
-  - **`HandBrakeCLI`**: Headless HandBrake optical transcoder.
-  - **`MakeMKV (Lossless 1:1 MKV)`**: Direct untouched bitstream extraction into MKV (fast, 4–8 GB per title).
-  - **`MakeMKV + FFmpeg (Decrypt & Compress)`**: Two-stage hybrid pipeline: MakeMKV optical decryption to temporary MKV $\rightarrow$ FFmpeg compression pass to compact MP4/MKV (~1–1.5 GB).
-- **Binary Overrides & Auto-Discovery**:
-  - Displays executable paths for `HandBrakeCLI` and `makemkvcon`.
-  - Automatically discovers standard installation paths (e.g. `C:\Program Files (x86)\MakeMKV\makemkvcon64.exe` on Windows, `/Applications/MakeMKV.app` on macOS).
-  - **`📂 Browse...`**: Click to launch a native file picker dialog to select your custom binary location.
+---
 
-### 7.2 Storage & Media Taxonomy
-- **Default Output Directory (`out_dir`)**: Root library destination with `📂 Browse...` picker button.
-- **Films Subfolder Name (`films_dir`)**: Configurable movie destination subfolder (defaults to `"Films"`).
-- **TV Subfolder Name (`tv_dir`)**: Configurable television series subfolder (defaults to `"TV"`).
-- **Minimum Free Disk Space Guard (`min_free_gb`)**: Aborts transcoding if available storage on the target volume drops below the safety threshold.
+## 5. `📋 Job Queue` Tab
 
-### 7.3 Diagnostic File Logging
-- **Enable Logging to File (`file_log_enabled`)**: Checkbox toggling whether application console logs, FFmpeg output, and engine diagnostic messages are written to disk.
-- **Log File Path (`log_file`)**: Configurable filepath where runtime logs are recorded (defaults to `~/.dvd-ripper/dvd-ripper.log`).
-- **`📂 Browse...`**: Native file dialog to select or change the log file destination.
-- **`📄 Open Log File`**: Opens the current log file directly in your operating system's default text editor (e.g. Notepad, TextEdit, VS Code) for immediate troubleshooting.
+Decouple fast optical disc reading from background CPU/GPU transcoding:
 
-### 7.4 Audio Loudness & Mastering Standards
-- **EBU R128 Integrated Target (`target_lufs`)**: Configurable slider from `-30.0 LUFS` to `-10.0 LUFS` (default: `-23.0 LUFS`).
-- **NFO & Checksum Sidecars**: Toggle automated creation of `.nfo` metadata and `.sha256` checksum verification files.
-- **Optical Tray Ejection**: Toggle automatic tray ejection upon rip completion.
+- **`➕ Add Current Disc Configuration to Queue`**: Enqueues the current Movie or TV disc configuration into `job_queue.json`.
+- **`⚡ Fast-Spool to SSD & Eject Immediately (Spool-Then-Encode)`**: Toggles `spool_mode` so optical sectors are dumped first to `.spool/<job_id>/spooled_disc.iso` before encoding.
+- **Per-Job Priority Controls**: **`⬆`** (Move Up), **`⬇`** (Move Down), **`✖`** (Remove Job), plus header **`🗑 Clear Queue`**.
+- **`▶ Process Next Queued / Spooled Job`**: Pops the next ready job (prioritizing `Spooled (Ready to Encode)` jobs ahead of `Queued` jobs) and processes the queue sequentially, suppressing tray ejection between jobs on the same drive.
 
-### 7.5 Reset to Factory Defaults
-- Clicking **`↺ Reset to Factory Defaults`** restores all engine paths, taxonomy folder names, and audio loudness parameters to their factory defaults while preserving rip history and boxset progress.
+See [Job Queue & Batch Processing](JOB_QUEUE_AND_BATCH_PROCESSING.md) for full queue and Fast-Spool architecture details.
 
-### 7.4 Reset to Factory Defaults
-- Clicking **`↺ Reset to Defaults`** restores all engine paths, taxonomy folder names, and audio loudness parameters to their factory defaults while preserving rip history and boxset progress.
+---
+
+## 6. `⚡ Benchmark` & `📜 History` Tabs
+
+### 6.1 `⚡ Benchmark` Tab
+- Select a drive and click **`▶ Run 10s Benchmark`** (DVD-Video only; disabled on Blu-ray discs).
+- Displays Average Read Speed (MB/s), Drive Speed Rating (4 tiers from `< 4x` to `16x+`), Demux Throughput + FPS, Total Data Transferred (MB), and Duration.
+
+### 6.2 `📜 History` Tab
+- Displays persistent records loaded from `ripping_history.json` (newest first) with timestamp, media-type badge (`[Movie]` / `[TV Series]`), color-coded status, title, **`↗ Open`** enclosing-folder button, and output path.
+- Includes live **`🔍 Filter Records`** search box (matches title, status, or path) with quick clear (`✖`), and **`🗑 Clear History`** with a confirmation modal.
+
+---
+
+## 7. `⚙️ Settings` Tab
+
+All persisted changes are written atomically to `~/.dvd-ripper/config.toml`:
+
+1. **`🚀 Ripping & Transcoding Engine`**: Disc-format-aware Engine Chip Bar plus **`HandBrakeCLI Path`** and **`MakeMKV (makemkvcon) Path`** pickers (shown dynamically when relevant to the selected engine).
+2. **`📁 Storage & Paths`**: **`Default Output Directory`** (`📂 Browse...`), **`Films Subfolder Name`**, **`TV Subfolder Name`**, and **`Minimum Free Disk Space Guard`** (`1..=500 GB`).
+3. **`🎞️ Transcoding & Quality Defaults`**: Default `Codec`, `Profile`, `FFmpeg Speed Preset`, and **`⚡ Enable GPU Hardware Acceleration (NVENC/VAAPI/QuickSync)`** (`hwaccel_fallback`).
+4. **`🔊 Audio & Post-Processing`**: `EBU R128 Loudness Normalization` checkbox + `Target LUFS` slider (`norm_target`, `-30.0` to `-10.0`, default `-23.0`), `📄 Generate Kodi / Jellyfin .nfo Metadata Files`, `🔒 Generate SHA-256 Checksums (.sha256)`, and `🚫 Do not eject disc upon completion`.
+5. **`🔔 Automation & Webhooks`**: `Webhook URL` text input.
+6. **`📝 Application Logging`**: `Enable Logging to File` (`file_log_enabled`, default `false`), `Log File Path` (`~/.dvd-ripper/dvd-ripper.log`), **`📂 Browse...`**, and **`📄 Open Log File`**.
+7. **`↺ Reset to Factory Defaults`**: Restores all GUI settings, engine paths, taxonomy subfolders, and audio/filter options to defaults and persists them to `config.toml` while preserving rip history and box set state.
+
+---
+
+## 8. Progress Telemetry, Logging & Cooperative Cancellation
+
+- **Progress & Telemetry Bar**: Driven by background worker threads communicating over Rust's standard `std::sync::mpsc` channels (`ProgressEvent`). Shows animated progress bar, percentage, elapsed time (`MM:SS`), speed-stabilized ETA, FPS, speed multiplier, and live status message.
+- **Collapsible Console Logs Drawer**: Collapsed by default (`Console Logs (N)`), retaining a 500-line in-memory ring buffer (`VecDeque<String>`) and optionally appending to `log_file` when `file_log_enabled` is checked.
+- **Cooperative Cancellation**: While busy (`is_ripping || detecting`), navigation tabs and configuration controls are disabled. Clicking **`⏹ Cancel Ripping`** (shown in the active Rip or TV tab) or pressing **`Esc`** opens **`⚠️ Confirm Operation Cancellation`**, which flips the atomic `cancel_flag` to cleanly terminate child processes and delete partial output files.
+
+---
+
+## 9. Keyboard Shortcuts (Accelerators)
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl + R` / `Enter` | Start Rip (when idle and pre-flight validation passes) |
+| `Escape` | Dismiss the active modal dialog, or prompt to cancel an active rip |
+| `Ctrl + O` | Open the destination output folder in the OS file manager |
+| `Ctrl + F` | Trigger OMDb / IMDb metadata search for the entered title |
+| `Ctrl + B` | Browse and pick a custom destination base folder |
+| `F1` | Open the `❓ Help & Keyboard Shortcuts Guide` modal |
+
+*(On macOS, `Cmd` works interchangeably with `Ctrl`.)*
+
+---
+
+## 10. GUI Module Architecture
+
+The desktop UI is modularized under `src/gui/`:
+
+- [`src/gui/mod.rs`](../src/gui/mod.rs): `eframe::App` entry point, viewport geometry builder (`build_viewport_from_config`), keyboard accelerators, and top-level layout.
+- [`src/gui/state.rs`](../src/gui/state.rs): `DvdRipperApp` state container, `std::sync::mpsc` event polling, background drive/format caching, and window-state persistence.
+- [`src/gui/controller.rs`](../src/gui/controller.rs): `GuiApplicationController` worker-thread orchestration over `AppContainer`.
+- [`src/gui/theme.rs`](../src/gui/theme.rs): Design tokens, button sizes, and `DiscFormatStyle` palettes for DVD, Blu-ray, and Audio CD.
+- `src/gui/tabs/`: `rip_tab.rs`, `tv_tab.rs`, `queue_tab.rs`, `benchmark_tab.rs`, `history_tab.rs`, and `settings_tab.rs`.
+- `src/gui/components/`: `dialogs.rs`, `disk_guard.rs`, `drive_selector.rs`, `encoding_controls.rs`, `engine_selector.rs`, `form_widgets.rs`, and `status_banner.rs`.
+
+See also [UI Usability Heuristics](UI_USABILITY_HEURISTICS.md), [Pro Video Pipeline & Auto-CRF](PRO_VIDEO_PIPELINE_AND_AUTO_CRF.md), and [Blu-ray & Optical Formats](BLURAY_AND_OPTICAL_FORMATS.md).
