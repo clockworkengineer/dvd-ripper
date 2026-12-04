@@ -50,6 +50,9 @@ fn send_storage_media_ioctl(drive_path: &Path, ioctl_code: u32) -> bool {
     let raw_device = format!(r"\\.\{}:", drive_letter);
     let device_wide = crate::infrastructure::system::win32::to_wide_null(&raw_device);
 
+    // SAFETY: `device_wide` is a NUL-terminated UTF-16 vector valid for `CreateFileW`,
+    // `DeviceIoControl` passes no input/output buffers with a valid `bytes_returned` out-pointer,
+    // and `handle` is closed unconditionally before returning.
     unsafe {
         let Ok(handle) = CreateFileW(
             PCWSTR::from_raw(device_wide.as_ptr()),

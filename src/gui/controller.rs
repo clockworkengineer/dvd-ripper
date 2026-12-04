@@ -84,7 +84,10 @@ fn extract_and_emit_thumbnail(
         .thumbnail_extractor
         .extract_thumbnail(dvd_path, title_num, 120.0, temp_thumb.path())
         .is_ok()
-        && let Ok(bytes) = std::fs::read(temp_thumb.path())
+        && let Ok(bytes) = crate::infrastructure::storage::fs_util::read_file_capped(
+            temp_thumb.path(),
+            10 * 1024 * 1024,
+        )
     {
         let _ = tx.send(ProgressEvent::TitleThumbnailReady {
             title_num,

@@ -36,6 +36,9 @@ impl AcousticSupervisor for ScsiSpeedController {
                 crate::infrastructure::system::win32::format_raw_device_path(&drive_str);
             let device_path = crate::infrastructure::system::win32::to_wide_null(&raw_device);
 
+            // SAFETY: `device_path` is a NUL-terminated UTF-16 vector valid for `CreateFileW`,
+            // `speed_cmd` is a `#[repr(C)]` struct matching `CDROM_SET_SPEED` passed with its exact
+            // byte size to `DeviceIoControl`, and the opened handle is unconditionally closed.
             unsafe {
                 // Try opening with Read/Write permissions, falling back to Read-only
                 let handle = CreateFileW(
@@ -141,6 +144,8 @@ impl AcousticSupervisor for ScsiSpeedController {
             use std::os::unix::io::AsRawFd;
             // CDROM_SELECT_SPEED = 0x5322
             const CDROM_SELECT_SPEED: u64 = 0x5322;
+            // SAFETY: `file` owns an open optical device descriptor for the duration of the call,
+            // and `CDROM_SELECT_SPEED` takes a single `c_int` value (`target_x`) with no pointer arg.
             unsafe {
                 let res = libc::ioctl(file.as_raw_fd(), CDROM_SELECT_SPEED as _, target_x);
                 if res != 0 {

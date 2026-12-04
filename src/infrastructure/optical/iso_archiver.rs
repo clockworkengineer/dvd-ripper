@@ -332,7 +332,17 @@ pub fn dump_directory_to_iso(
     output_iso_path: &Path,
     volume_label: Option<&str>,
 ) -> Result<u64> {
-    let label = volume_label.unwrap_or("DVD_DISC");
+    let clean_label: String = volume_label
+        .unwrap_or("DVD_DISC")
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .take(32)
+        .collect();
+    let label = if clean_label.trim().is_empty() || clean_label.starts_with('-') {
+        "DVD_DISC"
+    } else {
+        clean_label.as_str()
+    };
 
     #[cfg(target_os = "windows")]
     {
@@ -343,19 +353,24 @@ pub fn dump_directory_to_iso(
             $fsi.Root.AddTree($env:DVD_RIPPER_DIR, $false); \
             $iso = $fsi.CreateResultImage(); \
             $stream = $iso.ImageStream; \
-            $out = [System.IO.File]::OpenWrite($env:DVD_RIPPER_OUT); \
-            $buf = New-Object byte[] 65536; \
-            while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) { $out.Write($buf, 0, $read) }; \
-            $out.Close()";
+            $out = [System.IO.File]::Create($env:DVD_RIPPER_OUT); \
+            try { \
+                $buf = New-Object byte[] 65536; \
+                while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) { $out.Write($buf, 0, $read) } \
+            } finally { $out.Dispose() }";
 
-        let mut cmd = std::process::Command::new("powershell");
+        let ps_exe = crate::infrastructure::system::win32::resolve_system32_tool("powershell.exe");
+        let mut cmd = std::process::Command::new(ps_exe);
         crate::infrastructure::system::configure_silent_command(&mut cmd);
-        let output = cmd
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
             .env("DVD_RIPPER_VOL", label)
             .env("DVD_RIPPER_DIR", dir_path)
-            .env("DVD_RIPPER_OUT", output_iso_path)
-            .output()?;
+            .env("DVD_RIPPER_OUT", output_iso_path);
+        let output = crate::infrastructure::system::run_command_with_timeout(
+            cmd,
+            std::time::Duration::from_secs(3600),
+            256 * 1024,
+        )?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -365,22 +380,31 @@ pub fn dump_directory_to_iso(
 
     #[cfg(target_os = "macos")]
     {
-        let status = std::process::Command::new("hdiutil")
-            .args([
-                "makehybrid",
-                "-iso",
-                "-joliet",
-                "-default-volume-name",
-                label,
-                "-o",
-            ])
-            .arg(output_iso_path)
-            .arg(dir_path)
-            .status()?;
-        if !status.success() {
+        let safe_dir =
+            crate::infrastructure::system::sanitize_cli_path_arg(&dir_path.to_string_lossy());
+        let safe_out = crate::infrastructure::system::sanitize_cli_path_arg(
+            &output_iso_path.to_string_lossy(),
+        );
+        let mut cmd = std::process::Command::new("hdiutil");
+        cmd.args([
+            "makehybrid",
+            "-iso",
+            "-joliet",
+            "-default-volume-name",
+            label,
+            "-o",
+        ])
+        .arg(&safe_out)
+        .arg(&safe_dir);
+        let out = crate::infrastructure::system::run_command_with_timeout(
+            cmd,
+            std::time::Duration::from_secs(3600),
+            256 * 1024,
+        )?;
+        if !out.status.success() {
             return Err(anyhow!(
                 "hdiutil ISO creation failed with status {:?}",
-                status
+                out.status
             ));
         }
     }
@@ -396,16 +420,26 @@ pub fn dump_directory_to_iso(
                 )
             })?;
 
-        let run_mkisofs = |mode_args: &[&str]| -> std::io::Result<std::process::ExitStatus> {
+        let safe_dir =
+            crate::infrastructure::system::sanitize_cli_path_arg(&dir_path.to_string_lossy());
+        let safe_out = crate::infrastructure::system::sanitize_cli_path_arg(
+            &output_iso_path.to_string_lossy(),
+        );
+        let run_mkisofs = |mode_args: &[&str]| -> Result<std::process::ExitStatus> {
             let mut cmd = std::process::Command::new(program);
             if program == "xorriso" {
                 cmd.args(["-as", "mkisofs"]);
             }
             cmd.args(mode_args)
                 .args(["-V", label, "-o"])
-                .arg(output_iso_path)
-                .arg(dir_path)
-                .status()
+                .arg(&safe_out)
+                .arg(&safe_dir);
+            Ok(crate::infrastructure::system::run_command_with_timeout(
+                cmd,
+                std::time::Duration::from_secs(3600),
+                256 * 1024,
+            )?
+            .status)
         };
 
         let status = run_mkisofs(&["-dvd-video"])?;

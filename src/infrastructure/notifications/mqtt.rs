@@ -6,37 +6,72 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 
-/// Validates and normalizes network host and port addresses.
+/// Maximum MQTT 3.1.1 Remaining Length value (`268_435_455` bytes, 4-byte varint).
+const MAX_MQTT_REMAINING_LENGTH: usize = 268_435_455;
+/// Maximum MQTT publish payload size emitted by this client (64 KiB).
+const MAX_MQTT_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Validates and normalizes network host and port addresses, supporting bracketed IPv6 literals.
 pub fn sanitize_network_address(host: &str, default_port: u16) -> String {
-    let trimmed = host.trim();
-    if let Some((h, p)) = trimmed.split_once(':') {
-        let clean_h = h.trim();
-        if let Ok(port) = p.trim().parse::<u16>()
-            && (1..=65535).contains(&port)
+    let trimmed = host
+        .trim()
+        .strip_prefix("mqtt://")
+        .or_else(|| host.trim().strip_prefix("tcp://"))
+        .unwrap_or(host.trim());
+    let clean_all: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+
+    if let Some(after_open) = clean_all.strip_prefix('[')
+        && let Some(close) = after_open.find(']')
+    {
+        let ipv6_host = &after_open[..close];
+        let rem = &after_open[close + 1..];
+        if let Some(p) = rem.strip_prefix(':')
+            && let Ok(port) = p.parse::<u16>()
+            && port >= 1
         {
-            return format!("{}:{}", clean_h, port);
+            return format!("[{}]:{}", ipv6_host, port);
         }
-        format!("{}:{}", clean_h, default_port)
-    } else {
-        format!("{}:{}", trimmed, default_port)
+        return format!("[{}]:{}", ipv6_host, default_port);
     }
+
+    if let Some((h, p)) = clean_all.rsplit_once(':')
+        && !h.contains(':')
+    {
+        if let Ok(port) = p.parse::<u16>()
+            && port >= 1
+        {
+            return format!("{}:{}", h, port);
+        }
+        return format!("{}:{}", h, default_port);
+    }
+    format!("{}:{}", clean_all, default_port)
 }
 
 fn format_broker_address(broker: &str) -> String {
     sanitize_network_address(broker, 1883)
 }
 
-/// Normalizes an MQTT topic prefix string by trimming leading and trailing slashes.
+/// Normalizes an MQTT topic prefix string by trimming slashes and stripping wildcards/control chars.
 pub fn normalize_mqtt_prefix(prefix: &str) -> String {
-    prefix.trim_matches('/').to_string()
+    prefix
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '+' | '#'))
+        .collect::<String>()
+        .trim_matches('/')
+        .to_string()
 }
 
-/// Formats a clean MQTT topic string (e.g. `"dvd-ripper/state"`).
+/// Formats a clean MQTT publish topic string (e.g. `"dvd-ripper/state"`), disallowing wildcards.
 pub fn format_mqtt_topic(prefix: &str, subtopic: &str) -> String {
     let clean_prefix = normalize_mqtt_prefix(prefix);
-    let clean_sub = subtopic.trim_matches('/');
+    let clean_sub = normalize_mqtt_prefix(subtopic);
     if clean_prefix.is_empty() {
-        clean_sub.to_string()
+        clean_sub
+    } else if clean_sub.is_empty() {
+        clean_prefix
     } else {
         format!("{}/{}", clean_prefix, clean_sub)
     }
@@ -54,17 +89,18 @@ pub fn encode_mqtt_string(s: &str) -> Vec<u8> {
     buf
 }
 
-/// Encodes MQTT variable remaining length bytes.
-pub fn encode_mqtt_remaining_length(mut len: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
+/// Encodes MQTT variable remaining length bytes (clamped to the MQTT 3.1.1 4-byte maximum).
+pub fn encode_mqtt_remaining_length(len: usize) -> Vec<u8> {
+    let mut rem = len.min(MAX_MQTT_REMAINING_LENGTH);
+    let mut buf = Vec::with_capacity(4);
     loop {
-        let mut byte = (len % 128) as u8;
-        len /= 128;
-        if len > 0 {
+        let mut byte = (rem % 128) as u8;
+        rem /= 128;
+        if rem > 0 {
             byte |= 0x80;
         }
         buf.push(byte);
-        if len == 0 {
+        if rem == 0 {
             break;
         }
     }
@@ -87,13 +123,20 @@ pub fn build_mqtt_connect_packet(client_id: &str) -> Vec<u8> {
     frame
 }
 
-/// Builds a binary MQTT 3.1.1 PUBLISH control frame (QoS 0).
+/// Builds a binary MQTT 3.1.1 PUBLISH control frame (QoS 0), sanitizing topic wildcards and capping payload size.
 pub fn build_mqtt_publish_packet(topic: &str, payload: &str) -> Vec<u8> {
-    let mut var_header_payload = Vec::new();
-    var_header_payload.extend_from_slice(&encode_mqtt_string(topic));
-    var_header_payload.extend_from_slice(payload.as_bytes());
+    let safe_topic: String = topic
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '+' | '#'))
+        .collect();
+    let payload_bytes = payload.as_bytes();
+    let capped_payload = &payload_bytes[..payload_bytes.len().min(MAX_MQTT_PAYLOAD_BYTES)];
 
-    let mut frame = Vec::new();
+    let mut var_header_payload = Vec::with_capacity(2 + safe_topic.len() + capped_payload.len());
+    var_header_payload.extend_from_slice(&encode_mqtt_string(&safe_topic));
+    var_header_payload.extend_from_slice(capped_payload);
+
+    let mut frame = Vec::with_capacity(5 + var_header_payload.len());
     frame.push(0x30);
     frame.extend_from_slice(&encode_mqtt_remaining_length(var_header_payload.len()));
     frame.extend_from_slice(&var_header_payload);
@@ -164,6 +207,13 @@ pub fn publish_mqtt_status_with_prefix(
             host_port
         )
     })?;
+    if crate::infrastructure::system::http::is_always_blocked_ip(addr.ip()) {
+        return Err(anyhow!(
+            "MQTT broker '{}' resolved to a blocked link-local or metadata IP ({})",
+            host_port,
+            addr.ip()
+        ));
+    }
 
     let mut socket = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|e| anyhow!("Failed to connect to MQTT broker '{}': {}", host_port, e))?;

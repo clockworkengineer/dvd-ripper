@@ -108,8 +108,8 @@ impl Sha256 {
         }
     }
 
-    /// Finalizes the SHA-256 digest and returns it formatted as a 64-character lowercase hexadecimal string.
-    pub fn finalize_hex(mut self) -> String {
+    /// Finalizes the SHA-256 digest and returns the raw 32-byte digest array.
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.update(&[0x80]);
         let pad_zeros = if self.buffer_len <= 56 {
@@ -125,9 +125,19 @@ impl Sha256 {
             remaining -= n;
         }
         self.update(&bit_len.to_be_bytes());
+        let mut digest = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    /// Finalizes the SHA-256 digest and returns it formatted as a 64-character lowercase hexadecimal string.
+    pub fn finalize_hex(self) -> String {
+        let digest = self.finalize_bytes();
         let mut out = String::with_capacity(64);
-        for word in self.state {
-            let _ = std::fmt::write(&mut out, format_args!("{:08x}", word));
+        for b in digest {
+            let _ = std::fmt::write(&mut out, format_args!("{:02x}", b));
         }
         out
     }
@@ -173,6 +183,63 @@ impl Sha256 {
     }
 }
 
+/// Computes an RFC 2104 HMAC-SHA256 authentication tag using pure-Rust FIPS 180-4 [`Sha256`].
+#[must_use]
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let mut hasher = Sha256::new();
+        hasher.update(key);
+        let hashed = hasher.finalize_bytes();
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize_bytes();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    let tag = outer.finalize_bytes();
+
+    // Zeroize intermediate key material on stack
+    for b in key_block
+        .iter_mut()
+        .chain(ipad.iter_mut())
+        .chain(opad.iter_mut())
+    {
+        // SAFETY: `b` is a valid, aligned mutable reference to a local stack byte.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    tag
+}
+
+/// Computes an RFC 2104 HMAC-SHA256 tag formatted as a 64-character lowercase hexadecimal string.
+#[must_use]
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let tag = hmac_sha256(key, message);
+    let mut out = String::with_capacity(64);
+    for b in tag {
+        let _ = std::fmt::write(&mut out, format_args!("{:02x}", b));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +256,32 @@ mod tests {
         assert_eq!(
             Sha256::new().finalize_hex(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn test_hmac_sha256_rfc4231_vectors() {
+        // RFC 4231 Test Case 1: key = 20 bytes of 0x0b, data = "Hi There"
+        let key1 = [0x0bu8; 20];
+        assert_eq!(
+            hmac_sha256_hex(&key1, b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // RFC 4231 Test Case 6: key > 64 bytes (131 bytes of 0xaa)
+        let key6 = [0xaau8; 131];
+        assert_eq!(
+            hmac_sha256_hex(
+                &key6,
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 }

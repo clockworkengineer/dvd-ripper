@@ -4,7 +4,7 @@
 //! across `HandBrakeTranscoder`, `MakeMkvTranscoder`, and other external CLI adapters.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Declarative specification for locating and probing an external CLI executable.
 #[derive(Debug, Clone, Copy)]
@@ -28,16 +28,20 @@ impl<'a> ExternalBinarySpec<'a> {
     pub fn check_binary(&self, path: &str) -> bool {
         let mut cmd = Command::new(path);
         crate::infrastructure::system::configure_silent_command(&mut cmd);
-        cmd.args(self.probe_args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| {
-                s.success()
-                    || s.code()
-                        .is_some_and(|code| self.accepted_exit_codes.contains(&code))
-            })
-            .unwrap_or(false)
+        cmd.args(self.probe_args);
+        crate::infrastructure::system::run_command_with_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            64 * 1024,
+        )
+        .map(|out| {
+            out.status.success()
+                || out
+                    .status
+                    .code()
+                    .is_some_and(|code| self.accepted_exit_codes.contains(&code))
+        })
+        .unwrap_or(false)
     }
 
     /// Searches OS-standard installation directories for an existing executable file.

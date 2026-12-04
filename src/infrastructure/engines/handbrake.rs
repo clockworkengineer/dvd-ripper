@@ -64,8 +64,14 @@ impl HandBrakeTranscoder {
         let mut cmd = Command::new(&self.handbrake_path);
         crate::infrastructure::system::configure_silent_command(&mut cmd);
 
-        cmd.arg("-i").arg(job.source_dvd);
-        cmd.arg("-o").arg(job.output_path);
+        cmd.arg("-i")
+            .arg(crate::infrastructure::system::sanitize_cli_path_arg(
+                &job.source_dvd.to_string_lossy(),
+            ));
+        cmd.arg("-o")
+            .arg(crate::infrastructure::system::sanitize_cli_path_arg(
+                &job.output_path.to_string_lossy(),
+            ));
 
         // Title selection: HandBrake uses 1-based title index. 0 auto-detects main feature in HandBrake.
         if job.title_number > 0 {
@@ -139,7 +145,11 @@ impl HandBrakeTranscoder {
 
         let pct_part = line.split('%').next()?;
         let pct_str = pct_part.split(',').next_back()?.trim();
-        let percent = pct_str.parse::<f64>().ok()?;
+        let percent = pct_str
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())?
+            .clamp(0.0, 100.0);
 
         let mut fps = "N/A".to_string();
         if let Some(fps_idx) = line.find("fps") {

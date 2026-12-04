@@ -49,6 +49,29 @@ pub struct InstallerArgs {
     yes: bool,
 }
 
+fn reject_if_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(anyhow!(
+            "Refusing to operate on symbolic link '{}'",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_admin_tool(name: &str) -> PathBuf {
+    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let candidate = PathBuf::from(dir).join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
 fn map_install_io_err(action: &str, path: &Path, is_system: bool, err: io::Error) -> anyhow::Error {
     if err.kind() == io::ErrorKind::PermissionDenied && is_system {
         anyhow!(
@@ -143,39 +166,72 @@ fn run_install(args: &InstallerArgs, source_binary: &Path) -> Result<()> {
         }
     }
 
-    // 4. Copy executable binary
+    // 4. Stage and atomically replace executable binary
     println!("\n[1/5] Copying binary executable...");
+    reject_if_symlink(&target_binary)?;
     if let Some(parent) = target_binary.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| map_install_io_err("creating directory", parent, args.system, e))?;
     }
 
-    // If overwriting an existing running binary, handle file locks gracefully
-    if target_binary.exists()
-        && let Err(_err) = fs::remove_file(&target_binary)
-    {
-        #[cfg(windows)]
-        {
-            // On Windows, if the file is locked by a running instance, terminate it before updating
-            println!("      [*] Existing binary is running. Terminating previous process...");
-            let _ = Command::new(resolve_system32_tool("taskkill.exe"))
-                .args(["/F", "/IM", target_binary_name()])
-                .output();
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let _ = fs::remove_file(&target_binary);
-        }
-    }
+    let staged_binary = target_dir.join(format!("{}.new.{}.tmp", binary_name, std::process::id()));
+    reject_if_symlink(&staged_binary)?;
+    let _ = fs::remove_file(&staged_binary);
 
-    fs::copy(source_binary, &target_binary)
-        .map_err(|e| map_install_io_err("writing binary to", &target_binary, args.system, e))?;
+    fs::copy(source_binary, &staged_binary)
+        .map_err(|e| map_install_io_err("staging binary at", &staged_binary, args.system, e))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&target_binary)?.permissions();
+        let mut perms = fs::metadata(&staged_binary)?.permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&target_binary, perms)?;
+        fs::set_permissions(&staged_binary, perms)?;
         println!("      [+] Set executable permissions (0755)");
+    }
+
+    // Atomically move staged binary into place (with lock recovery + rollback on Windows)
+    if let Err(rename_err) = fs::rename(&staged_binary, &target_binary) {
+        #[cfg(windows)]
+        {
+            let _ = rename_err;
+            let backup_binary =
+                target_dir.join(format!("{}.old.{}.bak", binary_name, std::process::id()));
+            let _ = fs::remove_file(&backup_binary);
+
+            if target_binary.exists() && fs::rename(&target_binary, &backup_binary).is_err() {
+                println!("      [*] Existing binary is running. Terminating previous process...");
+                let _ = Command::new(resolve_system32_tool("taskkill.exe"))
+                    .args(["/F", "/IM", target_binary_name()])
+                    .output();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = fs::rename(&target_binary, &backup_binary);
+            }
+
+            if let Err(err) = fs::rename(&staged_binary, &target_binary) {
+                let _ = fs::remove_file(&staged_binary);
+                if backup_binary.exists() && !target_binary.exists() {
+                    let _ = fs::rename(&backup_binary, &target_binary);
+                }
+                return Err(map_install_io_err(
+                    "replacing binary at",
+                    &target_binary,
+                    args.system,
+                    err,
+                ));
+            }
+            let _ = fs::remove_file(&backup_binary);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&staged_binary);
+            return Err(map_install_io_err(
+                "installing binary to",
+                &target_binary,
+                args.system,
+                rename_err,
+            ));
+        }
     }
 
     println!("      [+] Installed {}", target_binary.display());
@@ -238,24 +294,25 @@ fn audit_ffmpeg() -> Result<()> {
     Ok(())
 }
 
-/// Resolves source binary executable location.
+/// Resolves source binary executable location, preferring the installer's own directory
+/// over build directories and refusing untrusted CWD drop-ins or symlinks.
 fn find_source_binary() -> Result<PathBuf> {
     let binary_name = target_binary_name();
     let current_exe = env::current_exe().unwrap_or_default();
     let current_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    let candidates = [
-        current_dir.join(binary_name),
-        current_dir.join("target").join("release").join(binary_name),
-        current_dir.join("target").join("debug").join(binary_name),
-        current_exe
-            .parent()
-            .map(|p| p.join(binary_name))
-            .unwrap_or_default(),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(parent) = current_exe.parent() {
+        candidates.push(parent.join(binary_name));
+    }
+    candidates.push(current_dir.join("target").join("release").join(binary_name));
+    candidates.push(current_dir.join("target").join("debug").join(binary_name));
 
     for candidate in &candidates {
-        if candidate.exists() && candidate.is_file() && candidate != &current_exe {
+        if candidate != &current_exe
+            && let Ok(meta) = fs::symlink_metadata(candidate)
+            && meta.file_type().is_file()
+        {
             return Ok(candidate.clone());
         }
     }
@@ -299,12 +356,33 @@ fn resolve_target_dir(args: &InstallerArgs) -> Result<PathBuf> {
     }
 }
 
-/// Validates that an installation directory path contains no shell/PATH injection metacharacters.
+/// Validates that an installation directory path contains no shell/PATH injection metacharacters
+/// or parent-directory traversal segments.
 fn validate_safe_install_path_for_shell(target_str: &str) -> Result<()> {
     if target_str.is_empty()
         || target_str.chars().any(|c| {
-            c.is_control() || matches!(c, '\n' | '\r' | '\0' | '\'' | '"' | '`' | '$' | ';')
+            c.is_control()
+                || matches!(
+                    c,
+                    '\n' | '\r'
+                        | '\0'
+                        | '\''
+                        | '"'
+                        | '`'
+                        | '$'
+                        | ';'
+                        | '%'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                )
         })
+        || Path::new(target_str)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(anyhow!(
             "Refusing to write unsafe installation path '{}' into shell profile or PATH.",
@@ -362,7 +440,10 @@ fn configure_path(target_dir: &Path, _system: bool) -> Result<()> {
             let rc_files = [".bashrc", ".zshrc", ".zprofile", ".profile"];
             for rc in &rc_files {
                 let rc_path = PathBuf::from(&home).join(rc);
-                if rc_path.exists() {
+                if let Ok(meta) = fs::symlink_metadata(&rc_path)
+                    && meta.file_type().is_file()
+                    && meta.len() <= 1024 * 1024
+                {
                     let export_line = format!("\nexport PATH='{}':\"$PATH\"\n", target_str);
                     if let Ok(content) = fs::read_to_string(&rc_path)
                         && !content.contains(&target_str)
@@ -388,20 +469,24 @@ fn configure_system_services(args: &InstallerArgs) -> Result<()> {
 
         if service_src.exists() {
             let service_dst = Path::new(LINUX_SYSTEMD_SERVICE_PATH);
+            reject_if_symlink(service_dst)?;
             if fs::copy(service_src, service_dst).is_ok() {
                 println!(
                     "      [+] Installed systemd unit: {}",
                     service_dst.display()
                 );
-                let _ = Command::new("systemctl").arg("daemon-reload").status();
+                let _ = Command::new(resolve_linux_admin_tool("systemctl"))
+                    .arg("daemon-reload")
+                    .status();
             }
         }
 
         if rules_src.exists() {
             let rules_dst = Path::new(LINUX_UDEV_RULES_PATH);
+            reject_if_symlink(rules_dst)?;
             if fs::copy(rules_src, rules_dst).is_ok() {
                 println!("      [+] Installed udev rules: {}", rules_dst.display());
-                let _ = Command::new("udevadm")
+                let _ = Command::new(resolve_linux_admin_tool("udevadm"))
                     .args(["control", "--reload-rules"])
                     .status();
             }
@@ -433,11 +518,12 @@ fn run_uninstall(args: &InstallerArgs) -> Result<()> {
         let service_dst = Path::new(LINUX_SYSTEMD_SERVICE_PATH);
         let rules_dst = Path::new(LINUX_UDEV_RULES_PATH);
 
+        let systemctl = resolve_linux_admin_tool("systemctl");
         if service_dst.exists() {
-            let _ = Command::new("systemctl")
+            let _ = Command::new(&systemctl)
                 .args(["stop", "dvd-ripper.service"])
                 .status();
-            let _ = Command::new("systemctl")
+            let _ = Command::new(&systemctl)
                 .args(["disable", "dvd-ripper.service"])
                 .status();
             let _ = fs::remove_file(service_dst);
@@ -449,7 +535,7 @@ fn run_uninstall(args: &InstallerArgs) -> Result<()> {
             println!("[+] Removed udev rules.");
         }
 
-        let _ = Command::new("systemctl").arg("daemon-reload").status();
+        let _ = Command::new(&systemctl).arg("daemon-reload").status();
     }
 
     if target_dir.exists() && fs::read_dir(&target_dir).is_ok_and(|mut i| i.next().is_none()) {
@@ -525,15 +611,18 @@ fn create_shortcuts(target_exe: &Path) -> Result<()> {
             let app_dir = PathBuf::from(home).join(".local/share/applications");
             let _ = fs::create_dir_all(&app_dir);
             let desktop_file = app_dir.join("dvd-ripper.desktop");
+            reject_if_symlink(&desktop_file)?;
+            let exec_str = target_exe.to_string_lossy();
+            validate_safe_install_path_for_shell(&exec_str)?;
             let content = format!(
                 "[Desktop Entry]\n\
                  Name=DVD Ripper\n\
                  Comment=Fast, automated DVD & TV Series backup tool\n\
-                 Exec={}\n\
+                 Exec=\"{}\"\n\
                  Terminal=false\n\
                  Type=Application\n\
                  Categories=AudioVideo;Video;\n",
-                target_exe.display()
+                exec_str
             );
             if fs::write(&desktop_file, content).is_ok() {
                 println!(
@@ -650,5 +739,9 @@ mod tests {
         assert!(validate_safe_install_path_for_shell("/tmp/$(whoami)").is_err());
         assert!(validate_safe_install_path_for_shell("/tmp/bad\nexport FOO=1").is_err());
         assert!(validate_safe_install_path_for_shell(r"C:\bad;C:\hijack").is_err());
+        assert!(validate_safe_install_path_for_shell("/opt/dvd%u").is_err());
+        assert!(validate_safe_install_path_for_shell("/opt/a&b").is_err());
+        assert!(validate_safe_install_path_for_shell("/opt/a|b").is_err());
+        assert!(validate_safe_install_path_for_shell("/opt/../etc").is_err());
     }
 }

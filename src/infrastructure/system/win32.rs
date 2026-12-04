@@ -30,3 +30,27 @@ pub fn extract_windows_drive_letter(path: &str) -> char {
 pub fn format_raw_device_path(path: &str) -> String {
     format!(r"\\.\{}:", extract_windows_drive_letter(path))
 }
+
+/// Resolves a trusted Windows system binary inside `%SystemRoot%\System32` (avoiding PATH hijacking).
+#[cfg(target_os = "windows")]
+pub fn resolve_system32_tool(exe_name: &str) -> std::path::PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    if exe_name.eq_ignore_ascii_case("powershell.exe") {
+        let full = std::path::PathBuf::from(&sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if full.exists() {
+            return full;
+        }
+    }
+    let full = std::path::PathBuf::from(&sys_root)
+        .join("System32")
+        .join(exe_name);
+    if full.exists() {
+        full
+    } else {
+        std::path::PathBuf::from(exe_name)
+    }
+}

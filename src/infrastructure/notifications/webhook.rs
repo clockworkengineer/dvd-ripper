@@ -3,7 +3,9 @@
 use crate::domain::ports::notification::{NotificationEvent, Notifier};
 use crate::infrastructure::notifications::rich_webhooks::build_discord_rich_embed;
 #[cfg(feature = "http")]
-use crate::infrastructure::system::http::shared_no_redirect_http_client;
+use crate::infrastructure::system::http::{
+    SsrfPolicy, shared_no_redirect_http_client, validate_resolved_http_url,
+};
 use crate::infrastructure::system::http::{redact_url_for_log, validate_safe_http_url};
 use anyhow::{Result, anyhow};
 use std::fmt;
@@ -52,7 +54,8 @@ pub fn send_webhook_notification(
     }
     #[cfg(feature = "http")]
     {
-        // Use no-redirect client so secret headers never leak across cross-origin 30x redirects.
+        validate_resolved_http_url(safe_url, SsrfPolicy::AllowPrivateLan)?;
+        // Use no-redirect client so auth/signature headers never leak across cross-origin 30x redirects.
         let mut req = shared_no_redirect_http_client()
             .post(safe_url)
             .header("Content-Type", "application/json");
@@ -61,9 +64,11 @@ pub fn send_webhook_notification(
             && !secret.trim().is_empty()
         {
             let clean = secret.trim();
-            req = req
-                .header("Authorization", format!("Bearer {}", clean))
-                .header("X-Webhook-Secret", clean);
+            let sig = crate::infrastructure::storage::hash::hmac_sha256_hex(
+                clean.as_bytes(),
+                payload.as_bytes(),
+            );
+            req = req.header("X-Hub-Signature-256", format!("sha256={}", sig));
         }
 
         let resp = req.body(payload).send()?;
@@ -183,11 +188,18 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let url = format!("http://127.0.0.1:{}/webhook", port);
 
+        let captured_headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = std::sync::Arc::clone(&captured_headers);
         let handle = thread::spawn(move || {
             for _ in 0..5 {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
+                    let mut buf = [0u8; 2048];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        captured_clone
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    }
                     let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
                 }
@@ -224,6 +236,20 @@ mod tests {
         }
 
         let _ = handle.join();
+        let captured = captured_headers.lock().unwrap();
+        assert_eq!(captured.len(), 5);
+        for req_text in captured.iter() {
+            let lower = req_text.to_ascii_lowercase();
+            assert!(
+                lower.contains("x-hub-signature-256: sha256="),
+                "Expected HMAC-SHA256 signature header, got: {}",
+                req_text
+            );
+            assert!(
+                !req_text.contains("secret123"),
+                "Plaintext webhook secret must not be transmitted verbatim"
+            );
+        }
         let cloned = notifier.clone();
         assert_eq!(format!("{:?}", notifier), format!("{:?}", cloned));
     }

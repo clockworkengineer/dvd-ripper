@@ -10,8 +10,8 @@ The multi-stage [`Dockerfile`](../Dockerfile) builds a stripped headless binary 
 
 | Stage | Base Image | Purpose |
 | :--- | :--- | :--- |
-| **1. Builder** | `rust:1.85-bookworm` | Compiles `dvd-ripper` (Rust Edition 2024) with `cargo build --release --no-default-features --bin dvd-ripper` and dependency layer caching. |
-| **2. Runtime** | `debian:bookworm-slim` | Installs `ffmpeg`, `libdvd-pkg`, `ca-certificates`, `udev`, `procps`, and `curl`, copies `/usr/local/bin/dvd-ripper`, exposes port **`8080`**, declares `/output` and `/config` volumes, and runs with OCI license `MIT OR Apache-2.0`. |
+| **1. Builder** | `rust:1.88-bookworm` | Compiles `dvd-ripper` (MSRV 1.88, Rust Edition 2024) with `cargo build --release --no-default-features --features cli --bin dvd-ripper` and dependency layer caching. |
+| **2. Runtime** | `debian:bookworm-slim` | Installs `ffmpeg`, `libdvd-pkg`, `ca-certificates`, `udev`, and `curl`, copies `/usr/local/bin/dvd-ripper`, runs as unprivileged `dvdripper` (UID 1000, `cdrom` group), exposes port **`8080`**, defines a `/api/health` `HEALTHCHECK`, declares `/output` and `/config` volumes, and runs with OCI license `MIT OR Apache-2.0`. |
 
 - **Entrypoint & Default Command**:
   ```dockerfile
@@ -67,9 +67,18 @@ services:
     image: dvd-ripper:latest
     container_name: dvd-ripper
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 2g
     ports:
-      # Web Dashboard (/), REST API (/api/*), RapiDoc (/docs), Prometheus (/metrics)
-      - "8080:8080"
+      # Bind to host loopback by default; place behind a TLS reverse proxy for LAN access
+      - "127.0.0.1:8080:8080"
     devices:
       # Pass through primary optical drive
       - /dev/sr0:/dev/sr0

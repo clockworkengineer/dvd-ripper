@@ -30,6 +30,9 @@ pub struct DiscProbeResult {
     pub tv_episodes: Vec<TvEpisodeInfo>,
 }
 
+/// Maximum number of disc probe results retained in [`SessionDiscCache`].
+pub const MAX_SESSION_CACHE_ENTRIES: usize = 128;
+
 /// Thread-safe in-memory cache for probed disc inspection results within an active session.
 #[derive(Debug, Default, Clone)]
 pub struct SessionDiscCache {
@@ -49,9 +52,16 @@ impl SessionDiscCache {
         self.cache.lock_recovered().get(fingerprint).cloned()
     }
 
-    /// Stores a probe result in the session cache.
+    /// Stores a probe result in the session cache, evicting an existing entry if full.
     pub fn insert(&self, fingerprint: String, result: DiscProbeResult) {
-        self.cache.lock_recovered().insert(fingerprint, result);
+        let mut map = self.cache.lock_recovered();
+        if !map.contains_key(&fingerprint)
+            && map.len() >= MAX_SESSION_CACHE_ENTRIES
+            && let Some(evict_key) = map.keys().next().cloned()
+        {
+            map.remove(&evict_key);
+        }
+        map.insert(fingerprint, result);
     }
 
     /// Clears all entries from the session cache.

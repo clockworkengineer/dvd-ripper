@@ -14,29 +14,104 @@ fn spawn_and_reap(mut cmd: std::process::Command) {
     }
 }
 
+/// Checks whether `path` is a safe local document, configuration, log, or media file
+/// to pass to an OS default application opener (`ShellExecuteW`, `open`, or `xdg-open`).
+///
+/// Rejects empty strings, control/NUL characters, URI schemes (e.g. `http://`, `ms-msdt:`),
+/// symbolic links, and executable/script file extensions.
+#[must_use]
+pub fn is_safe_openable_file_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("ms-")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("shell:")
+        || lower.starts_with("file:")
+    {
+        return false;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return false;
+    }
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    matches!(
+        ext.as_str(),
+        "log"
+            | "txt"
+            | "toml"
+            | "json"
+            | "nfo"
+            | "srt"
+            | "vtt"
+            | "mkv"
+            | "mp4"
+            | "m4v"
+            | "avi"
+            | "iso"
+            | "img"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "sha256"
+            | "md"
+            | "csv"
+            | "xml"
+            | "yml"
+            | "yaml"
+    )
+}
+
 /// Opens a directory path in the operating system's native file explorer.
 pub fn open_folder_in_explorer(path: &Path) {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+        || trimmed.contains("://")
+        || !path.is_dir()
+    {
+        return;
+    }
+
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = std::process::Command::new("explorer");
+        let mut cmd = std::process::Command::new(
+            crate::infrastructure::system::win32::resolve_system32_tool("explorer.exe"),
+        );
         cmd.arg(path);
         spawn_and_reap(cmd);
     }
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");
-        cmd.arg(path);
+        cmd.arg("--").arg(path);
         spawn_and_reap(cmd);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(path);
+        cmd.arg(crate::infrastructure::system::process::sanitize_cli_path_arg(trimmed));
         spawn_and_reap(cmd);
     }
 }
 
-/// Opens a file in the operating system's default registered application (creating it if missing).
+/// Opens a safe document, log, config, or media file in the operating system's default
+/// registered application (creating it if missing). Refuses executables, scripts, URIs, and symlinks.
 pub fn open_file_in_default_app(path: &Path) {
     let target_path = if path.is_relative() {
         std::env::current_dir()
@@ -45,6 +120,10 @@ pub fn open_file_in_default_app(path: &Path) {
     } else {
         path.to_path_buf()
     };
+
+    if !is_safe_openable_file_path(&target_path) {
+        return;
+    }
 
     if !target_path.exists() {
         let _ = ensure_parent_dir(&target_path);
@@ -57,6 +136,7 @@ pub fn open_file_in_default_app(path: &Path) {
         let wide_op = crate::infrastructure::system::win32::to_wide_null("open");
 
         #[link(name = "shell32")]
+        // SAFETY: Standard Win32 `ShellExecuteW` signature from `shell32.dll`.
         unsafe extern "system" {
             fn ShellExecuteW(
                 hwnd: *mut std::ffi::c_void,
@@ -68,6 +148,8 @@ pub fn open_file_in_default_app(path: &Path) {
             ) -> isize;
         }
 
+        // SAFETY: `wide_op` and `wide_path` are valid NUL-terminated UTF-16 vectors for the
+        // duration of `ShellExecuteW`, and `target_path` has been validated by `is_safe_openable_file_path`.
         let ret = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
@@ -80,7 +162,9 @@ pub fn open_file_in_default_app(path: &Path) {
         };
 
         if ret <= 32 {
-            let mut cmd = std::process::Command::new("notepad");
+            let mut cmd = std::process::Command::new(
+                crate::infrastructure::system::win32::resolve_system32_tool("notepad.exe"),
+            );
             cmd.arg(&target_path);
             spawn_and_reap(cmd);
         }
@@ -88,13 +172,16 @@ pub fn open_file_in_default_app(path: &Path) {
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");
-        cmd.arg(&target_path);
+        cmd.arg("--").arg(&target_path);
         spawn_and_reap(cmd);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let safe_arg = crate::infrastructure::system::process::sanitize_cli_path_arg(
+            &target_path.to_string_lossy(),
+        );
         let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(&target_path);
+        cmd.arg(safe_arg);
         spawn_and_reap(cmd);
     }
 }
@@ -170,5 +257,25 @@ mod tests {
         let service = NativeFileDialogService::new();
         let cloned = service.clone();
         assert_eq!(format!("{:?}", service), format!("{:?}", cloned));
+    }
+
+    #[test]
+    fn test_is_safe_openable_file_path_blocks_executables_and_uris() {
+        assert!(is_safe_openable_file_path(Path::new("rip.log")));
+        assert!(is_safe_openable_file_path(Path::new("config.toml")));
+        assert!(is_safe_openable_file_path(Path::new("Movie (2024).mkv")));
+        assert!(is_safe_openable_file_path(Path::new("movie.nfo")));
+
+        assert!(!is_safe_openable_file_path(Path::new("payload.exe")));
+        assert!(!is_safe_openable_file_path(Path::new("script.bat")));
+        assert!(!is_safe_openable_file_path(Path::new("evil.ps1")));
+        assert!(!is_safe_openable_file_path(Path::new("shortcut.lnk")));
+        assert!(!is_safe_openable_file_path(Path::new("run.sh")));
+        assert!(!is_safe_openable_file_path(Path::new(
+            "http://evil.example/a.log"
+        )));
+        assert!(!is_safe_openable_file_path(Path::new("ms-msdt:/id")));
+        assert!(!is_safe_openable_file_path(Path::new("no_extension")));
+        assert!(!is_safe_openable_file_path(Path::new("bad\nfile.log")));
     }
 }

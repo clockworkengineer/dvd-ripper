@@ -54,7 +54,11 @@ pub fn calculate_target_video_bitrate_kbps(
     duration_secs: f64,
     audio_bitrate_kbps: u32,
 ) -> u32 {
-    let eff_dur = duration_secs.max(60.0);
+    let eff_dur = if duration_secs.is_finite() {
+        duration_secs.max(60.0)
+    } else {
+        5400.0
+    };
     let usable_kbits = (target_size_mb as f64) * 8192.0 * 0.985;
     let total_kbps = (usable_kbits / eff_dur).round() as i64;
     (total_kbps - (audio_bitrate_kbps as i64)).clamp(300, 15_000) as u32
@@ -400,7 +404,9 @@ impl<'a> FfmpegCommandBuilder<'a> {
             cmd.arg(in_arg);
         }
 
-        cmd.arg("-i").arg(self.dvd_path).args(["-map", "0:v"]);
+        let safe_input =
+            crate::infrastructure::system::sanitize_cli_path_arg(&self.dvd_path.to_string_lossy());
+        cmd.arg("-i").arg(&safe_input).args(["-map", "0:v"]);
         if args.chapters {
             cmd.args(["-map_chapters", "0"]);
         }

@@ -25,11 +25,20 @@ pub struct VmgTitleEntry {
     pub vts_ttn: u8,
 }
 
+/// Maximum allowed size of a single DVD-Video `.IFO`/`.BUP` binary table (4 MiB).
+pub const MAX_IFO_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Decodes a 3-byte DVD-Video BCD playback duration `(hours, minutes, seconds)` into seconds.
+/// Invalid non-BCD nibbles (`> 9`) are clamped to `9` to defend against malformed disc tables.
 pub fn decode_bcd_duration_secs(h_bcd: u8, m_bcd: u8, s_bcd: u8) -> f64 {
-    let h = (((h_bcd >> 4) * 10) + (h_bcd & 0x0F)) as f64;
-    let m = (((m_bcd >> 4) * 10) + (m_bcd & 0x0F)) as f64;
-    let s = (((s_bcd >> 4) * 10) + (s_bcd & 0x0F)) as f64;
+    let decode_bcd = |b: u8| -> u32 {
+        let hi = ((b >> 4) & 0x0F).min(9) as u32;
+        let lo = (b & 0x0F).min(9) as u32;
+        hi * 10 + lo
+    };
+    let h = decode_bcd(h_bcd) as f64;
+    let m = decode_bcd(m_bcd).min(59) as f64;
+    let s = decode_bcd(s_bcd).min(59) as f64;
     h * 3600.0 + m * 60.0 + s
 }
 
@@ -216,7 +225,8 @@ pub fn find_dvd_table_data(dvd_path: &Path, base_name: &str) -> Option<(PathBuf,
     for dir in &subdirs {
         for name in &file_variants {
             let p = dir.join(name);
-            if let Ok(data) = std::fs::read(&p)
+            if let Ok(data) =
+                crate::infrastructure::storage::fs_util::read_file_capped(&p, MAX_IFO_FILE_BYTES)
                 && data.len() >= 0xC8
             {
                 return Some((p, data));

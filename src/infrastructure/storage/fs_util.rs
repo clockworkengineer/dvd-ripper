@@ -200,27 +200,73 @@ pub fn atomic_write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std:
     atomic_write_file_inner(path, content.as_ref(), true)
 }
 
-/// Loads and deserializes a JSON file from disk into a typed data structure.
+/// Maximum size of local JSON state files read into memory (16 MiB).
+pub const MAX_LOCAL_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of local configuration files read into memory (1 MiB).
+pub const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
+
+/// Reads a regular file into memory while enforcing a hard `max_bytes` cap to prevent OOM
+/// from oversized files or special files (FIFOs, device nodes).
+pub fn read_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path)
+        .map_err(|e| anyhow!("Failed to stat '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(anyhow!(
+            "Refusing to read non-regular file '{}'",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(anyhow!(
+            "File '{}' ({} bytes) exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow!("Failed to open '{}': {}", path.display(), e))?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(anyhow!(
+            "File '{}' exceeded maximum allowed size ({} bytes) during read",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reads a regular UTF-8 text file into memory while enforcing a hard `max_bytes` cap.
+pub fn read_to_string_capped(path: &Path, max_bytes: usize) -> Result<String> {
+    let bytes = read_file_capped(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|e| anyhow!("File '{}' is not valid UTF-8: {}", path.display(), e))
+}
+
+/// Loads and deserializes a JSON file from disk into a typed data structure (size-capped).
 pub fn load_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     if !path.exists() {
         return None;
     }
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = read_to_string_capped(path, MAX_LOCAL_JSON_BYTES).ok()?;
     serde_json::from_str(&content).ok()
 }
 
 /// Loads and deserializes a JSON file, distinguishing a missing file (`Ok(None)`) from
-/// I/O or JSON syntax corruption (`Err`).
+/// I/O, size-cap, or JSON syntax corruption (`Err`).
 pub fn load_json_file_strict<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            let parsed = serde_json::from_str(&content)
-                .map_err(|e| anyhow!("Corrupt JSON file '{}': {}", path.display(), e))?;
-            Ok(Some(parsed))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow!("Failed to read '{}': {}", path.display(), e)),
+    if !path.exists() {
+        return Ok(None);
     }
+    let content = read_to_string_capped(path, MAX_LOCAL_JSON_BYTES)?;
+    let parsed = serde_json::from_str(&content)
+        .map_err(|e| anyhow!("Corrupt JSON file '{}': {}", path.display(), e))?;
+    Ok(Some(parsed))
 }
 
 /// Serializes a typed data structure to pretty JSON and writes atomically to disk.
@@ -231,12 +277,25 @@ pub fn save_json_file<T: serde::Serialize>(path: &Path, data: &T) -> Result<()> 
 }
 
 /// Appends raw text content to a file, creating parent directories and the file if needed.
+/// Refuses to follow symbolic links at `path` to prevent symlink overwrite attacks.
 pub fn append_file_content(path: &Path, content: &str) -> Result<()> {
     ensure_parent_dir(path)?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(anyhow!(
+            "Refusing to append to symbolic link '{}'",
+            path.display()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
     file.write_all(content.as_bytes())?;
     Ok(())
 }
@@ -520,5 +579,16 @@ mod tests {
             h.join().unwrap();
         }
         assert!(dir.file("out_7.json").exists());
+    }
+
+    #[test]
+    fn test_read_file_capped_enforces_size_limit_and_regular_file() {
+        let dir = TestTempDir::new("capped_read");
+        let file = dir.file("sample.bin");
+        std::fs::write(&file, vec![b'x'; 256]).unwrap();
+
+        assert_eq!(read_file_capped(&file, 256).unwrap().len(), 256);
+        assert!(read_file_capped(&file, 128).is_err());
+        assert!(read_file_capped(dir.path(), 1024).is_err());
     }
 }

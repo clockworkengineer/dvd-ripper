@@ -4,12 +4,31 @@ After=network.target local-fs.target
 
 [Service]
 Type=simple
-User=root
+User=dvd-ripper
+Group=dvd-ripper
+SupplementaryGroups=cdrom
+StateDirectory=dvd-ripper
 ExecStart=/usr/local/bin/dvd-ripper --daemon /dev/sr0 --out-dir /media/storage
 Restart=always
 RestartSec=5
-ProtectSystem=full
-ProtectHome=no
+
+# Sandboxing & least-privilege hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/media/storage /var/lib/dvd-ripper
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

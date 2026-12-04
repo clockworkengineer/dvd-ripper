@@ -115,15 +115,16 @@ impl IvtcDetector {
         source: &Path,
         sample_duration_secs: u32,
     ) -> Result<(VideoCadence, TelecineFilterRecommendation)> {
+        let safe_src = crate::infrastructure::system::validate_local_media_input_path(source)?;
         let mut cmd = Command::new(&self.ffmpeg_bin);
         cmd.arg("-hide_banner")
             .arg("-nostats")
             .arg("-ss")
             .arg("30") // Skip intro / FBI warnings
             .arg("-t")
-            .arg(sample_duration_secs.to_string())
+            .arg(sample_duration_secs.min(120).to_string())
             .arg("-i")
-            .arg(source)
+            .arg(&safe_src)
             .arg("-vf")
             .arg("idet")
             .arg("-an")
@@ -134,7 +135,12 @@ impl IvtcDetector {
 
         crate::infrastructure::system::configure_silent_command(&mut cmd);
 
-        let output = cmd.output()?;
+        let timeout = std::time::Duration::from_secs(u64::from(sample_duration_secs.min(120)) + 30);
+        let output = crate::infrastructure::system::run_command_with_timeout(
+            cmd,
+            timeout,
+            crate::infrastructure::system::DEFAULT_MAX_CMD_OUTPUT_BYTES,
+        )?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let metrics = parse_idet_output(&stderr, 29.97);
         let cadence = CadenceAnalyzer::classify(&metrics);

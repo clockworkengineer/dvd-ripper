@@ -3,7 +3,8 @@ use crate::infrastructure::system::process::configure_silent_command;
 use anyhow::Result;
 use std::path::Path;
 
-/// Executes an external post-processing script hook upon rip completion with media env vars.
+/// Executes an external post-processing script hook upon rip completion with media env vars,
+/// bounded execution timeout (300s), and path safety validation.
 pub fn run_post_processing_hook(
     script_path: &str,
     output_path: &Path,
@@ -11,29 +12,50 @@ pub fn run_post_processing_hook(
     media_type: &str,
     year: Option<u32>,
 ) -> Result<()> {
-    if script_path.trim().is_empty() {
+    let trimmed = script_path.trim();
+    if trimmed.is_empty() {
         return Ok(());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\0')
+        || Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(anyhow::anyhow!(
+            "Refusing to execute unsafe post-processing script path"
+        ));
+    }
+    let script_file = Path::new(trimmed);
+    if !script_file.is_file() {
+        return Err(anyhow::anyhow!(
+            "Post-processing script '{}' does not exist or is not a regular file",
+            trimmed
+        ));
     }
 
     println!(
         "[Post-Script Hook] Invoking external script '{}'...",
-        script_path
+        trimmed
     );
 
     let year_str = year.map(|y| y.to_string()).unwrap_or_default();
-    let mut cmd = std::process::Command::new(script_path);
+    let mut cmd = std::process::Command::new(script_file);
     configure_silent_command(&mut cmd);
     cmd.env("DVD_OUTPUT_PATH", output_path.to_string_lossy().to_string())
         .env("DVD_TITLE", title)
         .env("DVD_MEDIA_TYPE", media_type)
         .env("DVD_YEAR", year_str);
 
-    let status = cmd.status()?;
-    if !status.success() {
+    let out = crate::infrastructure::system::run_command_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(300),
+        256 * 1024,
+    )?;
+    if !out.status.success() {
         return Err(anyhow::anyhow!(
             "Post-processing script '{}' exited with code: {:?}",
-            script_path,
-            status.code()
+            trimmed,
+            out.status.code()
         ));
     }
 

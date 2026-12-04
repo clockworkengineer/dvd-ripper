@@ -95,8 +95,7 @@ impl RipTvBatchRequest {
             .start_episode(start_episode)
             .episodes(episodes)
             .min_free_gb(min_free_gb)
-            .build()
-            .expect("RipTvBatchRequestBuilder::build is infallible")
+            .build_inner()
     }
 
     /// Resolves the concrete season output directory for this batch request:
@@ -219,9 +218,8 @@ impl RipTvBatchRequestBuilder {
         self
     }
 
-    /// Finalizes and returns the configured [`RipTvBatchRequest`].
-    pub fn build(self) -> Result<RipTvBatchRequest> {
-        Ok(RipTvBatchRequest {
+    fn build_inner(self) -> RipTvBatchRequest {
+        RipTvBatchRequest {
             source_dvd: self.source_dvd,
             series_title: self.series_title,
             season_number: self.season_number,
@@ -235,7 +233,12 @@ impl RipTvBatchRequestBuilder {
             lookup_episode_titles: self.lookup_episode_titles,
             track_boxset: self.track_boxset,
             tv_dir: self.tv_dir,
-        })
+        }
+    }
+
+    /// Finalizes and returns the configured [`RipTvBatchRequest`].
+    pub fn build(self) -> Result<RipTvBatchRequest> {
+        Ok(self.build_inner())
     }
 }
 

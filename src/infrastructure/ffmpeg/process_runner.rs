@@ -242,7 +242,7 @@ pub fn stream_ffmpeg_command_with_progress(
                             }
                             line_bytes.clear();
                         }
-                    } else {
+                    } else if line_bytes.len() < 64 * 1024 {
                         line_bytes.push(b);
                     }
                 }
@@ -578,7 +578,7 @@ pub fn run_ffmpeg_process(
                             std::io::stdout().flush().ok();
                         }
                     }
-                } else {
+                } else if line_bytes.len() < 64 * 1024 {
                     line_bytes.push(b);
                 }
             }

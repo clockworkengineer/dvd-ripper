@@ -658,14 +658,17 @@ impl AppContainerBuilder {
             )
         });
 
-        let needs_default_prober = self.thumbnail_extractor.is_none()
-            || self.stream_prober.is_none()
-            || self.video_analyzer.is_none();
-        let default_prober = needs_default_prober.then(|| {
-            Arc::new(crate::infrastructure::ffmpeg::FfmpegMediaProber::new(
-                ffmpeg_bin,
-            ))
-        });
+        let mut default_prober: Option<Arc<crate::infrastructure::ffmpeg::FfmpegMediaProber>> =
+            None;
+        let mut get_default_prober = || {
+            default_prober
+                .get_or_insert_with(|| {
+                    Arc::new(crate::infrastructure::ffmpeg::FfmpegMediaProber::new(
+                        ffmpeg_bin,
+                    ))
+                })
+                .clone()
+        };
 
         AppContainer {
             transcoder: self.transcoder.unwrap_or_else(|| {
@@ -701,13 +704,9 @@ impl AppContainerBuilder {
             }),
             thumbnail_extractor: self
                 .thumbnail_extractor
-                .unwrap_or_else(|| default_prober.clone().expect("default_prober initialized")),
-            stream_prober: self
-                .stream_prober
-                .unwrap_or_else(|| default_prober.clone().expect("default_prober initialized")),
-            video_analyzer: self
-                .video_analyzer
-                .unwrap_or_else(|| default_prober.expect("default_prober initialized")),
+                .unwrap_or_else(|| get_default_prober()),
+            stream_prober: self.stream_prober.unwrap_or_else(|| get_default_prober()),
+            video_analyzer: self.video_analyzer.unwrap_or_else(|| get_default_prober()),
             iso_archiver: self.iso_archiver.unwrap_or_else(|| {
                 Arc::new(crate::infrastructure::optical::SystemIsoArchiver::new())
             }),

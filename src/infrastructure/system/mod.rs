@@ -18,5 +18,8 @@ pub use http::{
     shared_no_redirect_http_client,
 };
 pub use media_monitor::{MediaArrivalEvent, MediaArrivalMonitor, PollingMediaMonitor};
-pub use process::{command_exists, configure_silent_command, sanitize_cli_path_arg};
+pub use process::{
+    BoundedCommandOutput, DEFAULT_MAX_CMD_OUTPUT_BYTES, command_exists, configure_silent_command,
+    run_command_with_timeout, sanitize_cli_path_arg, validate_local_media_input_path,
+};
 pub use sync::{MutexExt, RwLockExt, lock_or_recover};

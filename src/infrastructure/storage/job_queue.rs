@@ -7,6 +7,9 @@ use crate::infrastructure::storage::fs_util::{get_app_file_path, load_json_file,
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Maximum number of queued/historical jobs retained in the persistent job queue.
+pub const MAX_QUEUE_JOBS: usize = 500;
+
 static JOB_QUEUE: OnceLock<Arc<Mutex<Vec<JobItem>>>> = OnceLock::new();
 
 /// Formats a human-readable job queue status summary.
@@ -80,6 +83,19 @@ fn push_job_in(
         season,
         episode,
     };
+    while queue.len() >= MAX_QUEUE_JOBS {
+        if let Some(done_idx) = queue.iter().position(|j| {
+            let s = j.status.to_ascii_lowercase();
+            s.contains("complete")
+                || s.contains("cancel")
+                || s.contains("fail")
+                || s.contains("error")
+        }) {
+            queue.remove(done_idx);
+        } else {
+            queue.remove(0);
+        }
+    }
     queue.push(item);
     id
 }

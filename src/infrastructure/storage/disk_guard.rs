@@ -43,6 +43,8 @@ pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
     let mut total_number_of_bytes: u64 = 0;
     let mut total_number_of_free_bytes: u64 = 0;
 
+    // SAFETY: `path_wide` is a NUL-terminated UTF-16 buffer valid for the duration of the call,
+    // and all output pointers reference properly aligned stack-allocated `u64` variables.
     let res = unsafe {
         GetDiskFreeSpaceExW(
             windows::core::PCWSTR(path_wide.as_ptr()),
@@ -53,22 +55,11 @@ pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
     };
 
     if let Err(primary_err) = res {
-        let fallback_res = unsafe {
-            GetDiskFreeSpaceExW(
-                windows::core::PCWSTR::null(),
-                Some(&mut free_bytes_available),
-                Some(&mut total_number_of_bytes),
-                Some(&mut total_number_of_free_bytes),
-            )
-        };
-        if let Err(fallback_err) = fallback_res {
-            return Err(anyhow!(
-                "Failed to query free disk space for '{}': {} (fallback: {})",
-                dir_path.display(),
-                primary_err,
-                fallback_err
-            ));
-        }
+        return Err(anyhow!(
+            "Failed to query free disk space for '{}': {}",
+            dir_path.display(),
+            primary_err
+        ));
     }
 
     Ok(free_bytes_available)
@@ -89,7 +80,9 @@ pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
     let c_path = CString::new(effective.as_os_str().as_bytes())
         .map_err(|_| anyhow!("Path '{}' contains interior NUL byte", effective.display()))?;
 
+    // SAFETY: `libc::statvfs` is a plain-old-data C struct whose all-zero representation is valid.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `&mut stat` is a valid writable struct.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
     if rc != 0 {
         return Err(anyhow!(

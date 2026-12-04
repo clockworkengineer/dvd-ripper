@@ -1,4 +1,4 @@
-﻿//! Embedded Web UI dashboard HTML and self-contained OpenAPI documentation viewer.
+//! Embedded Web UI dashboard HTML and self-contained OpenAPI documentation viewer.
 
 pub(crate) const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">

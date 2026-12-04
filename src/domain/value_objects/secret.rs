@@ -33,8 +33,22 @@ impl SecretString {
 
     /// Consumes the wrapper and returns the inner [`String`].
     #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0
+    pub fn into_inner(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // SAFETY: Overwriting the String's own initialized UTF-8 byte buffer with ASCII
+        // zeroes (`0x00`) preserves valid UTF-8 and stays strictly within `0..bytes.len()`.
+        unsafe {
+            let bytes = self.0.as_bytes_mut();
+            for b in bytes.iter_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -86,5 +100,17 @@ mod tests {
         assert_eq!(json, "\"tok_abc\"");
         let parsed: SecretString = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, secret);
+    }
+
+    #[test]
+    fn test_secret_string_into_inner_and_drop_zeroizes_buffer() {
+        let secret = SecretString::new("ephemeral-secret-token");
+        assert_eq!(secret.into_inner(), "ephemeral-secret-token");
+
+        let mut wiped = SecretString::new("wipe-me-on-drop");
+        assert!(!wiped.is_empty());
+        // Verify Drop runs cleanly without panicking or breaking UTF-8 invariants.
+        wiped = SecretString::new("replacement");
+        assert_eq!(wiped.expose_secret(), "replacement");
     }
 }

@@ -2,7 +2,9 @@
 
 use crate::domain::ports::notification::{NotificationEvent, Notifier};
 #[cfg(feature = "http")]
-use crate::infrastructure::system::http::shared_no_redirect_http_client;
+use crate::infrastructure::system::http::{
+    SsrfPolicy, shared_no_redirect_http_client, validate_resolved_http_url,
+};
 use crate::infrastructure::system::http::{redact_url_for_log, validate_safe_http_url};
 use anyhow::{Result, anyhow};
 use std::fmt;
@@ -48,6 +50,7 @@ fn send_media_server_refresh_post(
     }
     #[cfg(feature = "http")]
     {
+        validate_resolved_http_url(safe_endpoint, SsrfPolicy::AllowPrivateLan)?;
         let client = shared_no_redirect_http_client();
         let mut last_err = String::new();
         for attempt in 1..=3 {

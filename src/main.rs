@@ -34,6 +34,8 @@ fn main() -> Result<()> {
 
     // Attach to parent console if running from terminal in CLI mode on Windows
     #[cfg(target_os = "windows")]
+    // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS = 0xFFFFFFFF)` is a standard Win32 FFI call
+    // with no pointer arguments; failure is safely ignored when launched without a parent console.
     unsafe {
         unsafe extern "system" {
             fn AttachConsole(dwProcessId: u32) -> i32;

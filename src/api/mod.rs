@@ -658,33 +658,133 @@ pub fn validate_api_key_header_with_store(
         .is_some_and(|provided| constant_time_eq(&provided, &expected_key))
 }
 
+const MAX_BATCH_QUEUE_ITEMS: usize = 64;
+const MAX_API_FIELD_LEN: usize = 256;
+const MAX_CONCURRENT_SSE_CLIENTS: usize = 8;
+const MAX_CONCURRENT_THUMBNAILS: usize = 2;
+const MAX_CONCURRENT_BENCHMARKS: usize = 1;
+const AUTH_RATE_LIMIT_MAX_FAILURES: u32 = 10;
+const AUTH_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+const AUTH_RATE_LIMIT_MAX_BUCKETS: usize = 1024;
+
+static ACTIVE_SSE_CLIENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_THUMBNAILS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_BENCHMARKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard for static atomic concurrency counters.
+struct StaticSlotGuard(&'static std::sync::atomic::AtomicUsize);
+
+impl StaticSlotGuard {
+    fn try_acquire(counter: &'static std::sync::atomic::AtomicUsize, max: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for StaticSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Bounded per-IP fixed-window failure tracker mitigating online API key brute-forcing.
+struct AuthRateLimiter {
+    buckets: Mutex<HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
+}
+
+impl AuthRateLimiter {
+    fn global() -> &'static Self {
+        static LIMITER: OnceLock<AuthRateLimiter> = OnceLock::new();
+        LIMITER.get_or_init(|| Self {
+            buckets: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn is_limited(&self, ip: std::net::IpAddr) -> bool {
+        let mut map = self.buckets.lock_recovered();
+        if let Some((count, window_start)) = map.get(&ip) {
+            if window_start.elapsed().as_secs() >= AUTH_RATE_LIMIT_WINDOW_SECS {
+                map.remove(&ip);
+                return false;
+            }
+            return *count >= AUTH_RATE_LIMIT_MAX_FAILURES;
+        }
+        false
+    }
+
+    fn record_failure(&self, ip: std::net::IpAddr) {
+        let mut map = self.buckets.lock_recovered();
+        let now = std::time::Instant::now();
+        if map.len() >= AUTH_RATE_LIMIT_MAX_BUCKETS && !map.contains_key(&ip) {
+            map.retain(|_, (_, ts)| ts.elapsed().as_secs() < AUTH_RATE_LIMIT_WINDOW_SECS);
+            if map.len() >= AUTH_RATE_LIMIT_MAX_BUCKETS {
+                map.clear();
+            }
+        }
+        let entry = map.entry(ip).or_insert((0, now));
+        if entry.1.elapsed().as_secs() >= AUTH_RATE_LIMIT_WINDOW_SECS {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+}
+
 fn is_safe_api_drive_arg(drive: &str) -> bool {
     let trimmed = drive.trim();
     !trimmed.is_empty()
+        && trimmed.len() <= MAX_API_FIELD_LEN
         && !trimmed.starts_with('-')
         && !trimmed.contains("..")
         && !trimmed.contains('\0')
         && !trimmed.chars().any(|c| c.is_control())
 }
 
+fn extract_origin_host(raw: &str) -> &str {
+    let no_scheme = raw
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| raw.trim().strip_prefix("https://"))
+        .unwrap_or(raw.trim());
+    no_scheme.split('/').next().unwrap_or("")
+}
+
 fn is_csrf_blocked(headers: &[String], method: &str) -> bool {
     if method != "POST" {
         return false;
     }
-    if extract_header_value(headers, "authorization").is_some() {
+    if let Some(fetch_site) = extract_header_value(headers, "sec-fetch-site")
+        && fetch_site.eq_ignore_ascii_case("cross-site")
+    {
+        return true;
+    }
+    if extract_header_value(headers, "authorization").is_some()
+        || extract_header_value(headers, "x-api-key").is_some()
+    {
         return false;
     }
-    let Some(origin) = extract_header_value(headers, "origin") else {
+    let origin_or_referer = extract_header_value(headers, "origin")
+        .or_else(|| extract_header_value(headers, "referer"));
+    let Some(source) = origin_or_referer else {
         return false;
     };
     let Some(host) = extract_header_value(headers, "host") else {
         return true;
     };
-    let origin_host = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .unwrap_or(origin)
-        .trim_end_matches('/');
+    let origin_host = extract_origin_host(source);
     !origin_host.eq_ignore_ascii_case(host.trim())
 }
 
@@ -694,8 +794,12 @@ pub const MAX_REQUEST_BODY_SIZE: usize = 1024 * 1024;
 /// Maximum allowable HTTP request header size (64 KB) to protect against header inflation attacks.
 pub const MAX_HEADER_SIZE: usize = 64 * 1024;
 
+/// Maximum wall-clock duration allowed to receive a complete HTTP request (Slowloris defense).
+const MAX_REQUEST_READ_DURATION: Duration = Duration::from_secs(10);
+
 /// Result of safely reading an HTTP request from a stream with DoS safeguards.
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SafeHttpReadResult {
     /// Successfully read complete request bytes.
     Ok(Vec<u8>),
@@ -705,6 +809,10 @@ pub enum SafeHttpReadResult {
     HeadersTooLarge,
     /// Request body exceeded MAX_REQUEST_BODY_SIZE.
     PayloadTooLarge,
+    /// Request used unsupported `Transfer-Encoding` (e.g. `chunked`).
+    UnsupportedTransferEncoding,
+    /// Overall request read deadline expired (Slowloris timeout).
+    Timeout,
     /// Malformed request or I/O error.
     Malformed(String),
 }
@@ -718,14 +826,56 @@ pub fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
         .ok()
 }
 
-/// Safely reads an HTTP request from a stream enforcing header and body limits.
+fn validate_framing_headers(header_bytes: &[u8]) -> Result<Option<usize>, SafeHttpReadResult> {
+    let Ok(s) = std::str::from_utf8(header_bytes) else {
+        return Err(SafeHttpReadResult::Malformed(
+            "Non-UTF-8 HTTP headers".to_string(),
+        ));
+    };
+    if header_bytes.contains(&0) {
+        return Err(SafeHttpReadResult::Malformed(
+            "NUL byte in HTTP headers".to_string(),
+        ));
+    }
+    let mut cl_values: Vec<usize> = Vec::new();
+    for (idx, line) in s.lines().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(SafeHttpReadResult::UnsupportedTransferEncoding);
+            }
+            if key.eq_ignore_ascii_case("content-length") {
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    SafeHttpReadResult::Malformed("Invalid Content-Length header".to_string())
+                })?;
+                cl_values.push(parsed);
+            }
+        }
+    }
+    if cl_values.len() > 1 {
+        return Err(SafeHttpReadResult::Malformed(
+            "Duplicate Content-Length headers are not permitted".to_string(),
+        ));
+    }
+    Ok(cl_values.into_iter().next())
+}
+
+/// Safely reads an HTTP request from a stream enforcing header, body, framing, and Slowloris limits.
 pub fn read_http_request_safely<R: Read>(mut reader: R) -> SafeHttpReadResult {
+    let deadline = std::time::Instant::now() + MAX_REQUEST_READ_DURATION;
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
 
     // 1. Read until end of headers \r\n\r\n
     loop {
+        if std::time::Instant::now() > deadline {
+            return SafeHttpReadResult::Timeout;
+        }
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -742,6 +892,14 @@ pub fn read_http_request_safely<R: Read>(mut reader: R) -> SafeHttpReadResult {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return SafeHttpReadResult::Timeout;
+            }
             Err(e) => return SafeHttpReadResult::Malformed(e.to_string()),
         }
     }
@@ -760,9 +918,12 @@ pub fn read_http_request_safely<R: Read>(mut reader: R) -> SafeHttpReadResult {
         }
     };
 
-    // 2. Parse Content-Length from headers if present
+    // 2. Validate framing headers (reject Transfer-Encoding & duplicate/invalid Content-Length)
     let header_slice = &buffer[..header_pos];
-    let content_len = extract_content_length(header_slice);
+    let content_len = match validate_framing_headers(header_slice) {
+        Ok(cl) => cl,
+        Err(err_res) => return err_res,
+    };
 
     if let Some(len) = content_len {
         if len > MAX_REQUEST_BODY_SIZE {
@@ -771,6 +932,9 @@ pub fn read_http_request_safely<R: Read>(mut reader: R) -> SafeHttpReadResult {
 
         let mut body_read = buffer.len() - header_pos;
         while body_read < len {
+            if std::time::Instant::now() > deadline {
+                return SafeHttpReadResult::Timeout;
+            }
             let to_read = (len - body_read).min(chunk.len());
             match reader.read(&mut chunk[..to_read]) {
                 Ok(0) => break,
@@ -782,6 +946,14 @@ pub fn read_http_request_safely<R: Read>(mut reader: R) -> SafeHttpReadResult {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return SafeHttpReadResult::Timeout;
+                }
                 Err(e) => return SafeHttpReadResult::Malformed(e.to_string()),
             }
         }
@@ -851,6 +1023,11 @@ fn send_api_error(stream: &mut TcpStream, status: &str, message: &str) -> Result
 }
 
 fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
     let req_bytes = match read_http_request_safely(&mut stream) {
         SafeHttpReadResult::Ok(bytes) => bytes,
         SafeHttpReadResult::Empty => return Ok(()),
@@ -870,12 +1047,20 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             );
             return Ok(());
         }
-        SafeHttpReadResult::Malformed(err) => {
+        SafeHttpReadResult::UnsupportedTransferEncoding => {
             let _ = send_api_error(
                 &mut stream,
-                "400 Bad Request",
-                &format!("Malformed HTTP request: {}", err),
+                "501 Not Implemented",
+                "Transfer-Encoding is not supported; send a fixed Content-Length",
             );
+            return Ok(());
+        }
+        SafeHttpReadResult::Timeout => {
+            let _ = send_api_error(&mut stream, "408 Request Timeout", "Request read timed out");
+            return Ok(());
+        }
+        SafeHttpReadResult::Malformed(_) => {
+            let _ = send_api_error(&mut stream, "400 Bad Request", "Malformed HTTP request");
             return Ok(());
         }
     };
@@ -889,16 +1074,34 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
     let requires_auth =
         route_path.starts_with("/api/") || route_path == "/metrics" || route_path == "/docs";
 
-    if requires_auth
-        && route_path != "/api/openapi.json"
-        && route_path != "/api/health"
-        && !validate_api_key_header(&req_bytes, &path_str)
-    {
-        return send_api_error(
-            &mut stream,
-            "401 Unauthorized",
-            "Unauthorized: Invalid or missing API key header (Authorization: Bearer <KEY>)",
-        );
+    if requires_auth && route_path != "/api/health" {
+        if AuthRateLimiter::global().is_limited(peer_ip) {
+            return send_api_error(
+                &mut stream,
+                "429 Too Many Requests",
+                "Too many failed authentication attempts; retry later",
+            );
+        }
+        let allow_query_key = route_path == "/api/events";
+        let expected_key = ApplianceStateStore::global()
+            .api_key
+            .lock_recovered()
+            .clone();
+        let auth_ok = match expected_key {
+            Some(ref k) if !k.trim().is_empty() => {
+                extract_auth_key_with_policy(&header_lines, &path_str, allow_query_key)
+                    .is_some_and(|provided| constant_time_eq(&provided, k))
+            }
+            _ => true,
+        };
+        if !auth_ok {
+            AuthRateLimiter::global().record_failure(peer_ip);
+            return send_api_error(
+                &mut stream,
+                "401 Unauthorized",
+                "Unauthorized: Invalid or missing API key header (Authorization: Bearer <KEY>)",
+            );
+        }
     }
 
     if is_csrf_blocked(&header_lines, &method_str) {
@@ -970,6 +1173,15 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             )?;
         }
         ("GET", "/api/events") => {
+            let Some(_sse_slot) =
+                StaticSlotGuard::try_acquire(&ACTIVE_SSE_CLIENTS, MAX_CONCURRENT_SSE_CLIENTS)
+            else {
+                return send_api_error(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "Too many active SSE event streams",
+                );
+            };
             let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: keep-alive\r\n\r\n";
             if stream.write_all(headers.as_bytes()).is_ok() {
                 for _ in 0..10 {
@@ -1026,21 +1238,45 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
                 "200 OK",
                 &serde_json::json!({ "success": true, "message": "Ripping history cleared" }),
             )?,
-            Err(e) => send_api_error(
-                &mut stream,
-                "500 Internal Server Error",
-                &format!("Failed to clear history: {}", e),
-            )?,
+            Err(e) => {
+                eprintln!("[API Error] /api/history/clear failed: {}", e);
+                send_api_error(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "Failed to clear ripping history",
+                )?;
+            }
         },
         ("GET", "/api/thumbnail") => {
+            let Some(_thumb_slot) =
+                StaticSlotGuard::try_acquire(&ACTIVE_THUMBNAILS, MAX_CONCURRENT_THUMBNAILS)
+            else {
+                return send_api_error(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "Too many concurrent thumbnail extractions",
+                );
+            };
             let title_num: u32 = params
                 .str_param("title")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1);
-            let time_sec: f64 = params
-                .str_param("time")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(120.0);
+            if !(1..=999).contains(&title_num) {
+                return send_api_error(&mut stream, "400 Bad Request", "Invalid title parameter");
+            }
+            let time_sec: f64 = match params.str_param("time") {
+                Some(raw) => match raw.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.0..=86_400.0).contains(&v) => v,
+                    _ => {
+                        return send_api_error(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Invalid time parameter (must be finite seconds in 0..=86400)",
+                        );
+                    }
+                },
+                None => 120.0,
+            };
             let drive = params.drive_or(drive_path);
             if !is_safe_api_drive_arg(&drive) {
                 return send_api_error(&mut stream, "400 Bad Request", "Invalid drive parameter");
@@ -1060,7 +1296,10 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
                 temp_thumb.path(),
             ) {
                 Ok(_) => {
-                    if let Ok(bytes) = std::fs::read(temp_thumb.path()) {
+                    if let Ok(bytes) = crate::infrastructure::storage::fs_util::read_file_capped(
+                        temp_thumb.path(),
+                        10 * 1024 * 1024,
+                    ) {
                         let resp = build_http_response_bytes("200 OK", "image/jpeg", &bytes);
                         stream.write_all(&resp)?;
                     } else {
@@ -1072,10 +1311,11 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
                     }
                 }
                 Err(e) => {
+                    eprintln!("[API Error] /api/thumbnail failed: {}", e);
                     send_api_error(
                         &mut stream,
                         "500 Internal Server Error",
-                        &format!("Failed to generate thumbnail: {}", e),
+                        "Failed to generate thumbnail",
                     )?;
                 }
             }
@@ -1092,12 +1332,18 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             send_json_response(&mut stream, "200 OK", &json_body)?;
         }
         ("POST", "/api/queue/add") => {
-            let title = params
+            let title: String = params
                 .str_param("title")
-                .unwrap_or_else(|| "Unknown".to_string());
-            let media_type = params
+                .unwrap_or_else(|| "Unknown".to_string())
+                .chars()
+                .take(MAX_API_FIELD_LEN)
+                .collect();
+            let media_type: String = params
                 .str_param("type")
-                .unwrap_or_else(|| "Movie".to_string());
+                .unwrap_or_else(|| "Movie".to_string())
+                .chars()
+                .take(32)
+                .collect();
             let id =
                 crate::infrastructure::storage::job_queue::add_job(&title, &media_type, drive_path);
             send_json_value(
@@ -1107,25 +1353,52 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             )?;
         }
         ("POST", "/api/queue/batch") => {
-            let mut added_ids = Vec::new();
-            if let Some(arr) = params.body_json.as_ref().and_then(|v| v.as_array()) {
-                for item in arr {
-                    let title = item
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown");
-                    let media_type = item
-                        .get("media_type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Movie");
-                    let drive = item
-                        .get("drive")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(drive_path);
-                    added_ids.push(crate::infrastructure::storage::job_queue::add_job(
-                        title, media_type, drive,
-                    ));
+            let Some(arr) = params.body_json.as_ref().and_then(|v| v.as_array()) else {
+                return send_api_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Expected JSON array body for /api/queue/batch",
+                );
+            };
+            if arr.len() > MAX_BATCH_QUEUE_ITEMS {
+                return send_api_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Batch size exceeds maximum allowed limit (64 items)",
+                );
+            }
+            let mut added_ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let title: String = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown")
+                    .chars()
+                    .take(MAX_API_FIELD_LEN)
+                    .collect();
+                let media_type: String = item
+                    .get("media_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Movie")
+                    .chars()
+                    .take(32)
+                    .collect();
+                let drive = item
+                    .get("drive")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(drive_path);
+                if !is_safe_api_drive_arg(drive) {
+                    return send_api_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "Invalid drive parameter in batch item",
+                    );
                 }
+                added_ids.push(crate::infrastructure::storage::job_queue::add_job(
+                    &title,
+                    &media_type,
+                    drive,
+                ));
             }
             send_json_value(
                 &mut stream,
@@ -1150,6 +1423,9 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
         }
         ("POST", "/api/select") => {
             let chosen_drive = params.drive_or(drive_path);
+            if !is_safe_api_drive_arg(&chosen_drive) {
+                return send_api_error(&mut stream, "400 Bad Request", "Invalid drive parameter");
+            }
             if let Some(raw_id) = params.str_param("imdb_id") {
                 let Some(id) = crate::infrastructure::metadata::omdb::normalize_imdb_id(&raw_id)
                 else {
@@ -1226,6 +1502,9 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
         }
         ("POST", "/api/rip") => {
             let chosen_drive = params.drive_or(drive_path);
+            if !is_safe_api_drive_arg(&chosen_drive) {
+                return send_api_error(&mut stream, "400 Bad Request", "Invalid drive parameter");
+            }
             let custom_args = params.bool_param("iso").then(|| crate::cli::Args {
                 iso: true,
                 ..Default::default()
@@ -1253,6 +1532,13 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
         }
         ("POST", "/api/cancel") => {
             if let Some(d) = params.str_param("drive") {
+                if !is_safe_api_drive_arg(&d) {
+                    return send_api_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "Invalid drive parameter",
+                    );
+                }
                 let ok = cancel_drive_rip(&d);
                 send_json_value(
                     &mut stream,
@@ -1310,21 +1596,28 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             )?;
         }
         ("GET", "/api/health") => {
-            let current_status = get_appliance_status_handle()
-                .lock_recovered()
-                .status
-                .clone();
             send_json_value(
                 &mut stream,
                 "200 OK",
                 &serde_json::json!({
-                    "status": "healthy",
-                    "appliance_state": current_status
+                    "status": "healthy"
                 }),
             )?;
         }
         ("POST", "/api/benchmark") => {
+            let Some(_bench_slot) =
+                StaticSlotGuard::try_acquire(&ACTIVE_BENCHMARKS, MAX_CONCURRENT_BENCHMARKS)
+            else {
+                return send_api_error(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "A drive benchmark is already in progress",
+                );
+            };
             let drive = params.drive_or("auto");
+            if !is_safe_api_drive_arg(&drive) {
+                return send_api_error(&mut stream, "400 Bad Request", "Invalid drive parameter");
+            }
             let dvd_path = crate::infrastructure::optical::normalize_dvd_path(&drive);
             match crate::infrastructure::optical::FfmpegDriveBenchmarkService::new("ffmpeg")
                 .benchmark(&dvd_path, 10)
@@ -1335,7 +1628,12 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
                     send_json_response(&mut stream, "200 OK", &json_body)?;
                 }
                 Err(e) => {
-                    send_json_error(&mut stream, "500 Internal Server Error", &e.to_string())?;
+                    eprintln!("[API Error] /api/benchmark failed: {}", e);
+                    send_json_error(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "Drive benchmark failed",
+                    )?;
                 }
             }
         }
@@ -1391,14 +1689,31 @@ pub fn parse_json_request_body<'a>(req: &'a [u8], headers: &[String]) -> Option<
     extract_body(req)
 }
 
-/// Extracts API authentication key from HTTP Bearer headers or `api_key=` query parameters.
-pub fn extract_auth_key(headers: &[String], path: &str) -> Option<String> {
+fn extract_auth_key_with_policy(
+    headers: &[String],
+    path: &str,
+    allow_query_param: bool,
+) -> Option<String> {
     if let Some(auth_val) = extract_header_value(headers, "authorization")
-        && auth_val.to_lowercase().starts_with("bearer ")
+        && auth_val.len() >= 7
+        && auth_val[..7].eq_ignore_ascii_case("bearer ")
     {
         return Some(auth_val[7..].trim().to_string());
     }
-    parse_query_param(path, "api_key")
+    if let Some(api_key_hdr) = extract_header_value(headers, "x-api-key")
+        && !api_key_hdr.trim().is_empty()
+    {
+        return Some(api_key_hdr.trim().to_string());
+    }
+    if allow_query_param {
+        return parse_query_param(path, "api_key");
+    }
+    None
+}
+
+/// Extracts API authentication key from HTTP Bearer/`X-API-Key` headers or `api_key=` query parameters.
+pub fn extract_auth_key(headers: &[String], path: &str) -> Option<String> {
+    extract_auth_key_with_policy(headers, path, true)
 }
 
 /// Returns the HTTP MIME Content-Type header string based on file path extension.

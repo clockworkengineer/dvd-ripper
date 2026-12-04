@@ -31,16 +31,22 @@ pub fn run_drive_benchmark(
 ) -> Result<DriveBenchmarkReport> {
     let start_time = Instant::now();
     let norm_path = normalize_dvd_path(&dvd_path.to_string_lossy());
+    let safe_src = crate::infrastructure::system::validate_local_media_input_path(&norm_path)?;
+    let clamped_duration = duration_secs.clamp(1, 300);
 
     let mut cmd = Command::new(ffmpeg_path);
     configure_silent_command(&mut cmd);
     cmd.args(["-y", "-nostdin", "-f", "dvdvideo", "-trim", "0", "-i"])
-        .arg(&norm_path)
+        .arg(&safe_src)
         .args(["-title", "1", "-t"])
-        .arg(duration_secs.to_string())
+        .arg(clamped_duration.to_string())
         .args(["-f", "null", "-", "-benchmark"]);
 
-    let output = cmd.output()?;
+    let output = crate::infrastructure::system::run_command_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(clamped_duration + 30),
+        crate::infrastructure::system::DEFAULT_MAX_CMD_OUTPUT_BYTES,
+    )?;
     let elapsed = start_time.elapsed().as_secs_f64().max(0.1);
     let stderr = String::from_utf8_lossy(&output.stderr);
 

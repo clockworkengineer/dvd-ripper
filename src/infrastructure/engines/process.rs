@@ -1,10 +1,13 @@
 //! Shared child-process line-streaming supervisor and Stage-2 FFmpeg command builder
 //! for transcoding engine adapters (`HandBrakeCLI`, `MakeMKV`, `MakeMKV+FFmpeg`, `NativeIfo`).
 
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Maximum bytes buffered for a single line from a supervised child process (64 KiB OOM cap).
+const MAX_SUBPROCESS_LINE_BYTES: usize = 64 * 1024;
 
 use anyhow::{Context, Result, anyhow};
 
@@ -68,7 +71,7 @@ where
                 .take()
                 .ok_or_else(|| anyhow!("Failed to capture {} stdout", label))?;
             stream_reader_lines(
-                BufReader::new(stdout),
+                stdout,
                 &mut child,
                 label,
                 partial_output,
@@ -83,7 +86,7 @@ where
                 .take()
                 .ok_or_else(|| anyhow!("Failed to capture {} stderr", label))?;
             stream_reader_lines(
-                BufReader::new(stderr),
+                stderr,
                 &mut child,
                 label,
                 partial_output,
@@ -116,8 +119,8 @@ where
     Ok(())
 }
 
-fn stream_reader_lines<R: std::io::Read + Send + 'static, F: FnMut(&str)>(
-    reader: BufReader<R>,
+fn stream_reader_lines<R: Read + Send + 'static, F: FnMut(&str)>(
+    mut reader: R,
     child: &mut ChildGuard,
     _label: &str,
     partial_output: Option<&Path>,
@@ -126,9 +129,33 @@ fn stream_reader_lines<R: std::io::Read + Send + 'static, F: FnMut(&str)>(
 ) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let reader_handle = std::thread::spawn(move || {
-        for line in reader.lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
+        let mut buf = [0u8; 4096];
+        let mut line = Vec::with_capacity(512);
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    if !line.is_empty() {
+                        let _ = tx.send(String::from_utf8_lossy(&line).into_owned());
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            if !line.is_empty() {
+                                let text = String::from_utf8_lossy(&line).into_owned();
+                                line.clear();
+                                if tx.send(text).is_err() {
+                                    return;
+                                }
+                            }
+                        } else if line.len() < MAX_SUBPROCESS_LINE_BYTES {
+                            line.push(b);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     });

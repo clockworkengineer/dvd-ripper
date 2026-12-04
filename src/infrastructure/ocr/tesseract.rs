@@ -10,10 +10,14 @@ use std::process::Command;
 pub fn is_tesseract_available(tesseract_bin: &str) -> bool {
     let mut cmd = Command::new(tesseract_bin);
     configure_silent_command(&mut cmd);
-    cmd.arg("--version")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    cmd.arg("--version");
+    crate::infrastructure::system::run_command_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    )
+    .map(|out| out.status.success())
+    .unwrap_or(false)
 }
 
 /// Tesseract-backed OCR processor implementing domain character recognition.
@@ -44,19 +48,21 @@ impl OcrProcessor for TesseractOcrService {
     }
 
     fn recognize_text(&self, image_path: &Path, lang: &str) -> Result<String> {
+        let safe_img = crate::infrastructure::system::validate_local_media_input_path(image_path)?;
         let mut cmd = Command::new(&self.binary_path);
         configure_silent_command(&mut cmd);
-        let output = cmd
-            .arg(image_path)
+        cmd.arg(&safe_img)
             .arg("stdout")
             .arg("-l")
             .arg(lang)
             .arg("--psm")
-            .arg("6")
-            .output()
-            .with_context(|| {
-                format!("Failed to execute Tesseract binary '{}'", self.binary_path)
-            })?;
+            .arg("6");
+        let output = crate::infrastructure::system::run_command_with_timeout(
+            cmd,
+            std::time::Duration::from_secs(60),
+            crate::infrastructure::system::DEFAULT_MAX_CMD_OUTPUT_BYTES,
+        )
+        .with_context(|| format!("Failed to execute Tesseract binary '{}'", self.binary_path))?;
 
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())

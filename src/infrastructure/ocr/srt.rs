@@ -4,11 +4,15 @@ use crate::domain::naming::format_duration_hhmmss;
 use crate::domain::ports::ocr::OcrProcessor;
 use crate::infrastructure::ocr::clut_normalizer::clean_advanced_ocr_text;
 use crate::infrastructure::ocr::tesseract::TesseractOcrService;
-use crate::infrastructure::storage::fs_util::atomic_write_file;
-use crate::infrastructure::system::process::configure_silent_command;
+use crate::infrastructure::storage::fs_util::{atomic_write_file, read_to_string_capped};
+use crate::infrastructure::system::process::{
+    DEFAULT_MAX_CMD_OUTPUT_BYTES, configure_silent_command, run_command_with_timeout,
+    sanitize_cli_path_arg, validate_local_media_input_path,
+};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Represents an individual subtitle cue entry formatted for SubRip (`.srt`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,18 +236,25 @@ fn extract_and_ocr_video_subtitles(
     if !video_path.exists() {
         return None;
     }
+    let Ok(safe_video) = validate_local_media_input_path(video_path) else {
+        return None;
+    };
+    let safe_srt = sanitize_cli_path_arg(&srt_path.to_string_lossy());
 
     let mut direct_cmd = Command::new(ffmpeg_bin);
     configure_silent_command(&mut direct_cmd);
-    if let Ok(status) = direct_cmd
+    direct_cmd
         .stdin(Stdio::null())
         .args(["-nostdin", "-y", "-i"])
-        .arg(video_path)
+        .arg(&safe_video)
         .args(["-map", "0:s:0", "-c:s", "srt"])
-        .arg(srt_path)
-        .status()
-        && status.success()
-        && let Ok(content) = std::fs::read_to_string(srt_path)
+        .arg(&safe_srt);
+    if let Ok(out) = run_command_with_timeout(
+        direct_cmd,
+        Duration::from_secs(120),
+        DEFAULT_MAX_CMD_OUTPUT_BYTES,
+    ) && out.status.success()
+        && let Ok(content) = read_to_string_capped(srt_path, 8 * 1024 * 1024)
     {
         let doc = SrtDocument::from_srt_string(&content);
         if !doc.entries.is_empty() {
@@ -263,16 +274,20 @@ fn extract_and_ocr_video_subtitles(
 
     let mut sub_cmd = Command::new(ffmpeg_bin);
     configure_silent_command(&mut sub_cmd);
-    let _ = sub_cmd
+    sub_cmd
         .stdin(Stdio::null())
         .args(["-nostdin", "-y", "-i"])
-        .arg(video_path)
+        .arg(&safe_video)
         .args(["-map", "0:s:0", "-f", "vobsub"])
-        .arg(&idx_base)
-        .output();
+        .arg(sanitize_cli_path_arg(&idx_base.to_string_lossy()));
+    let _ = run_command_with_timeout(
+        sub_cmd,
+        Duration::from_secs(120),
+        DEFAULT_MAX_CMD_OUTPUT_BYTES,
+    );
 
     let intervals = if idx_path.exists()
-        && let Ok(idx_text) = std::fs::read_to_string(&idx_path)
+        && let Ok(idx_text) = read_to_string_capped(&idx_path, 8 * 1024 * 1024)
     {
         parse_vobsub_idx_timestamps(&idx_text)
     } else {
@@ -285,19 +300,22 @@ fn extract_and_ocr_video_subtitles(
         let seek_str = format_duration_hhmmss((start_ms as f64 / 1000.0) + 0.15);
         let mut frame_cmd = Command::new(ffmpeg_bin);
         configure_silent_command(&mut frame_cmd);
-        if let Ok(st) = frame_cmd
+        frame_cmd
             .stdin(Stdio::null())
             .args(["-nostdin", "-y", "-ss", &seek_str, "-i"])
-            .arg(video_path)
+            .arg(&safe_video)
             .args([
                 "-lavfi",
                 "[0:v][0:s:0]overlay,crop=iw:ih/3:0:2*ih/3",
                 "-vframes",
                 "1",
             ])
-            .arg(&frame_png)
-            .status()
-            && st.success()
+            .arg(sanitize_cli_path_arg(&frame_png.to_string_lossy()));
+        if let Ok(out) = run_command_with_timeout(
+            frame_cmd,
+            Duration::from_secs(30),
+            DEFAULT_MAX_CMD_OUTPUT_BYTES,
+        ) && out.status.success()
             && frame_png.exists()
         {
             frames.push((start_ms, end_ms, frame_png));

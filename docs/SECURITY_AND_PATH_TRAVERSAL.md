@@ -11,7 +11,7 @@
 `dvd-ripper` frequently processes untrusted external strings originating from:
 1. **Optical Disc Volume Labels**: Burned ISO-9660 or UDF headers that can be crafted with traversal segments (e.g., `../../../../etc/passwd` or `C:\Windows\System32\evil.dll`).
 2. **Online Metadata APIs (TMDB, OMDb, IMDb, TVMaze)**: Remote payloads containing untrusted titles, punctuation, or control characters.
-3. **HTTP REST API Endpoints**: Drive paths, queries, and parameters submitted to the embedded appliance server (`src/api.rs`).
+3. **HTTP REST API Endpoints**: Drive paths, queries, and parameters submitted to the embedded appliance server ([`src/api/mod.rs`](../src/api/mod.rs)).
 4. **Symlink Redirections**: Filesystem targets manipulated to escape designated media output roots.
 
 To protect the host operating system against arbitrary file overwrite, directory climbing, injection, and timing side-channels, `dvd-ripper` enforces defense-in-depth safeguards anchored in [`src/infrastructure/storage/fs_util.rs`](../src/infrastructure/storage/fs_util.rs) (`ensure_path_contained`, `is_safe_filename`) and [`src/infrastructure/storage/output_paths.rs`](../src/infrastructure/storage/output_paths.rs).
@@ -122,21 +122,23 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 
 Beyond directory containment, `dvd-ripper` enforces complementary safeguards across storage, network, and API boundaries:
 
-1. **Filename Validation (`is_safe_filename`)** ([`src/infrastructure/storage/fs_util.rs`](../src/infrastructure/storage/fs_util.rs#L114-L132)):
-   - Rejects empty names, `..`, `/` or `\` separators, leading `.` (hidden dotfiles), control characters, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, including extensions such as `CON.txt`).
-2. **Atomic File Writes (`atomic_write_file`)** ([`src/infrastructure/storage/fs_util.rs`](../src/infrastructure/storage/fs_util.rs#L68-L78)):
-   - Configuration, history, queue, box-set, and cache JSON files are written to a sibling temporary file (`<path>.tmp_{pid}` using `std::process::id()`) on the same filesystem and atomically swapped via `std::fs::rename()`.
-3. **Minimum Free Disk Space Guard (`check_disk_space_guard`)** ([`src/infrastructure/storage/disk_guard.rs`](../src/infrastructure/storage/disk_guard.rs)):
-   - On **Windows**, queries actual partition free capacity via Win32 `GetDiskFreeSpaceExW` (with a `500 GiB` fallback only if both target and default volume queries fail).
-   - On **non-Windows** platforms (Linux/macOS), `get_free_disk_space_bytes` currently returns a conservative `100 GiB` fallback constant (`100 * 1024 * 1024 * 1024`) rather than calling `statvfs`.
-   - When free space falls below `--min-free-gb` (default `10` GB), `check_disk_space_guard_with_fallback` automatically attempts `--fallback-out-dir` if configured, or aborts before extraction begins.
-4. **Overwrite Safeguard (`--no-overwrite`)** ([`src/infrastructure/storage/output_paths.rs`](../src/infrastructure/storage/output_paths.rs#L27-L69)):
+1. **Filename Validation (`is_safe_filename`)** ([`src/infrastructure/storage/fs_util.rs`](../src/infrastructure/storage/fs_util.rs)):
+   - Rejects empty names, `..`, `/` or `\` separators, `:`, leading/trailing `.`, control characters, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, including extensions such as `CON.txt`).
+2. **Atomic Writes, Capped Reads & Symlink Refusal** ([`src/infrastructure/storage/fs_util.rs`](../src/infrastructure/storage/fs_util.rs)):
+   - Configuration, history, queue, box-set, and cache JSON files are written atomically via sibling temp files (`atomic_write_file`), loaded through size-capped regular-file readers (`read_file_capped` / `read_to_string_capped`), and log appends refuse symbolic links (`O_NOFOLLOW` on Unix).
+3. **Fail-Closed Disk Space Guard (`check_disk_space_guard`)** ([`src/infrastructure/storage/disk_guard.rs`](../src/infrastructure/storage/disk_guard.rs)):
+   - Queries actual partition free capacity via Win32 `GetDiskFreeSpaceExW` on Windows and `libc::statvfs` on Unix, failing closed when the destination volume is unreachable rather than masking errors with synthetic defaults.
+   - When free space falls below `--min-free-gb` (default `10` GB), `check_disk_space_guard_with_fallback` attempts `--fallback-out-dir` if configured, or aborts before extraction begins.
+4. **Overwrite Safeguard (`--no-overwrite`)** ([`src/infrastructure/storage/output_paths.rs`](../src/infrastructure/storage/output_paths.rs)):
    - When enabled, `ensure_absolute_parent_dir` checks for existing files and appends incremental numeric suffixes (`Movie_1.mkv`, `Movie_2.mkv`, ...) rather than overwriting existing media.
-5. **Outbound URL Sanitization (`validate_safe_http_url`)** ([`src/infrastructure/system/http.rs`](../src/infrastructure/system/http.rs#L27-L49)):
-   - Validates all webhook and media server URLs before HTTP dispatch: requires `http://` or `https://` scheme, a non-empty valid host authority, and rejects ASCII control/CRLF injection bytes (`< 0x20` or `0x7F`). Local/LAN addresses remain allowed for self-hosted homelab servers.
-6. **Constant-Time API Key Comparison (`api::constant_time_eq`)** ([`src/api.rs`](../src/api.rs#L787-L802)):
-   - Zero-dependency length-hiding bitwise XOR loop preventing timing side-channels when validating `--api-key` tokens on the REST API server (alongside `MAX_CONCURRENT_API_CONNECTIONS = 32`, `10s` socket timeouts, and `64 KB` / `1 MB` payload limits).
-7. **Cryptographic File Integrity (`Sha256`)** ([`src/infrastructure/storage/hash.rs`](../src/infrastructure/storage/hash.rs#L43-L169)):
-   - Zero-dependency streaming FIPS 180-4 SHA-256 implementation (verified against NIST test vectors) powering `--checksum` sidecar generation (`<file>.<ext>.sha256`). See [Post-Processing Pipeline](POST_PROCESSING_PIPELINE.md).
-8. **Zero Shell Interpolation**:
-   - External tools (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`, `tesseract`, and `--post-script` hooks) are spawned directly via `std::process::Command::arg` arrays rather than `sh -c` / `cmd /C` string interpolation, mitigating OS command injection.
+5. **SSRF, DNS Rebinding & Webhook Signing** ([`src/infrastructure/system/http.rs`](../src/infrastructure/system/http.rs), [`src/infrastructure/storage/hash.rs`](../src/infrastructure/storage/hash.rs)):
+   - `validate_safe_http_url` and `validate_resolved_http_url` validate URLs and DNS-resolved IP addresses against `SsrfPolicy::{AllowPrivateLan, PublicInternetOnly}`, blocking cloud metadata endpoints (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, `metadata.google.internal`), non-standard IPv4 encodings (integer/hex/octal/short-form), WHATWG backslash bypasses, and IPv6 zone-IDs.
+   - Webhooks sign JSON payloads using RFC 2104 HMAC-SHA256 on `X-Hub-Signature-256: sha256=<hex>` instead of transmitting plaintext secrets.
+6. **Hardened Embedded REST API** ([`src/api/mod.rs`](../src/api/mod.rs)):
+   - Binds to `127.0.0.1:8080` by default, validates API tokens in constant time via `Authorization: Bearer` or `X-API-Key` headers (`?api_key=` is restricted to SSE `GET /api/events`), enforces per-IP failed-auth rate limiting (`429`), rejects HTTP smuggling (`Transfer-Encoding` -> `501`, duplicate `Content-Length` -> `400`) and Slowloris hangs (`408`), blocks cross-site POSTs (`Origin`/`Referer`/`Sec-Fetch-Site`), caps concurrent connections/SSE/thumbnails/benchmarks, minimizes `/api/health`, and redacts internal `500` errors.
+7. **Secret Zeroization & Cryptographic Integrity** ([`src/domain/value_objects/secret.rs`](../src/domain/value_objects/secret.rs), [`src/infrastructure/storage/hash.rs`](../src/infrastructure/storage/hash.rs)):
+   - `SecretString` redacts `Debug`/`Display` output and wipes its heap buffer on `Drop` using volatile writes + a `SeqCst` compiler fence.
+   - Streaming FIPS 180-4 `Sha256` and RFC 2104 `hmac_sha256` (zero external crypto dependencies) power `--checksum` sidecars and webhook signatures.
+8. **Subprocess Timeouts, Argument Guards & Safe File Openers**:
+   - External tools (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`, `tesseract`, `--post-script` hooks, ISO archivers) are spawned directly via `Command::arg` arrays with `validate_local_media_input_path` (blocking FFmpeg protocol URIs like `http://`, `concat:`, `pipe:`), `sanitize_cli_path_arg`, bounded `run_command_with_timeout`, and 64 KiB line-buffer caps.
+   - `open_file_in_default_app` restricts OS shell launching to an allowlist of safe document, config, log, and media extensions, refusing executables, scripts, URIs, and symlinks.

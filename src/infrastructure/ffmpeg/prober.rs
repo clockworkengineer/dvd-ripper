@@ -19,12 +19,16 @@ use crate::infrastructure::optical::ifo_parser::{
 };
 use crate::infrastructure::storage::TempResource;
 use crate::infrastructure::storage::fs_util::ensure_parent_dir;
-use crate::infrastructure::system::process::configure_silent_command;
+use crate::infrastructure::system::process::{
+    DEFAULT_MAX_CMD_OUTPUT_BYTES, configure_silent_command, run_command_with_timeout,
+    sanitize_cli_path_arg, validate_local_media_input_path,
+};
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Result of a perceptual video quality sample probe (`SSIM` / `PSNR`) for automatic CRF selection.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,10 +141,17 @@ pub fn probe_title_stream_details(
         return ifo_details;
     }
 
+    let Ok(safe_dvd) = validate_local_media_input_path(dvd_path) else {
+        return TitleStreamDetails {
+            title_num,
+            angles: 1,
+            ..Default::default()
+        };
+    };
+
     let mut cmd = Command::new(ffmpeg_path);
     configure_silent_command(&mut cmd);
-    if let Ok(output) = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .args([
             "-nostdin",
             "-analyzeduration",
@@ -155,8 +166,9 @@ pub fn probe_title_stream_details(
         ])
         .arg(title_num.max(1).to_string())
         .arg("-i")
-        .arg(dvd_path)
-        .output()
+        .arg(&safe_dvd);
+    if let Ok(output) =
+        run_command_with_timeout(cmd, Duration::from_secs(30), DEFAULT_MAX_CMD_OUTPUT_BYTES)
     {
         return parse_ffmpeg_stream_details(&String::from_utf8_lossy(&output.stderr), title_num);
     }
@@ -173,10 +185,10 @@ fn probe_single_title_duration_ffmpeg(
     dvd_path: &Path,
     title_num: u32,
 ) -> Option<f64> {
+    let safe_dvd = validate_local_media_input_path(dvd_path).ok()?;
     let mut cmd = Command::new(ffmpeg_path);
     configure_silent_command(&mut cmd);
-    let output = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .args([
             "-nostdin",
             "-analyzeduration",
@@ -191,9 +203,10 @@ fn probe_single_title_duration_ffmpeg(
         ])
         .arg(title_num.to_string())
         .arg("-i")
-        .arg(dvd_path)
-        .output()
-        .ok()?;
+        .arg(&safe_dvd);
+    let output =
+        run_command_with_timeout(cmd, Duration::from_secs(30), DEFAULT_MAX_CMD_OUTPUT_BYTES)
+            .ok()?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     for line in stderr.lines() {
@@ -225,11 +238,14 @@ pub fn probe_single_title_duration(
 /// Single-pass fast probing of all DVD title tracks in one FFmpeg invocation.
 pub fn probe_dvd_titles_fast(ffmpeg_path: &str, dvd_path: &Path) -> Vec<DvdTitleInfo> {
     let mut titles = Vec::new();
+    let Ok(safe_dvd) = validate_local_media_input_path(dvd_path) else {
+        return titles;
+    };
     let mut cmd = Command::new(ffmpeg_path);
     configure_silent_command(&mut cmd);
-    let Ok(out) = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .args([
+            "-nostdin",
             "-analyzeduration",
             "500000",
             "-probesize",
@@ -240,8 +256,9 @@ pub fn probe_dvd_titles_fast(ffmpeg_path: &str, dvd_path: &Path) -> Vec<DvdTitle
             "0",
             "-i",
         ])
-        .arg(dvd_path)
-        .output()
+        .arg(&safe_dvd);
+    let Ok(out) =
+        run_command_with_timeout(cmd, Duration::from_secs(45), DEFAULT_MAX_CMD_OUTPUT_BYTES)
     else {
         return titles;
     };
@@ -413,6 +430,9 @@ pub fn detect_crop_dimensions(
     title_num: u32,
     duration_secs: Option<f64>,
 ) -> Option<String> {
+    let Ok(safe_dvd) = validate_local_media_input_path(dvd_path) else {
+        return None;
+    };
     let dur = duration_secs.unwrap_or(1800.0).max(120.0);
     let mut combined_stderr = String::new();
 
@@ -420,12 +440,11 @@ pub fn detect_crop_dimensions(
         let seek_str = format_duration_hhmmss(ts);
         let mut cmd = Command::new(ffmpeg_path);
         configure_silent_command(&mut cmd);
-        if let Ok(output) = cmd
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .args(["-nostdin", "-ss", &seek_str, "-f", "dvdvideo", "-title"])
             .arg(title_num.max(1).to_string())
             .arg("-i")
-            .arg(dvd_path)
+            .arg(&safe_dvd)
             .args([
                 "-vframes",
                 "15",
@@ -434,8 +453,9 @@ pub fn detect_crop_dimensions(
                 "-f",
                 "null",
                 "-",
-            ])
-            .output()
+            ]);
+        if let Ok(output) =
+            run_command_with_timeout(cmd, Duration::from_secs(30), DEFAULT_MAX_CMD_OUTPUT_BYTES)
         {
             combined_stderr.push_str(&String::from_utf8_lossy(&output.stderr));
             combined_stderr.push('\n');
@@ -482,6 +502,14 @@ pub fn predict_optimal_crf(
     target_ssim: f64,
 ) -> QualityProbeResult {
     let clamped_target = target_ssim.clamp(0.90, 0.999);
+    let Ok(safe_dvd) = validate_local_media_input_path(dvd_path) else {
+        return QualityProbeResult {
+            tested_crf: 20,
+            mean_ssim: clamped_target,
+            psnr_db: None,
+            sample_size_bytes: 0,
+        };
+    };
     let encoder = DefaultVideoCodecResolver.resolve(codec);
     let mut low: u8 = 16;
     let mut high: u8 = 28;
@@ -496,24 +524,29 @@ pub fn predict_optimal_crf(
         let mid = low + (high - low) / 2;
         let sample_res = TempResource::new(&format!("dvd_ripper_crf_probe_{}", mid), "mkv");
         let sample_file = sample_res.path();
+        let safe_sample = sanitize_cli_path_arg(&sample_file.to_string_lossy());
 
         let mut encode_cmd = Command::new(ffmpeg_path);
         configure_silent_command(&mut encode_cmd);
-        let encode_ok = encode_cmd
+        encode_cmd
             .stdin(Stdio::null())
             .args([
                 "-nostdin", "-y", "-ss", "00:05:00", "-f", "dvdvideo", "-title",
             ])
             .arg(title_num.max(1).to_string())
             .arg("-i")
-            .arg(dvd_path)
+            .arg(&safe_dvd)
             .args([
                 "-t", "3", "-an", "-sn", "-c:v", encoder, "-preset", "veryfast", "-crf",
             ])
             .arg(mid.to_string())
-            .arg(sample_file)
-            .status()
-            .is_ok_and(|s| s.success());
+            .arg(&safe_sample);
+        let encode_ok = run_command_with_timeout(
+            encode_cmd,
+            Duration::from_secs(60),
+            DEFAULT_MAX_CMD_OUTPUT_BYTES,
+        )
+        .is_ok_and(|o| o.status.success());
 
         if !encode_ok || !sample_file.exists() {
             let synthetic_crf = if clamped_target >= 0.99 {
@@ -536,14 +569,14 @@ pub fn predict_optimal_crf(
         let sample_size = std::fs::metadata(sample_file).map(|m| m.len()).unwrap_or(0);
         let mut ssim_cmd = Command::new(ffmpeg_path);
         configure_silent_command(&mut ssim_cmd);
-        let ssim_out = ssim_cmd
+        ssim_cmd
             .stdin(Stdio::null())
             .args(["-nostdin", "-i"])
-            .arg(sample_file)
+            .arg(&safe_sample)
             .args(["-ss", "00:05:00", "-f", "dvdvideo", "-title"])
             .arg(title_num.max(1).to_string())
             .arg("-i")
-            .arg(dvd_path)
+            .arg(&safe_dvd)
             .args([
                 "-t",
                 "3",
@@ -552,8 +585,12 @@ pub fn predict_optimal_crf(
                 "-f",
                 "null",
                 "-",
-            ])
-            .output();
+            ]);
+        let ssim_out = run_command_with_timeout(
+            ssim_cmd,
+            Duration::from_secs(60),
+            DEFAULT_MAX_CMD_OUTPUT_BYTES,
+        );
 
         if let Ok(out) = ssim_out {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -601,9 +638,9 @@ pub fn build_thumbnail_command(
         cmd.args(["-title", &title_num.to_string()]);
     }
     cmd.arg("-i")
-        .arg(dvd_path)
+        .arg(sanitize_cli_path_arg(&dvd_path.to_string_lossy()))
         .args(["-vframes", "1", "-q:v", "3"])
-        .arg(output_thumb);
+        .arg(sanitize_cli_path_arg(&output_thumb.to_string_lossy()));
     cmd
 }
 
@@ -615,21 +652,21 @@ pub fn generate_title_thumbnail(
     timestamp_secs: f64,
     output_thumb: &Path,
 ) -> Result<PathBuf> {
+    validate_local_media_input_path(dvd_path)?;
     ensure_parent_dir(output_thumb)?;
-    let mut cmd = build_thumbnail_command(
+    let cmd = build_thumbnail_command(
         ffmpeg_path,
         dvd_path,
         title_num,
         timestamp_secs,
         output_thumb,
     );
-    let status = cmd
-        .status()
-        .context("Failed to spawn FFmpeg thumbnail snapshot command")?;
-    if !status.success() {
+    let out = run_command_with_timeout(cmd, Duration::from_secs(45), DEFAULT_MAX_CMD_OUTPUT_BYTES)
+        .context("Failed to execute FFmpeg thumbnail snapshot command")?;
+    if !out.status.success() {
         return Err(anyhow!(
             "FFmpeg thumbnail extraction failed with status: {}",
-            status
+            out.status
         ));
     }
     Ok(output_thumb.to_path_buf())
@@ -658,14 +695,16 @@ pub fn build_preview_clip_command(
     {
         cmd.args(["-angle", &angle.to_string()]);
     }
-    cmd.arg("-i").arg(dvd_path).args([
-        "-t",
-        &duration_secs.max(5).to_string(),
-        "-map",
-        "0:v:0?",
-        "-map",
-        "0:a:0?",
-    ]);
+    cmd.arg("-i")
+        .arg(sanitize_cli_path_arg(&dvd_path.to_string_lossy()))
+        .args([
+            "-t",
+            &duration_secs.max(5).to_string(),
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+        ]);
 
     let profile = args.profile.to_lowercase();
     let detected_crop = if args.auto_crop {
@@ -686,7 +725,7 @@ pub fn build_preview_clip_command(
     cmd.args([
         "-c:v", codec, "-preset", "veryfast", "-crf", &crf, "-c:a", "aac", "-b:a", "128k",
     ])
-    .arg(output_preview);
+    .arg(sanitize_cli_path_arg(&output_preview.to_string_lossy()));
     cmd
 }
 
@@ -698,8 +737,9 @@ pub fn generate_preview_clip(
     start_offset_secs: f64,
     output_preview: &Path,
 ) -> Result<PathBuf> {
+    validate_local_media_input_path(dvd_path)?;
     ensure_parent_dir(output_preview)?;
-    let mut cmd = build_preview_clip_command(
+    let cmd = build_preview_clip_command(
         args,
         dvd_path,
         title_num,
@@ -707,13 +747,12 @@ pub fn generate_preview_clip(
         10,
         output_preview,
     );
-    let status = cmd
-        .status()
-        .context("Failed to spawn FFmpeg preview clip command")?;
-    if !status.success() {
+    let out = run_command_with_timeout(cmd, Duration::from_secs(120), DEFAULT_MAX_CMD_OUTPUT_BYTES)
+        .context("Failed to execute FFmpeg preview clip command")?;
+    if !out.status.success() {
         return Err(anyhow!(
             "FFmpeg preview clip generation failed with status: {}",
-            status
+            out.status
         ));
     }
     Ok(output_preview.to_path_buf())

@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Maximum number of distinct optical drives tracked concurrently by [`DrivePool`].
+pub const MAX_TRACKED_DRIVES: usize = 64;
+
 /// Thread-safe coordinator for active optical drives, status tracking, and cancellation flags.
 #[derive(Debug, Default)]
 pub struct DrivePool {
@@ -48,6 +51,16 @@ impl DrivePool {
     /// Gets or creates a cancellation flag handle for a drive path without resetting an existing flag.
     pub fn get_or_create_cancel_flag(&self, drive_path: &Path) -> Arc<AtomicBool> {
         let mut map = self.active_drives.lock_recovered();
+        if !map.contains_key(drive_path) && map.len() >= MAX_TRACKED_DRIVES {
+            let evict_key = map
+                .iter()
+                .find(|(_, flag)| flag.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+                .or_else(|| map.keys().next().cloned());
+            if let Some(k) = evict_key {
+                map.remove(&k);
+            }
+        }
         map.entry(drive_path.to_path_buf())
             .or_insert_with(|| Arc::new(AtomicBool::new(false)))
             .clone()
@@ -64,10 +77,33 @@ impl DrivePool {
         cancelled
     }
 
+    fn evict_status_if_full(map: &mut HashMap<String, DriveStatusInfo>) {
+        if map.len() < MAX_TRACKED_DRIVES {
+            return;
+        }
+        let evict_key = map
+            .iter()
+            .find(|(_, st)| {
+                let s = st.status.to_ascii_lowercase();
+                s.contains("idle")
+                    || s.contains("complete")
+                    || s.contains("cancel")
+                    || s.contains("error")
+            })
+            .map(|(k, _)| k.clone())
+            .or_else(|| map.keys().next().cloned());
+        if let Some(k) = evict_key {
+            map.remove(&k);
+        }
+    }
+
     /// Initializes pool with a list of optical drive paths.
     pub fn init_drives(&self, drives: &[String]) {
         let mut map = self.statuses.lock_recovered();
         for drive in drives {
+            if !map.contains_key(drive) {
+                Self::evict_status_if_full(&mut map);
+            }
             map.entry(drive.clone())
                 .or_insert_with(|| DriveStatusInfo::new(drive));
         }
@@ -92,6 +128,9 @@ impl DrivePool {
         F: FnOnce(&mut DriveStatusInfo),
     {
         let mut map = self.statuses.lock_recovered();
+        if !map.contains_key(drive) {
+            Self::evict_status_if_full(&mut map);
+        }
         let entry = map
             .entry(drive.to_string())
             .or_insert_with(|| DriveStatusInfo::new(drive));
@@ -101,6 +140,16 @@ impl DrivePool {
     /// Registers a drive as actively ripping and returns its atomic cancel flag handle.
     pub fn register(&self, drive_path: &Path) -> Arc<AtomicBool> {
         let mut map = self.active_drives.lock_recovered();
+        if !map.contains_key(drive_path) && map.len() >= MAX_TRACKED_DRIVES {
+            let evict_key = map
+                .iter()
+                .find(|(_, flag)| flag.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+                .or_else(|| map.keys().next().cloned());
+            if let Some(k) = evict_key {
+                map.remove(&k);
+            }
+        }
         let flag = Arc::new(AtomicBool::new(false));
         map.insert(drive_path.to_path_buf(), flag.clone());
         flag
@@ -249,5 +298,17 @@ mod tests {
                 .unwrap()
                 .contains_key(Path::new("G:\\"))
         );
+    }
+
+    #[test]
+    fn test_drive_pool_enforces_max_tracked_drives() {
+        let pool = DrivePool::new();
+        for i in 0..(MAX_TRACKED_DRIVES + 20) {
+            let name = format!("/dev/sr{}", i);
+            pool.update_drive_status(&name, |st| st.status = "Idle".to_string());
+            let _ = pool.get_or_create_cancel_flag(Path::new(&name));
+        }
+        assert!(pool.get_statuses().len() <= MAX_TRACKED_DRIVES);
+        assert!(pool.active_drives_handle().lock().unwrap().len() <= MAX_TRACKED_DRIVES);
     }
 }

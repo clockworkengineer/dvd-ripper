@@ -2,7 +2,6 @@
 
 use crate::cli::Args;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
 
 /// Application configuration structure stored in `~/.dvd-ripper/config.toml` or explicit `--config` path.
@@ -184,13 +183,70 @@ impl std::fmt::Debug for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Clamps numeric fields and strips control characters to harden untrusted TOML config files.
+    pub fn sanitize_bounds(&mut self) {
+        if let Some(ref mut target) = self.norm_target {
+            *target = (*target).clamp(-70, -5);
+        }
+        if let Some(ref mut secs) = self.eject_autoclose {
+            *secs = (*secs).min(3600);
+        }
+        if let Some(ref mut days) = self.auto_cleanup_days {
+            *days = (*days).min(3650);
+        }
+        if let Some(ref mut gb) = self.min_free_gb {
+            *gb = (*gb).min(100_000);
+        }
+        let strip_ctrl = |opt: &mut Option<String>| {
+            if let Some(val) = opt
+                && val.chars().any(|c| c.is_control() || c == '\0')
+            {
+                *val = val
+                    .chars()
+                    .filter(|c| !c.is_control() && *c != '\0')
+                    .collect();
+            }
+        };
+        strip_ctrl(&mut self.out_dir);
+        strip_ctrl(&mut self.films_dir);
+        strip_ctrl(&mut self.tv_dir);
+        strip_ctrl(&mut self.codec);
+        strip_ctrl(&mut self.profile);
+        strip_ctrl(&mut self.preset);
+        strip_ctrl(&mut self.engine);
+        strip_ctrl(&mut self.handbrake);
+        strip_ctrl(&mut self.makemkv);
+        strip_ctrl(&mut self.post_script);
+        strip_ctrl(&mut self.api_bind_addr);
+    }
+}
+
 fn try_load_config_file(path: &Path) -> Option<AppConfig> {
     if !path.exists() {
         return None;
     }
-    match fs::read_to_string(path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path)
+            && (meta.permissions().mode() & 0o077) != 0
+        {
+            eprintln!(
+                "[Config Security Warning] Configuration file '{}' is group/world-accessible; recommend `chmod 600`.",
+                path.display()
+            );
+        }
+    }
+    match crate::infrastructure::storage::fs_util::read_to_string_capped(
+        path,
+        crate::infrastructure::storage::fs_util::MAX_CONFIG_FILE_BYTES,
+    ) {
         Ok(content) => match parse_config_toml(&content) {
-            Ok(cfg) => Some(cfg),
+            Ok(mut cfg) => {
+                cfg.sanitize_bounds();
+                Some(cfg)
+            }
             Err(e) => {
                 eprintln!(
                     "[Config Warning] Failed to parse TOML configuration '{}': {}",

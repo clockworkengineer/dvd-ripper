@@ -102,7 +102,11 @@ pub use client_impl::{
     shared_no_redirect_http_client,
 };
 
-fn is_always_blocked_ip(ip: IpAddr) -> bool {
+/// Returns `true` if `ip` is always blocked for outbound SSRF defense (link-local, cloud
+/// metadata endpoints including AWS IPv6 IMDS `fd00:ec2::254` and Alibaba IMDS `100.100.100.200`,
+/// unspecified, broadcast, or multicast).
+#[must_use]
+pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_link_local()
@@ -110,14 +114,69 @@ fn is_always_blocked_ip(ip: IpAddr) -> bool {
                 || v4.octets()[0] == 0
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || v4.octets() == [100, 100, 100, 200] // Alibaba Cloud IMDS
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_always_blocked_ip(IpAddr::V4(mapped));
             }
-            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            // AWS EC2 IPv6 Instance Metadata Service (fd00:ec2::254)
+            let is_aws_imds_v6 = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            is_aws_imds_v6
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
+}
+
+/// Parses non-standard IPv4 literal forms accepted by WHATWG URL parsers and POSIX `inet_aton`
+/// (single integer `2852039166`, hex `0xa9fea9fe`, octal `0251.0376.0251.0376`, or 2/3-part
+/// dotted forms like `169.254.43518`).
+fn parse_nonstandard_ipv4_literal(host: &str) -> Option<Ipv4Addr> {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals: Vec<u64> = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u64::from_str_radix(part, 8).ok()?
+        } else if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u64>().ok()?
+        } else {
+            return None;
+        };
+        vals.push(val);
+    }
+
+    let ip_u32 = match vals.as_slice() {
+        [a] if *a <= u32::MAX as u64 => *a as u32,
+        [a, b] if *a <= 0xFF && *b <= 0x00FF_FFFF => ((*a as u32) << 24) | (*b as u32),
+        [a, b, c] if *a <= 0xFF && *b <= 0xFF && *c <= 0xFFFF => {
+            ((*a as u32) << 24) | ((*b as u32) << 16) | (*c as u32)
+        }
+        [a, b, c, d] if *a <= 0xFF && *b <= 0xFF && *c <= 0xFF && *d <= 0xFF => {
+            ((*a as u32) << 24) | ((*b as u32) << 16) | ((*c as u32) << 8) | (*d as u32)
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(ip_u32))
 }
 
 fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
@@ -162,6 +221,13 @@ fn parse_http_authority(url: &str) -> Result<(&str, &str, Option<u16>)> {
         ));
     };
 
+    let before_query = rest.split(['?', '#']).next().unwrap_or("");
+    if before_query.contains('\\') {
+        return Err(anyhow!(
+            "URL contains forbidden backslash in authority or path"
+        ));
+    }
+
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
         return Err(anyhow!("URL is missing a valid host authority"));
@@ -169,6 +235,11 @@ fn parse_http_authority(url: &str) -> Result<(&str, &str, Option<u16>)> {
     if authority.contains('@') {
         return Err(anyhow!(
             "URL userinfo credentials (user:pass@host) are not permitted"
+        ));
+    }
+    if authority.contains('%') {
+        return Err(anyhow!(
+            "Percent-encoding or IPv6 zone identifiers are not permitted in URL host"
         ));
     }
 
@@ -223,7 +294,12 @@ pub fn validate_http_url_with_policy(url: &str, policy: SsrfPolicy) -> Result<&s
 
     let (_scheme, host_unbracketed, _port) = parse_http_authority(trimmed)?;
 
-    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+    let parsed_ip = host_unbracketed
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| parse_nonstandard_ipv4_literal(host_unbracketed).map(IpAddr::V4));
+
+    if let Some(ip) = parsed_ip {
         if is_always_blocked_ip(ip) {
             return Err(anyhow!(
                 "URL targets a blocked link-local or unspecified IP address ({})",
@@ -237,8 +313,16 @@ pub fn validate_http_url_with_policy(url: &str, policy: SsrfPolicy) -> Result<&s
             ));
         }
     } else {
-        let lower = host_unbracketed.to_ascii_lowercase();
-        if lower == "metadata.google.internal" || lower == "metadata" {
+        let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty() {
+            return Err(anyhow!("URL is missing a valid host authority"));
+        }
+        if lower == "metadata.google.internal"
+            || lower.ends_with(".metadata.google.internal")
+            || lower == "metadata.goog"
+            || lower == "metadata"
+            || lower == "instance-data"
+        {
             return Err(anyhow!(
                 "URL targets a blocked cloud metadata hostname ('{}')",
                 host_unbracketed
@@ -255,6 +339,48 @@ pub fn validate_http_url_with_policy(url: &str, policy: SsrfPolicy) -> Result<&s
     }
 
     Ok(trimmed)
+}
+
+/// Validates an outbound HTTP/HTTPS URL and verifies all DNS-resolved IP addresses against
+/// `policy` prior to opening a connection (mitigating DNS-rebinding SSRF attacks).
+pub fn validate_resolved_http_url(url: &str, policy: SsrfPolicy) -> Result<&str> {
+    use std::net::ToSocketAddrs;
+
+    let safe = validate_http_url_with_policy(url, policy)?;
+    let (scheme, host, port_opt) = parse_http_authority(safe)?;
+    let port = port_opt.unwrap_or(if scheme == "https" { 443 } else { 80 });
+
+    // Skip DNS lookup when host is already a validated IP literal
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(safe);
+    }
+
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| anyhow!("Failed to resolve outbound host '{}': {}", host, e))?;
+    let mut saw_any = false;
+    for sock in addrs {
+        saw_any = true;
+        let ip = sock.ip();
+        if is_always_blocked_ip(ip) {
+            return Err(anyhow!(
+                "Outbound host '{}' resolved to blocked link-local/metadata IP ({})",
+                host,
+                ip
+            ));
+        }
+        if policy == SsrfPolicy::PublicInternetOnly && is_private_or_loopback_ip(ip) {
+            return Err(anyhow!(
+                "Outbound host '{}' resolved to private/loopback IP ({}) blocked by policy",
+                host,
+                ip
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(anyhow!("Outbound host '{}' resolved to no addresses", host));
+    }
+    Ok(safe)
 }
 
 /// Validates an outbound HTTP/HTTPS URL using the default [`SsrfPolicy::AllowPrivateLan`] policy.
@@ -373,6 +499,16 @@ mod tests {
         assert!(validate_safe_http_url("http://example.com\r\nX-Injected: 1").is_err());
         assert!(validate_safe_http_url("http://169.254.169.254/latest/meta-data/").is_err());
         assert!(validate_safe_http_url("http://metadata.google.internal/").is_err());
+        assert!(validate_safe_http_url("http://metadata.google.internal./").is_err());
+        assert!(validate_safe_http_url("http://sub.metadata.google.internal/").is_err());
+        assert!(validate_safe_http_url("http://[fd00:ec2::254]/latest/meta-data/").is_err());
+        assert!(validate_safe_http_url("http://100.100.100.200/latest/meta-data/").is_err());
+        assert!(validate_safe_http_url("http://2852039166/latest/meta-data/").is_err());
+        assert!(validate_safe_http_url("http://0xa9fea9fe/latest/meta-data/").is_err());
+        assert!(validate_safe_http_url("http://0251.0376.0251.0376/").is_err());
+        assert!(validate_safe_http_url("http://169.254.43518/").is_err());
+        assert!(validate_safe_http_url(r"http://169.254.169.254\foo").is_err());
+        assert!(validate_safe_http_url("http://[fe80::1%25eth0]/").is_err());
         assert!(validate_safe_http_url("http://0.0.0.0:8080/").is_err());
         assert!(
             validate_http_url_with_policy(

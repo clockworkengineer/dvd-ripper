@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const HISTORY_FILE: &str = "ripping_history.json";
+/// Maximum number of rip history records retained in the JSON history store.
+pub const MAX_HISTORY_RECORDS: usize = 5_000;
 
 /// JSON file-backed history repository implementing the domain [`HistoryRepository`] port
 /// with serialized read-modify-write locking and corrupt-file preservation.
@@ -30,17 +32,13 @@ impl JsonHistoryRepository {
         Self::resolve_history_path(custom)
     }
 
-    /// Resolves the effective history JSON path, preferring `custom`, then a local `ripping_history.json`, then the app data directory.
+    /// Resolves the effective history JSON path, using `custom` when provided or the
+    /// user's application data directory otherwise (never implicitly trusting CWD files).
     pub fn resolve_history_path(custom: Option<&Path>) -> PathBuf {
         if let Some(p) = custom {
             p.to_path_buf()
         } else {
-            let local = PathBuf::from(HISTORY_FILE);
-            if local.exists() {
-                local
-            } else {
-                crate::infrastructure::storage::get_app_file_path(HISTORY_FILE)
-            }
+            crate::infrastructure::storage::get_app_file_path(HISTORY_FILE)
         }
     }
 
@@ -77,13 +75,19 @@ impl HistoryRepository for JsonHistoryRepository {
         let path = self.resolve_path(custom_path);
         let mut history = Self::load_or_backup_corrupt(&path);
         history.insert(0, record.clone());
+        history.truncate(MAX_HISTORY_RECORDS);
         crate::infrastructure::storage::save_json_file(&path, &history)
     }
 
     fn save_history(&self, records: &[RipRecord], custom_path: Option<&Path>) -> Result<()> {
         let _guard = self.io_lock.lock_recovered();
         let path = self.resolve_path(custom_path);
-        crate::infrastructure::storage::save_json_file(&path, &records)
+        let capped = if records.len() > MAX_HISTORY_RECORDS {
+            &records[..MAX_HISTORY_RECORDS]
+        } else {
+            records
+        };
+        crate::infrastructure::storage::save_json_file(&path, &capped)
     }
 
     fn clear_history(&self, custom_path: Option<&Path>) -> Result<()> {

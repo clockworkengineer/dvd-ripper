@@ -78,6 +78,8 @@ pub fn detect_dvd_drives() -> Vec<String> {
 
     let mut drives = Vec::new();
     let mut buffer = [0u16; 512];
+    // SAFETY: `buffer` is a valid mutable UTF-16 slice, `len` is clamped to `buffer.len()`,
+    // and each `drive_wide` slice passed to `GetDriveTypeW` is NUL-terminated.
     unsafe {
         let len = (GetLogicalDriveStringsW(Some(&mut buffer)) as usize).min(buffer.len());
         if len > 0 {
@@ -176,22 +178,16 @@ pub fn get_volume_label(root_path: &str) -> Option<String> {
         return Some(clean_volume_label(&stem.to_string_lossy()));
     }
 
-    let mut path_wide = [0u16; 260];
-    let mut len = 0;
-    for c in target_path.encode_utf16() {
-        if len < 258 {
-            path_wide[len] = c;
-            len += 1;
-        }
+    let mut normalized_root = target_path;
+    if !normalized_root.ends_with('\\') && !normalized_root.ends_with('/') {
+        normalized_root.push('\\');
     }
-    if len > 0 && path_wide[len - 1] != b'\\' as u16 {
-        path_wide[len] = b'\\' as u16;
-        len += 1;
-    }
-    path_wide[len] = 0;
+    let path_wide = crate::infrastructure::system::win32::to_wide_null(&normalized_root);
 
     let mut volume_name = [0u16; 260];
 
+    // SAFETY: `path_wide` is a NUL-terminated UTF-16 vector valid for the duration of the call,
+    // and `volume_name` is a writable stack buffer of length 260 UTF-16 code units.
     unsafe {
         let result = GetVolumeInformationW(
             PCWSTR::from_raw(path_wide.as_ptr()),

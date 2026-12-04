@@ -1700,7 +1700,19 @@ impl DvdRipperApp {
                     title_num,
                     image_bytes,
                 } => {
+                    const MAX_TITLE_THUMBNAILS: usize = 32;
                     self.is_fetching_thumb = false;
+                    if !self.title_thumbnails.contains_key(&title_num)
+                        && self.title_thumbnails.len() >= MAX_TITLE_THUMBNAILS
+                        && let Some(evict_key) = self
+                            .title_thumbnails
+                            .keys()
+                            .copied()
+                            .find(|&k| k != self.title_number)
+                            .or_else(|| self.title_thumbnails.keys().copied().next())
+                    {
+                        self.title_thumbnails.remove(&evict_key);
+                    }
                     self.title_thumbnails.insert(title_num, (image_bytes, None));
                 }
                 ProgressEvent::TitleStreamsProbed(details) => {

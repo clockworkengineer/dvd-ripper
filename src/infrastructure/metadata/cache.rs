@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 
 /// Sentinel fingerprint hash for unknown/unreadable discs that must never be cached.
 const UNKNOWN_DISC_SENTINEL: &str = "disc_08c643c98b44bb79";
+/// Maximum number of disc fingerprint entries retained in `disc_cache.json`.
+pub const MAX_FINGERPRINT_ENTRIES: usize = 10_000;
 
 /// On-disk cache entry mapping a disc volume fingerprint to verified media metadata and ripping settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -153,6 +155,15 @@ impl DiskFingerprintCache {
         let _guard = self.io_lock.lock_recovered();
         let path = self.effective_path();
         let mut map = Self::load_map_or_backup(&path);
+        if !map.contains_key(&entry.fingerprint)
+            && map.len() >= MAX_FINGERPRINT_ENTRIES
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by(|a, b| a.1.cached_at.cmp(&b.1.cached_at))
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
         map.insert(entry.fingerprint.clone(), entry.clone());
         save_json_file(&path, &map)
     }

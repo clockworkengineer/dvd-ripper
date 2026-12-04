@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ master, main ]
@@ -135,3 +138,34 @@ jobs:
 
       - name: Test all targets with all features
         run: cargo test --all-targets --all-features
+
+  security-hardening:
+    name: Security Hardening & Unsafe Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify unsafe blocks are restricted to audited FFI/zeroization files
+        run: |
+          ALLOWED="src/main.rs|src/domain/value_objects/secret.rs|src/infrastructure/optical/disc_analysis.rs|src/infrastructure/optical/platform/windows.rs|src/infrastructure/optical/scsi_controller.rs|src/infrastructure/storage/disk_guard.rs|src/infrastructure/storage/hash.rs|src/infrastructure/system/file_dialog.rs"
+          FOUND=$(grep -rlE 'unsafe[[:space:]]*(\{|extern)' src/ || true)
+          for f in $FOUND; do
+            if ! echo "$f" | grep -qE "^(${ALLOWED})$"; then
+              echo "Unaudited unsafe block detected in: $f"
+              exit 1
+            fi
+          done
+          echo "All unsafe blocks are confined to audited files."
+
+      - name: Run security hardening test suite
+        run: |
+          cargo test --no-default-features --features api --test api_integration_tests
+          cargo test --no-default-features --features core --lib http::tests
+          cargo test --no-default-features --features core --lib hash::tests
+          cargo test --no-default-features --features core --lib process::tests
+          cargo test --no-default-features --features core --lib file_dialog::tests
+          cargo test --no-default-features --features core --lib secret::tests

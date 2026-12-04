@@ -298,16 +298,41 @@ impl Transcoder for MakeMkvTranscoder {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+        static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let stage_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let staging_dir = out_dir.join(format!(
-            ".makemkv_stage_{}_{}",
-            std::process::id(),
-            stage_nanos
-        ));
-        std::fs::create_dir_all(&staging_dir)?;
+        let staging_dir = {
+            let mut created = None;
+            for _ in 0..16 {
+                let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let candidate = out_dir.join(format!(
+                    ".makemkv_stage_{}_{}_{}",
+                    std::process::id(),
+                    stage_nanos,
+                    seq
+                ));
+                #[cfg_attr(not(unix), allow(unused_mut))]
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            created.ok_or_else(|| {
+                anyhow::anyhow!("Failed to allocate exclusive MakeMKV staging directory")
+            })?
+        };
         let _staging_guard = StagingDirGuard(staging_dir.clone());
 
         // makemkvcon mkv disc:<id> or dev:<dev> or file:<path> <title_index> <dest_dir>
