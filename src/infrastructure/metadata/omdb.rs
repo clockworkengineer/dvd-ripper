@@ -124,17 +124,313 @@ struct TmdbSearchContainer {
 }
 
 #[cfg(any(test, feature = "http"))]
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
+struct ImdbSuggestImage {
+    #[serde(rename = "imageUrl")]
+    image_url: Option<String>,
+}
+
+#[cfg(any(test, feature = "http"))]
+#[derive(Deserialize, Debug, Clone)]
 struct ImdbEntry {
+    id: Option<String>,
     l: String,
     y: Option<u32>,
     q: Option<String>,
+    qid: Option<String>,
+    s: Option<String>,
+    i: Option<ImdbSuggestImage>,
 }
 
 #[cfg(any(test, feature = "http"))]
 #[derive(Deserialize, Debug)]
 struct ImdbSuggestResponse {
+    #[serde(default)]
     d: Vec<ImdbEntry>,
+}
+
+#[cfg(any(test, feature = "http"))]
+fn classify_imdb_entry_type(q: Option<&str>, qid: Option<&str>) -> (&'static str, bool) {
+    let qid_lower = qid.unwrap_or("").to_ascii_lowercase();
+    let q_lower = q.unwrap_or("").to_ascii_lowercase();
+    if matches!(qid_lower.as_str(), "tvseries" | "tvminiseries")
+        || q_lower.contains("tv series")
+        || q_lower.contains("tv mini")
+    {
+        ("series", true)
+    } else if qid_lower == "tvepisode" || q_lower.contains("episode") {
+        ("episode", true)
+    } else if qid_lower == "videogame" || q_lower.contains("video game") {
+        ("game", false)
+    } else if qid_lower == "video" || q_lower == "video" {
+        ("video", false)
+    } else {
+        ("movie", false)
+    }
+}
+
+#[cfg(any(test, feature = "http"))]
+fn candidate_sort_key(cand: &SearchCandidate, query_lower: &str) -> (u8, u8) {
+    let title_lower = cand.title.trim().to_ascii_lowercase();
+    let match_tier = if !query_lower.is_empty() && title_lower == query_lower {
+        0
+    } else if !query_lower.is_empty() && title_lower.starts_with(query_lower) {
+        1
+    } else if !query_lower.is_empty() && title_lower.contains(query_lower) {
+        2
+    } else {
+        3
+    };
+    let type_tier = match cand.type_field.to_ascii_lowercase().as_str() {
+        "movie" | "series" => 0,
+        "episode" => 1,
+        "video" => 2,
+        "game" => 3,
+        _ => 2,
+    };
+    (match_tier, type_tier)
+}
+
+#[cfg(any(test, feature = "http"))]
+fn rank_search_candidates(candidates: &mut [SearchCandidate], query: &str) {
+    let query_lower = query.trim().to_ascii_lowercase();
+    candidates.sort_by_key(|c| candidate_sort_key(c, &query_lower));
+}
+
+#[cfg(any(test, feature = "http"))]
+fn parse_imdb_suggest_entries(raw: &str) -> Option<Vec<ImdbEntry>> {
+    let trimmed = raw.trim();
+    let json_slice = if trimmed.starts_with('{') {
+        trimmed
+    } else {
+        let start_idx = trimmed.find('{')?;
+        let end_idx = trimmed.rfind('}')?;
+        if start_idx >= end_idx {
+            return None;
+        }
+        &trimmed[start_idx..=end_idx]
+    };
+    let parsed: ImdbSuggestResponse = serde_json::from_str(json_slice).ok()?;
+    Some(
+        parsed
+            .d
+            .into_iter()
+            .filter(|e| e.id.as_deref().is_some_and(|id| id.starts_with("tt")))
+            .collect(),
+    )
+}
+
+#[cfg(any(test, feature = "http"))]
+fn parse_imdb_suggest_candidates(raw: &str, query: &str) -> Vec<SearchCandidate> {
+    let Some(entries) = parse_imdb_suggest_entries(raw) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for entry in entries {
+        let Some(imdb_id) = entry.id.filter(|id| id.starts_with("tt")) else {
+            continue;
+        };
+        let (type_field, _) = classify_imdb_entry_type(entry.q.as_deref(), entry.qid.as_deref());
+        let poster_url = entry
+            .i
+            .and_then(|img| img.image_url)
+            .filter(|u| !u.trim().is_empty());
+        let cand = SearchCandidate {
+            title: entry.l,
+            year: entry.y,
+            imdb_id,
+            type_field: type_field.to_string(),
+            poster_url,
+        };
+        if !results
+            .iter()
+            .any(|c: &SearchCandidate| c.imdb_id == cand.imdb_id)
+        {
+            results.push(cand);
+        }
+    }
+    rank_search_candidates(&mut results, query);
+    results
+}
+
+#[cfg(any(test, feature = "http"))]
+fn select_best_imdb_entry<'a>(entries: &'a [ImdbEntry], query: &str) -> Option<&'a ImdbEntry> {
+    let query_lower = query.trim().to_ascii_lowercase();
+    entries.iter().min_by_key(|entry| {
+        let (type_field, _) = classify_imdb_entry_type(entry.q.as_deref(), entry.qid.as_deref());
+        let title_lower = entry.l.trim().to_ascii_lowercase();
+        let match_tier = if !query_lower.is_empty() && title_lower == query_lower {
+            0u8
+        } else if !query_lower.is_empty() && title_lower.starts_with(&query_lower) {
+            1
+        } else if !query_lower.is_empty() && title_lower.contains(&query_lower) {
+            2
+        } else {
+            3
+        };
+        let type_tier = match type_field {
+            "movie" | "series" => 0u8,
+            "episode" => 1,
+            "video" => 2,
+            _ => 3,
+        };
+        (match_tier, type_tier)
+    })
+}
+
+#[cfg(any(test, feature = "http"))]
+fn strip_basic_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(feature = "http")]
+fn fetch_imdb_suggest_json(query: &str) -> Option<String> {
+    let clean = query.trim().to_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    let bucket = clean
+        .chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .unwrap_or('x');
+    let escaped_path = url_query_escape(&clean).replace('+', "%20");
+    let url = format!(
+        "https://v3.sg.media-imdb.com/suggestion/{}/{}.json",
+        bucket, escaped_path
+    );
+    let resp = shared_http_client().get(&url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    read_response_text_capped(resp, MAX_HTTP_JSON_BYTES).ok()
+}
+
+#[cfg(feature = "http")]
+fn enrich_series_metadata_from_tvmaze(meta: &mut FilmMetadata) {
+    #[derive(Deserialize)]
+    struct TvMazeRating {
+        average: Option<f64>,
+    }
+    #[derive(Deserialize)]
+    struct TvMazeImage {
+        original: Option<String>,
+        medium: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct TvMazeShowInfo {
+        genres: Option<Vec<String>>,
+        runtime: Option<u32>,
+        #[serde(rename = "averageRuntime")]
+        average_runtime: Option<u32>,
+        rating: Option<TvMazeRating>,
+        summary: Option<String>,
+        image: Option<TvMazeImage>,
+    }
+
+    let url = format!(
+        "https://api.tvmaze.com/singlesearch/shows?q={}",
+        url_query_escape(&meta.title)
+    );
+    let Ok(resp) = shared_http_client().get(&url).send() else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(text) = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES) else {
+        return;
+    };
+    let Ok(info) = serde_json::from_str::<TvMazeShowInfo>(&text) else {
+        return;
+    };
+    if meta.plot.is_none()
+        && let Some(raw_summary) = info.summary
+    {
+        let clean = strip_basic_html_tags(&raw_summary);
+        if !clean.is_empty() {
+            meta.plot = Some(clean);
+        }
+    }
+    if meta.genre.is_none()
+        && let Some(genres) = info.genres
+        && !genres.is_empty()
+    {
+        meta.genre = Some(genres.join(", "));
+    }
+    if meta.rating.is_none()
+        && let Some(avg) = info.rating.and_then(|r| r.average)
+    {
+        meta.rating = Some(format!("{:.1}", avg));
+    }
+    if meta.runtime_secs.is_none()
+        && let Some(mins) = info.runtime.or(info.average_runtime)
+        && mins > 0
+    {
+        meta.runtime_secs = Some((mins as f64) * 60.0);
+    }
+    if meta.poster_url.is_none()
+        && let Some(img) = info.image
+        && let Some(p_url) = img.original.or(img.medium)
+    {
+        meta.poster_url = Some(p_url);
+    }
+}
+
+#[cfg(feature = "http")]
+fn imdb_entry_to_film_metadata(entry: &ImdbEntry) -> FilmMetadata {
+    let (_, is_series) = classify_imdb_entry_type(entry.q.as_deref(), entry.qid.as_deref());
+    let poster_url = entry
+        .i
+        .as_ref()
+        .and_then(|img| img.image_url.clone())
+        .filter(|u| !u.trim().is_empty());
+    let actors = entry
+        .s
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut meta = FilmMetadata {
+        title: entry.l.clone(),
+        year: entry.y,
+        poster_url,
+        actors,
+        is_series,
+        ..Default::default()
+    };
+
+    if is_series {
+        enrich_series_metadata_from_tvmaze(&mut meta);
+    }
+
+    if let Some(ref p_url) = meta.poster_url
+        && let Ok(safe_url) = validate_safe_http_url(p_url)
+        && let Ok(resp) = shared_http_client().get(safe_url).send()
+        && resp.status().is_success()
+    {
+        meta.poster_bytes = read_response_bytes_capped(resp, MAX_HTTP_IMAGE_BYTES).ok();
+    }
+
+    meta
 }
 
 /// Parses an OMDb runtime string (e.g. `"137 min"`) into total seconds.
@@ -271,14 +567,12 @@ fn effective_omdb_key(custom_key: Option<&str>) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
-/// Fetches candidate search matches from OMDb for interactive UI selection.
+/// Fetches candidate search matches from OMDb (when an API key is configured) with automatic
+/// keyless fallback to IMDb Suggest v3, ranked with exact title matches first.
 pub fn fetch_search_candidates_with_key(
     query: &str,
     api_key: Option<&str>,
 ) -> Vec<SearchCandidate> {
-    let Some(key) = effective_omdb_key(api_key) else {
-        return Vec::new();
-    };
     let parsed_info = parse_season_disc_from_label(query);
     let mut search_terms = Vec::new();
 
@@ -295,47 +589,67 @@ pub fn fetch_search_candidates_with_key(
 
     #[cfg(not(feature = "http"))]
     {
-        let _ = (&key, &search_terms);
+        let _ = (effective_omdb_key(api_key), &search_terms);
         Vec::new()
     }
     #[cfg(feature = "http")]
     {
         let mut results = Vec::new();
-        for term in search_terms {
-            let url = format!(
-                "https://www.omdbapi.com/?s={}&apikey={}",
-                url_query_escape(&term),
-                url_query_escape(&key)
-            );
-            if let Ok(resp) = shared_http_client().get(&url).send()
-                && let Ok(text) = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES)
-                && let Ok(omdb_search) = serde_json::from_str::<OmdbSearchResponse>(&text)
-                && omdb_search.response.as_deref() == Some("True")
-                && let Some(items) = omdb_search.search
-            {
-                for item in &items {
-                    if item.title.is_some() && item.imdb_id.is_some() {
-                        let candidate = SearchCandidate::from(item);
-                        if !results.contains(&candidate) {
-                            results.push(candidate);
+
+        if let Some(key) = effective_omdb_key(api_key) {
+            for term in &search_terms {
+                let url = format!(
+                    "https://www.omdbapi.com/?s={}&apikey={}",
+                    url_query_escape(term),
+                    url_query_escape(&key)
+                );
+                if let Ok(resp) = shared_http_client().get(&url).send()
+                    && let Ok(text) = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES)
+                    && let Ok(omdb_search) = serde_json::from_str::<OmdbSearchResponse>(&text)
+                    && omdb_search.response.as_deref() == Some("True")
+                    && let Some(items) = omdb_search.search
+                {
+                    for item in &items {
+                        if item.title.is_some() && item.imdb_id.is_some() {
+                            let candidate = SearchCandidate::from(item);
+                            if !results.contains(&candidate) {
+                                results.push(candidate);
+                            }
                         }
                     }
                 }
+                if !results.is_empty() {
+                    break;
+                }
             }
-            if !results.is_empty() {
-                break;
+        }
+
+        if results.is_empty() {
+            for term in &search_terms {
+                if let Some(raw_json) = fetch_imdb_suggest_json(term) {
+                    let imdb_cands = parse_imdb_suggest_candidates(&raw_json, term);
+                    if !imdb_cands.is_empty() {
+                        results = imdb_cands;
+                        break;
+                    }
+                }
             }
+        }
+
+        if let Some(primary) = search_terms.first() {
+            rank_search_candidates(&mut results, primary);
         }
         results
     }
 }
 
-/// Fetches candidate search matches using `OMDB_API_KEY` environment variable if configured.
+/// Fetches candidate search matches using `OMDB_API_KEY` (when configured) or keyless IMDb Suggest.
 pub fn fetch_search_candidates(query: &str) -> Vec<SearchCandidate> {
     fetch_search_candidates_with_key(query, None)
 }
 
-/// Queries OMDb API by IMDb ID (`i=tt...`) using an optional custom API key.
+/// Queries OMDb API by IMDb ID (`i=tt...`) using an optional custom API key, falling back
+/// to keyless IMDb Suggest v3 (plus TVMaze enrichment for TV series) when no OMDb key is set.
 pub fn lookup_omdb_by_id_with_key(imdb_id: &str, api_key: Option<&str>) -> Option<FilmMetadata> {
     #[cfg(not(feature = "http"))]
     {
@@ -344,16 +658,29 @@ pub fn lookup_omdb_by_id_with_key(imdb_id: &str, api_key: Option<&str>) -> Optio
     }
     #[cfg(feature = "http")]
     {
-        let key = effective_omdb_key(api_key)?;
-        let url = format!(
-            "https://www.omdbapi.com/?i={}&apikey={}",
-            url_query_escape(imdb_id),
-            url_query_escape(&key)
-        );
-        let resp = shared_http_client().get(&url).send().ok()?;
-        let text = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES).ok()?;
-        let omdb: OmdbResponse = serde_json::from_str(&text).ok()?;
-        parse_omdb_response(omdb)
+        let clean_id = normalize_imdb_id(imdb_id)?;
+        if let Some(key) = effective_omdb_key(api_key) {
+            let url = format!(
+                "https://www.omdbapi.com/?i={}&apikey={}",
+                url_query_escape(&clean_id),
+                url_query_escape(&key)
+            );
+            if let Ok(resp) = shared_http_client().get(&url).send()
+                && let Ok(text) = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES)
+                && let Ok(omdb) = serde_json::from_str::<OmdbResponse>(&text)
+                && let Some(meta) = parse_omdb_response(omdb)
+            {
+                return Some(meta);
+            }
+        }
+
+        // Keyless fallback via IMDb Suggest v3 exact ID lookup (+ TVMaze details for TV series)
+        let raw_json = fetch_imdb_suggest_json(&clean_id)?;
+        let entries = parse_imdb_suggest_entries(&raw_json)?;
+        let matched = entries
+            .iter()
+            .find(|e| e.id.as_deref() == Some(clean_id.as_str()))?;
+        Some(imdb_entry_to_film_metadata(matched))
     }
 }
 
@@ -614,7 +941,7 @@ pub fn lookup_film_details_with_key(query: &str, api_key: Option<&str>) -> Resul
         return Ok(omdb_res);
     }
 
-    // Fallback to IMDb Suggest JSONP API (requires `http` feature)
+    // Fallback to keyless IMDb Suggest v3 API (requires `http` feature)
     #[cfg(not(feature = "http"))]
     {
         Err(anyhow!(
@@ -623,47 +950,15 @@ pub fn lookup_film_details_with_key(query: &str, api_key: Option<&str>) -> Resul
     }
     #[cfg(feature = "http")]
     {
-        let first_char = cleaned
-            .chars()
-            .next()
-            .ok_or_else(|| anyhow!("Empty query"))?;
-        let url = format!(
-            "https://sg.media-imdb.com/suggests/{}/{}.json",
-            first_char,
-            url_query_escape(&cleaned)
-        );
-
-        let resp = shared_http_client()
-            .get(&url)
-            .send()
-            .context("Failed to send request to IMDb Suggest API")?;
-        let response_text = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES)
-            .context("Failed to read response body from IMDb Suggest API")?;
-
-        let start_idx = response_text.find('{').ok_or_else(|| {
-            anyhow!("Invalid JSONP response from IMDb: opening bracket not found")
-        })?;
-        let end_idx = response_text.rfind('}').ok_or_else(|| {
-            anyhow!("Invalid JSONP response from IMDb: closing bracket not found")
-        })?;
-        if start_idx >= end_idx {
-            return Err(anyhow!("Invalid JSONP response bounds"));
+        for cand in &candidates {
+            if let Some(raw_json) = fetch_imdb_suggest_json(cand)
+                && let Some(entries) = parse_imdb_suggest_entries(&raw_json)
+                && let Some(best_match) = select_best_imdb_entry(&entries, cand)
+            {
+                return Ok(imdb_entry_to_film_metadata(best_match));
+            }
         }
-
-        let parsed: ImdbSuggestResponse = serde_json::from_str(&response_text[start_idx..=end_idx])
-            .context("Failed to parse IMDb Suggest JSON response")?;
-        let best_match = parsed
-            .d
-            .iter()
-            .find(|entry| entry.q.as_deref() == Some("feature"))
-            .or_else(|| parsed.d.first())
-            .ok_or_else(|| anyhow!("No match found on IMDb for query: {}", query))?;
-
-        Ok(FilmMetadata {
-            title: best_match.l.clone(),
-            year: best_match.y,
-            ..Default::default()
-        })
+        Err(anyhow!("No match found on IMDb for query: {}", query))
     }
 }
 
@@ -771,5 +1066,49 @@ mod tests {
         assert!(is_safe_tmdb_poster_path("/abc123.jpg"));
         assert!(!is_safe_tmdb_poster_path("/../evil.jpg"));
         assert!(!is_safe_tmdb_poster_path("https://evil.com/x.jpg"));
+    }
+
+    #[test]
+    fn test_imdb_suggest_ranking_prefers_exact_tv_series_over_unrelated_feature() {
+        // Real IMDb Suggest v3 payload structure returned for "Game Of Thrones"
+        let sample = r#"{
+            "d": [
+                {"id": "nm0000123", "l": "Some Actor", "s": "Actor"},
+                {"id": "tt31205904", "l": "Aegon's Conquest", "q": "feature", "qid": "movie", "y": 2029},
+                {"id": "tt3131362", "l": "Sex Game of Thrones", "q": "video", "qid": "video", "y": 2012},
+                {"i": {"imageUrl": "https://m.media-amazon.com/images/got.jpg"}, "id": "tt0944947", "l": "Game of Thrones", "q": "TV series", "qid": "tvSeries", "s": "Emilia Clarke, Peter Dinklage", "y": 2011},
+                {"id": "tt10090796", "l": "Game of Thrones: The Last Watch", "q": "TV movie", "qid": "tvMovie", "y": 2019},
+                {"id": "tt11198330", "l": "House of the Dragon", "q": "TV series", "qid": "tvSeries", "y": 2022}
+            ]
+        }"#;
+
+        let candidates = parse_imdb_suggest_candidates(sample, "Game Of Thrones");
+        // Non-title person entry (`nm...`) must be excluded
+        assert!(candidates.iter().all(|c| c.imdb_id.starts_with("tt")));
+        assert_eq!(candidates.len(), 5);
+        // Exact match "Game of Thrones" (2011, series) MUST rank #1 ahead of "Aegon's Conquest"
+        assert_eq!(candidates[0].imdb_id, "tt0944947");
+        assert_eq!(candidates[0].title, "Game of Thrones");
+        assert_eq!(candidates[0].year, Some(2011));
+        assert_eq!(candidates[0].type_field, "series");
+        assert_eq!(
+            candidates[0].poster_url.as_deref(),
+            Some("https://m.media-amazon.com/images/got.jpg")
+        );
+        // Prefix movie match beats unrelated feature & video entries
+        assert_eq!(candidates[1].imdb_id, "tt10090796");
+
+        let entries = parse_imdb_suggest_entries(sample).unwrap();
+        let best = select_best_imdb_entry(&entries, "Game Of Thrones").unwrap();
+        assert_eq!(best.id.as_deref(), Some("tt0944947"));
+        assert_eq!(best.l, "Game of Thrones");
+        assert_eq!(
+            classify_imdb_entry_type(best.q.as_deref(), best.qid.as_deref()),
+            ("series", true)
+        );
+        assert_eq!(
+            strip_basic_html_tags("<p>Based on <i>A Song of Ice</i> &amp; Fire.</p>"),
+            "Based on A Song of Ice & Fire."
+        );
     }
 }
