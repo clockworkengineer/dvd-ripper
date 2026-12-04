@@ -1,3 +1,5 @@
+//! Use case for executing single movie or TV episode ripping jobs.
+
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,12 +14,19 @@ use crate::domain::ports::transcoder::{ProgressObserver, TranscodeJob, Transcode
 /// Request parameter object for executing a single movie or episode ripping job.
 #[derive(Debug, Clone)]
 pub struct RipSingleTitleRequest {
+    /// Path to the source optical drive or mounted DVD folder.
     pub source_dvd: PathBuf,
+    /// 1-based DVD title number to extract.
     pub title_number: u32,
+    /// Destination path for the ripped output file.
     pub output_path: PathBuf,
+    /// Human-readable title displayed in logs, history records, and notifications.
     pub display_title: String,
+    /// Expected runtime in seconds used to compute progress percentages, if known.
     pub expected_duration_secs: Option<f64>,
+    /// Optional resolved film or series metadata used for NFO sidecar generation.
     pub metadata: Option<FilmMetadata>,
+    /// Minimum required free disk space in gigabytes on the destination partition.
     pub min_free_gb: u64,
 }
 
@@ -68,6 +77,7 @@ pub struct RipSingleTitleRequestBuilder {
 }
 
 impl RipSingleTitleRequestBuilder {
+    /// Creates a new [`RipSingleTitleRequestBuilder`] for the given disc path, title index, and output path.
     pub fn new(
         source_dvd: impl Into<PathBuf>,
         title_number: u32,
@@ -84,26 +94,31 @@ impl RipSingleTitleRequestBuilder {
         }
     }
 
+    /// Sets the human-readable display title for logs, notifications, and history records.
     pub fn display_title(mut self, title: impl Into<String>) -> Self {
         self.display_title = Some(title.into());
         self
     }
 
+    /// Sets the expected title duration in seconds for progress reporting.
     pub fn expected_duration(mut self, secs: f64) -> Self {
         self.expected_duration_secs = Some(secs);
         self
     }
 
+    /// Attaches resolved [`FilmMetadata`] for NFO sidecar generation and media classification.
     pub fn metadata(mut self, metadata: FilmMetadata) -> Self {
         self.metadata = Some(metadata);
         self
     }
 
+    /// Sets the minimum required free disk space threshold in gigabytes.
     pub fn min_free_gb(mut self, gb: u64) -> Self {
         self.min_free_gb = gb;
         self
     }
 
+    /// Finalizes and returns the configured [`RipSingleTitleRequest`].
     pub fn build(self) -> Result<RipSingleTitleRequest> {
         let display_title = self.display_title.unwrap_or_else(|| {
             self.output_path
@@ -137,6 +152,7 @@ pub struct RipSingleTitleUseCase {
 }
 
 impl RipSingleTitleUseCase {
+    /// Creates a new [`RipSingleTitleUseCase`] with the required domain port implementations.
     pub fn new(
         transcoder: Arc<dyn Transcoder>,
         notifier: Arc<dyn Notifier>,
@@ -198,8 +214,11 @@ impl RipSingleTitleUseCase {
             codec: None,
         };
 
-        self.lifecycle
-            .execute(&spec, cancel_flag.as_ref(), |_| None, || {
+        self.lifecycle.execute(
+            &spec,
+            cancel_flag.as_ref(),
+            |_| None,
+            || {
                 let job = TranscodeJob {
                     source_dvd: &request.source_dvd,
                     title_number: request.title_number,
@@ -222,6 +241,7 @@ impl RipSingleTitleUseCase {
                     obs.on_title_complete(request.title_number, &request.output_path);
                 }
                 Ok(())
-            })
+            },
+        )
     }
 }

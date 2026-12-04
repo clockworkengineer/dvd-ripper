@@ -19,6 +19,7 @@ pub fn is_tesseract_available(tesseract_bin: &str) -> bool {
 /// Tesseract-backed OCR processor implementing domain character recognition.
 #[derive(Debug, Clone)]
 pub struct TesseractOcrService {
+    /// Path or command name of the `tesseract` executable.
     pub binary_path: String,
 }
 
@@ -29,6 +30,7 @@ impl Default for TesseractOcrService {
 }
 
 impl TesseractOcrService {
+    /// Creates a new `TesseractOcrService` configured with the given binary path or name.
     pub fn new(binary_path: impl Into<String>) -> Self {
         Self {
             binary_path: binary_path.into(),

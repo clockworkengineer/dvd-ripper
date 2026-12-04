@@ -47,7 +47,9 @@ pub fn run_drive_benchmark(
     let time_sec = extract_kv_field(&stderr, "time=")
         .and_then(parse_duration)
         .unwrap_or(duration_secs as f64);
-    let fps = extract_kv_field(&stderr, "fps=").unwrap_or("N/A").to_string();
+    let fps = extract_kv_field(&stderr, "fps=")
+        .unwrap_or("N/A")
+        .to_string();
 
     let est_bytes = (time_sec * 6_000_000.0 / 8.0) as u64;
     let read_speed_mbps = (est_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
@@ -72,6 +74,7 @@ pub struct FfmpegDriveBenchmarkService {
 }
 
 impl FfmpegDriveBenchmarkService {
+    /// Creates a new `FfmpegDriveBenchmarkService` backed by the specified `ffmpeg` executable.
     pub fn new(ffmpeg_path: impl Into<String>) -> Self {
         Self {
             ffmpeg_path: ffmpeg_path.into(),

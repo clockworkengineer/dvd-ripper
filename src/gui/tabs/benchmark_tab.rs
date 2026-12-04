@@ -133,12 +133,7 @@ mod tests {
                     None,
                 );
                 assert!(!render_benchmark_tab(
-                    ui,
-                    &mut drive,
-                    &drives,
-                    &dvd_ctx,
-                    None,
-                    false,
+                    ui, &mut drive, &drives, &dvd_ctx, None, false,
                 ));
 
                 let report = crate::domain::entities::disc::DriveBenchmarkReport {

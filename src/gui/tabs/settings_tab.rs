@@ -10,35 +10,60 @@ use eframe::egui;
 
 /// Borrowed mutable state slice rendered by the Settings tab.
 pub struct SettingsTabState<'a> {
+    /// Default root output directory for ripped media.
     pub out_dir: &'a mut String,
+    /// Subdirectory name under `out_dir` for movie outputs.
     pub films_dir: &'a mut String,
+    /// Subdirectory name under `out_dir` for TV series outputs.
     pub tv_dir: &'a mut String,
+    /// Default video codec identifier.
     pub codec: &'a mut String,
+    /// Default encoding profile name.
     pub profile: &'a mut String,
+    /// Default encoder speed preset name.
     pub preset: &'a mut String,
+    /// Selected ripping/transcoding engine identifier.
     pub engine: &'a mut String,
+    /// Configured path to the `HandBrakeCLI` executable.
     pub handbrake_path: &'a mut String,
+    /// Configured path to the `makemkvcon` executable.
     pub makemkv_path: &'a mut String,
+    /// Whether EBU R128 audio loudness normalization is enabled by default.
     pub normalize_audio: &'a mut bool,
+    /// Target integrated loudness in LUFS when audio normalization is enabled.
     pub norm_target: &'a mut f64,
+    /// Whether software encoding fallback is enabled when hardware acceleration fails.
     pub hwaccel_fallback: &'a mut bool,
+    /// Minimum required free disk space in gigabytes before starting a rip.
     pub min_free_gb: &'a mut u64,
+    /// Optional HTTP webhook URL notified upon rip completion or failure.
     pub webhook_url: &'a mut String,
+    /// Whether to skip automatically ejecting the optical tray after ripping finishes.
     pub no_eject: &'a mut bool,
+    /// Whether to compute and write a SHA-256 checksum file alongside each rip.
     pub checksum: &'a mut bool,
+    /// Whether to generate a media-server `.nfo` metadata sidecar file.
     pub nfo: &'a mut bool,
+    /// Whether persistent file logging of console output is enabled.
     pub file_log_enabled: &'a mut bool,
+    /// Destination file path used when file logging is enabled.
     pub log_file: &'a mut String,
 }
 
 /// Typed user action emitted by the Settings tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTabAction {
+    /// Opens an OS folder picker for the default output directory.
     BrowseOutDir,
+    /// Opens an OS file picker to locate the `HandBrakeCLI` binary.
     BrowseHandBrake,
+    /// Opens an OS file picker to locate the `makemkvcon` binary.
     BrowseMakeMkv,
+    /// Opens an OS file picker to choose the persistent log file path.
     BrowseLogFile,
+    /// Opens the configured log file in the OS default viewer.
     OpenLogFile,
+    /// Resets all application settings back to factory defaults.
     ResetDefaults,
 }
 

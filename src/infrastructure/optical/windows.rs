@@ -1,3 +1,5 @@
+//! Physical optical drive, drive detector, disc inspector, and tray controller adapters.
+
 use crate::domain::entities::disc::{DiscCopyProtectionReport, DvdTitleInfo};
 use crate::domain::ports::optical_drive::{
     DiscInspector, DriveDetector, DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber,
@@ -9,11 +11,14 @@ use std::path::{Path, PathBuf};
 /// Concrete OpticalDrive implementation for Windows / POSIX environments.
 #[derive(Debug, Clone)]
 pub struct PhysicalOpticalDrive {
+    /// Root mount path or device path of the physical optical drive.
     pub drive_path: PathBuf,
+    /// Path or executable name of the `ffmpeg` binary used for title probing.
     pub ffmpeg_path: String,
 }
 
 impl PhysicalOpticalDrive {
+    /// Creates a new `PhysicalOpticalDrive` bound to `drive_path` and `ffmpeg_path`.
     pub fn new(drive_path: impl Into<PathBuf>, ffmpeg_path: impl Into<String>) -> Self {
         Self {
             drive_path: drive_path.into(),
@@ -93,6 +98,7 @@ impl TrayController for PhysicalOpticalDrive {
 pub struct SystemDriveDetector;
 
 impl SystemDriveDetector {
+    /// Creates a new `SystemDriveDetector` instance.
     pub fn new() -> Self {
         Self
     }
@@ -113,6 +119,7 @@ impl DriveDetector for SystemDriveDetector {
 pub struct SystemDiscInspector;
 
 impl SystemDiscInspector {
+    /// Creates a new `SystemDiscInspector` instance.
     pub fn new() -> Self {
         Self
     }
@@ -139,6 +146,7 @@ impl DiscInspector for SystemDiscInspector {
 pub struct SystemTrayController;
 
 impl SystemTrayController {
+    /// Creates a new `SystemTrayController` instance.
     pub fn new() -> Self {
         Self
     }
@@ -213,8 +221,17 @@ mod tests {
     #[test]
     fn test_tray_controller_invocation() {
         let controller = SystemTrayController::new();
-        let _ = controller.eject_tray(Path::new("Z:\\"));
-        let _ = controller.close_tray(Path::new("Z:\\"));
-        let _ = controller.spindown(Path::new("Z:\\"));
+        // Use a non-drive path so no physical optical tray is ever touched on the host machine
+        let non_drive = Path::new("/nonexistent/not-a-drive");
+        #[cfg(target_os = "windows")]
+        {
+            assert!(controller.eject_tray(non_drive).is_err());
+            assert!(controller.close_tray(non_drive).is_err());
+            assert!(controller.spindown(non_drive).is_ok());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = controller.spindown(non_drive);
+        }
     }
 }

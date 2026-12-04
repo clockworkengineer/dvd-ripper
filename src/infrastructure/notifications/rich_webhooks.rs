@@ -85,7 +85,20 @@ pub fn build_discord_rich_embed(
     serde_json::to_string(&payload).unwrap_or_default()
 }
 
-/// Formats a Telegram Bot API HTML payload (`sendMessage`).
+fn escape_telegram_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats a Telegram Bot API HTML payload (`sendMessage`) with HTML-escaped user content.
 #[must_use]
 pub fn build_telegram_html_payload(
     chat_id: &str,
@@ -98,11 +111,14 @@ pub fn build_telegram_html_payload(
 
     let mut text = format!(
         "<b>{} DVD Ripper</b>\n<b>Title:</b> <code>{}</code>\n<b>Status:</b> {}\n<b>Message:</b> {}",
-        status_icon, title, status, message
+        status_icon,
+        escape_telegram_html(title),
+        escape_telegram_html(status),
+        escape_telegram_html(message)
     );
 
     if let Some(dur) = duration_str {
-        text.push_str(&format!("\n<b>Duration:</b> {}", dur));
+        text.push_str(&format!("\n<b>Duration:</b> {}", escape_telegram_html(dur)));
     }
 
     let payload = json!({

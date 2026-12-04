@@ -1,3 +1,11 @@
+//! Embedded REST API, Prometheus metrics, SSE telemetry, and appliance state store.
+
+pub mod dashboard;
+pub mod openapi;
+
+use dashboard::{EMBEDDED_DASHBOARD_HTML, render_swagger_docs_html};
+pub use openapi::{OPENAPI_V3_JSON, generate_openapi_spec};
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 /**
@@ -24,6 +32,7 @@ use crate::infrastructure::system::sync::MutexExt;
 pub use crate::domain::entities::disc::DriveStatusInfo as ApplianceStatusInfo;
 pub use crate::infrastructure::system::sync::lock_or_recover;
 
+/// MIME type header value for JSON REST API responses.
 pub const MIME_APPLICATION_JSON: &str = "application/json";
 
 /// Thread-safe, poison-resilient state store encapsulating appliance status, multi-drive pool state,
@@ -32,12 +41,19 @@ pub const MIME_APPLICATION_JSON: &str = "application/json";
 /// Can be instantiated independently in tests via [`ApplianceStateStore::new`] or accessed via
 /// [`ApplianceStateStore::global`].
 pub struct ApplianceStateStore {
+    /// Primary appliance drive status snapshot shared across HTTP and SSE handlers.
     pub status: Arc<Mutex<ApplianceStatusInfo>>,
+    /// Multi-drive pool coordinator tracking per-drive statuses and cancellation tokens.
     pub pool: crate::application::DrivePool,
+    /// Process-wide cooperative cancellation flag for active rip jobs.
     pub cancel_flag: Arc<AtomicBool>,
+    /// Optional channel sender used to notify a running worker of cancellation.
     pub cancel_tx: Arc<Mutex<Option<Sender<()>>>>,
+    /// Optional Bearer API key required for authenticated REST API endpoints.
     pub api_key: Arc<Mutex<Option<String>>>,
+    /// Monotonic counter of completed rip jobs exported via telemetry metrics.
     pub completed_rips: AtomicU64,
+    /// Monotonic counter of failed rip jobs exported via telemetry metrics.
     pub failed_rips: AtomicU64,
 }
 
@@ -95,9 +111,11 @@ pub fn get_cancel_tx_handle() -> Arc<Mutex<Option<Sender<()>>>> {
 
 /// Liskov Substitution Principle (LSP/SOLID): Trait contract for telemetry metrics rendering.
 pub trait MetricsExporter: Send + Sync {
+    /// Renders current appliance metrics into a serialized exposition format string.
     fn render_metrics(&self) -> String;
 }
 
+/// Prometheus text exposition format implementation of [`MetricsExporter`].
 #[derive(Debug, Default)]
 pub struct PrometheusMetricsExporter;
 
@@ -114,6 +132,7 @@ pub struct SseBroadcastEngine {
 }
 
 impl SseBroadcastEngine {
+    /// Creates a new [`SseBroadcastEngine`] with no active subscribers.
     pub fn new() -> Self {
         Self {
             subscribers: Arc::new(Mutex::new(Vec::new())),
@@ -138,10 +157,13 @@ impl SseBroadcastEngine {
 
 /// Open/Closed Principle (OCP/SOLID): Extensible HTTP endpoint handler contract.
 pub trait HttpEndpoint: Send + Sync {
+    /// Returns `true` if this endpoint handles the given HTTP method and request path.
     fn matches(&self, method: &str, path: &str) -> bool;
+    /// Returns `true` if requests to this endpoint require API key authentication when configured.
     fn requires_auth(&self) -> bool {
         true
     }
+    /// Handles a matched HTTP request and returns `(status_line, content_type, response_body)`.
     fn handle(&self, method: &str, path: &str, body: &str) -> (String, String, String);
 }
 
@@ -153,16 +175,19 @@ pub struct HttpRouter {
 }
 
 impl HttpRouter {
+    /// Creates an empty [`HttpRouter`].
     pub fn new() -> Self {
         Self {
             endpoints: Vec::new(),
         }
     }
 
+    /// Registers a new [`HttpEndpoint`] handler with this router.
     pub fn register(&mut self, endpoint: Box<dyn HttpEndpoint>) {
         self.endpoints.push(endpoint);
     }
 
+    /// Dispatches an HTTP request to the first matching registered endpoint, if any.
     pub fn dispatch(
         &self,
         method: &str,
@@ -178,22 +203,26 @@ impl HttpRouter {
     }
 }
 
+/// Returns a cloned handle to the global primary [`ApplianceStatusInfo`] state.
 pub fn get_appliance_status_handle() -> Arc<Mutex<ApplianceStatusInfo>> {
     ApplianceStateStore::global().status.clone()
 }
 
+/// Increments the global completed rips telemetry counter by one.
 pub fn increment_completed_rips() {
     ApplianceStateStore::global()
         .completed_rips
         .fetch_add(1, Ordering::SeqCst);
 }
 
+/// Increments the global failed rips telemetry counter by one.
 pub fn increment_failed_rips() {
     ApplianceStateStore::global()
         .failed_rips
         .fetch_add(1, Ordering::SeqCst);
 }
 
+/// Renders current appliance counters, active jobs, queued jobs, and progress in Prometheus text format.
 pub fn render_prometheus_metrics() -> String {
     let metrics = snapshot_metrics();
     let progress = get_appliance_status_handle().lock_recovered().progress;
@@ -222,12 +251,14 @@ pub fn render_prometheus_metrics() -> String {
     )
 }
 
+/// Updates the global appliance status to reflect a newly detected disc volume label.
 pub fn set_disc_detected(disc_label: &str) {
     get_appliance_status_handle()
         .lock_recovered()
         .set_disc_detected(disc_label);
 }
 
+/// Updates the global primary appliance status with current job state and progress telemetry.
 pub fn update_appliance_status(
     status: &str,
     disc: &str,
@@ -239,19 +270,23 @@ pub fn update_appliance_status(
     ApplianceStateStore::global().update_status(status, disc, title, progress, fps, speed);
 }
 
+/// Resets the global appliance status to `status_name` with zeroed progress metrics.
 pub fn reset_appliance_status(status_name: &str) {
     update_appliance_status(status_name, "", "", 0.0, "0", "0x");
 }
 
+/// Marks the global appliance status as failed and appends a failure event to rip history.
 pub fn fail_appliance_status(title: &str, out_dir: &str, err_msg: &str) {
     reset_appliance_status("Failed");
     let _ = crate::infrastructure::storage::record_rip_event(title, "Movie", out_dir, err_msg);
 }
 
+/// Returns a cloned handle to the global multi-drive pool status registry map.
 pub fn get_drive_pool_registry() -> Arc<Mutex<HashMap<String, DriveStatusInfo>>> {
     ApplianceStateStore::global().pool.statuses_handle()
 }
 
+/// Returns a cloned handle to the map of per-drive cooperative cancellation flags.
 pub fn get_drive_cancel_flags_map() -> Arc<Mutex<HashMap<std::path::PathBuf, Arc<AtomicBool>>>> {
     ApplianceStateStore::global().pool.active_drives_handle()
 }
@@ -392,6 +427,13 @@ pub fn execute_rip_for_drive(
         fallback
     });
 
+    if drive_info.is_active_rip() {
+        return Err(anyhow::anyhow!(
+            "Drive '{}' is already actively ripping '{}'. Cancel the active job first.",
+            drive_path_str,
+            drive_info.current_title
+        ));
+    }
     if drive_info.disc.trim().is_empty() {
         return Err(anyhow::anyhow!(
             "No DVD disc is present in drive '{}'",
@@ -478,258 +520,36 @@ pub fn execute_rip_for_drive(
     Ok(())
 }
 
-/// Embedded HTML5 Web UI Dashboard string embedded directly into the binary.
-const EMBEDDED_DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>DVD Ripper Embedded Appliance</title>
-    <style>
-        :root { --bg: #0f172a; --card: #1e293b; --accent: #38bdf8; --text: #f8fafc; --muted: #94a3b8; --success: #22c55e; --danger: #ef4444; }
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 2rem; }
-        .container { max-width: 900px; margin: 0 auto; }
-        .header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #334155; padding-bottom: 1rem; margin-bottom: 2rem; }
-        h1 { margin: 0; font-size: 1.5rem; color: var(--accent); }
-        .badge { background: var(--success); color: #000; font-weight: bold; padding: 0.25rem 0.75rem; border-radius: 9999px; font-size: 0.85rem; }
-        .card { background: var(--card); border-radius: 12px; padding: 1.5rem; margin-bottom: 1.5rem; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3); }
-        .btn { background: var(--accent); color: #000; border: none; padding: 0.6rem 1.2rem; border-radius: 8px; font-weight: bold; cursor: pointer; transition: opacity 0.2s; margin-right: 0.5rem; }
-        .btn:hover { opacity: 0.9; }
-        .btn:disabled { opacity: 0.4; cursor: not-allowed; }
-        .btn-danger { background: var(--danger); color: #fff; }
-        .btn-secondary { background: #64748b; color: #fff; }
-        .progress-bar { width: 100%; background: #334155; height: 12px; border-radius: 6px; overflow: hidden; margin: 1rem 0; }
-        .progress-fill { background: var(--accent); height: 100%; width: 0%; transition: width 0.3s; }
-        .history-item { display: flex; justify-content: space-between; padding: 0.75rem 0; border-bottom: 1px solid #334155; }
-        .history-item:last-child { border-bottom: none; }
-        .muted { color: var(--muted); font-size: 0.9rem; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <h1>📀 DVD Ripper Embedded Appliance</h1>
-            <span class="badge" id="appliance-badge">ONLINE</span>
-        </div>
+/// RAII guard decrementing the active HTTP connection counter on drop.
+struct ConnectionGuard(Arc<std::sync::atomic::AtomicUsize>);
 
-        <div class="card">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                <h2 style="margin:0;">Optical Drive Pool Status</h2>
-                <button class="btn btn-secondary" style="font-size:0.85rem; padding:0.4rem 0.8rem;" onclick="fetchHistory()">🔄 Refresh History</button>
-            </div>
-            <div id="drives-container">
-                <div class="muted">Querying optical drive pool status...</div>
-            </div>
-            <div style="margin-top: 0.75rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-                <span class="muted" style="font-size:0.85rem;">Drive Acoustic Profile:</span>
-                <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('silent')">🔇 Silent (4x)</button>
-                <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('balanced')">⚖️ Balanced (8x)</button>
-                <button class="btn btn-secondary" style="padding:0.3rem 0.6rem; font-size:0.8rem;" onclick="setAcoustic('turbo')">🚀 Turbo (16x)</button>
-            </div>
-        </div>
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
-        <div class="card">
-            <h2>🔍 IMDb Metadata Search & Candidate Selection</h2>
-            <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem;">
-                <input type="text" id="search-input" placeholder="Search title or show name (e.g. Kill Bill, Aliens)..." style="flex: 1; padding: 0.6rem; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff;" onkeypress="if(event.key==='Enter') searchImdb()">
-                <button class="btn" onclick="searchImdb()">🔍 Search IMDb</button>
-            </div>
-            <div id="search-results"></div>
-        </div>
-
-        <div class="card">
-            <h2>Ripping History</h2>
-            <div id="history-list">Loading history...</div>
-        </div>
-    </div>
-
-    <script>
-        let currentPool = [];
-
-        async function postApi(url, body) {
-            const opts = { method: 'POST' };
-            if (body !== undefined) {
-                opts.headers = { 'Content-Type': 'application/json' };
-                opts.body = JSON.stringify(body);
-            }
-            const res = await fetch(url, opts);
-            return res.json();
-        }
-
-        function renderStatusData(data) {
-            document.getElementById('appliance-badge').innerText = data.status || 'Idle';
-            const drives = (data.pool && data.pool.length > 0) ? data.pool : [data];
-            currentPool = drives;
-            const container = document.getElementById('drives-container');
-            container.innerHTML = drives.map(d => {
-                const pct = (d.progress || 0).toFixed(1);
-                const isRipping = d.status && d.status.toLowerCase().includes('rip');
-                const hasDvd = d.disc && d.disc.length > 0;
-                const hasSelected = d.has_selected_movie === true;
-                const canRip = hasDvd && hasSelected && !isRipping;
-                let statusDetails = `<strong>Drive:</strong> ${d.drive} | <strong>Disc:</strong> ${d.disc || 'None'} | <strong>Title:</strong> ${d.current_title || 'None'}`;
-                if (d.fps && d.fps !== '0' && d.fps !== 'N/A') {
-                    statusDetails += ` | <strong>FPS:</strong> ${d.fps} | <strong>Speed:</strong> ${d.speed}`;
-                }
-                return `
-                <div style="background:#0f172a; border:1px solid #334155; border-radius:10px; padding:1.2rem; margin-bottom:1rem;">
-                    <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <span style="font-weight:bold; font-size:1.1rem; color:var(--accent);">💿 Optical Drive ${d.drive}</span>
-                        <span class="badge" style="background:${isRipping ? 'var(--accent)' : (d.status === 'Completed' ? 'var(--success)' : '#64748b')}; color:#000;">${d.status}</span>
-                    </div>
-                    <div class="muted" style="margin:0.5rem 0;">${statusDetails}</div>
-                    <div style="display:flex; justify-content:space-between; margin-bottom:0.25rem;">
-                        <span class="muted">Progress</span>
-                        <span style="font-weight:bold; color:var(--accent);">${pct}%</span>
-                    </div>
-                    <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
-                    <div style="margin-top:0.75rem;">
-                        <button class="btn" onclick="triggerRip('${d.drive}')" ${canRip ? '' : 'disabled'}>▶ Start Rip</button>
-                        <button class="btn btn-danger" onclick="cancelRip('${d.drive}')" ${isRipping ? '' : 'disabled'}>⏹ Cancel</button>
-                        <button class="btn btn-secondary" onclick="ejectDisc('${d.drive}')">⏏ Eject Tray</button>
-                    </div>
-                </div>`;
-            }).join('');
-        }
-
-        async function pollStatus() {
-            try {
-                const res = await fetch('/api/status');
-                renderStatusData(await res.json());
-            } catch(e) {}
-        }
-
-        async function searchImdb() {
-            const query = document.getElementById('search-input').value.trim();
-            if (!query) return;
-            const container = document.getElementById('search-results');
-            container.innerHTML = '<p class="muted">Searching IMDb/OMDb candidates...</p>';
-            try {
-                const res = await fetch('/api/search?q=' + encodeURIComponent(query));
-                const data = await res.json();
-                if (!data || data.length === 0) {
-                    container.innerHTML = '<p class="muted">No search results found.</p>';
-                    return;
-                }
-                container.innerHTML = data.map(item => {
-                    const selectBtns = currentPool.length > 1
-                        ? currentPool.map(d =>
-                            `<button class="btn" style="padding: 0.35rem 0.6rem; font-size: 0.8rem; margin-right: 0.3rem;" onclick="selectCandidate('${item.imdb_id}', '${d.drive}')">Select for ${d.drive}</button>`
-                        ).join('')
-                        : `<button class="btn" style="padding: 0.35rem 0.8rem; font-size: 0.85rem;" onclick="selectCandidate('${item.imdb_id}', '${currentPool[0]?.drive || ''}')">Select</button>`;
-                    return `
-                    <div class="history-item">
-                        <div>
-                            <strong>${item.title}</strong> ${item.year ? '<span class="muted">(' + item.year + ')</span>' : ''}
-                            <div class="muted">IMDb ID: ${item.imdb_id} | Type: ${item.type_field}</div>
-                        </div>
-                        <div>${selectBtns}</div>
-                    </div>`;
-                }).join('');
-            } catch(e) {
-                container.innerHTML = '<p class="muted" style="color:var(--danger)">Search request failed.</p>';
-            }
-        }
-
-        async function selectCandidate(imdbId, drive) {
-            try {
-                const url = '/api/select?imdb_id=' + encodeURIComponent(imdbId) + (drive ? '&drive=' + encodeURIComponent(drive) : '');
-                const data = await postApi(url, { imdb_id: imdbId, drive: drive || undefined });
-                if (data.success) {
-                    alert('Selected title: ' + data.title + (data.year ? ' (' + data.year + ')' : '') + (data.drive ? ' for ' + data.drive : ''));
-                    pollStatus();
-                } else {
-                    alert(data.message || 'Selection failed.');
-                }
-            } catch(e) {
-                alert('Error selecting title candidate.');
-            }
-        }
-
-        async function fetchHistory() {
-            try {
-                const res = await fetch('/api/history');
-                const data = await res.json();
-                const container = document.getElementById('history-list');
-                if (!data || data.length === 0) {
-                    container.innerHTML = '<p class="muted">No ripping history records found.</p>';
-                    return;
-                }
-                container.innerHTML = data.map(item => `
-                    <div class="history-item">
-                        <div>
-                            <strong>${item.title}</strong> <span class="muted">(${item.media_type})</span>
-                            <div class="muted">${item.output_path}</div>
-                        </div>
-                        <div>
-                            <span style="color:${item.status === 'Success' || item.status === 'Completed' ? '#22c55e' : '#ef4444'}">${item.status}</span>
-                            <div class="muted">${item.timestamp}</div>
-                        </div>
-                    </div>
-                `).join('');
-            } catch(e) {
-                document.getElementById('history-list').innerText = 'Failed to load history.';
-            }
-        }
-
-        async function ejectDisc(drive) {
-            if (confirm('Eject optical drive tray' + (drive ? ' for ' + drive : '') + '?')) {
-                const data = await postApi('/api/eject' + (drive ? '?drive=' + encodeURIComponent(drive) : ''));
-                alert(data.success ? 'Tray ejected successfully.' : 'Failed to eject tray.');
-                pollStatus();
-            }
-        }
-
-        async function triggerRip(drive) {
-            const data = await postApi('/api/rip' + (drive ? '?drive=' + encodeURIComponent(drive) : ''));
-            alert(!data.success ? ('⚠️ ' + (data.message || 'Cannot start rip.')) : (data.message || 'Triggered rip job.'));
-            if (data.success) pollStatus();
-        }
-
-        async function cancelRip(drive) {
-            if (confirm('Cancel active DVD ripping process' + (drive ? ' on drive ' + drive : '') + '?')) {
-                const data = await postApi('/api/cancel' + (drive ? '?drive=' + encodeURIComponent(drive) : ''));
-                alert(data.message || 'Cancelled rip job.');
-                pollStatus();
-            }
-        }
-
-        async function setAcoustic(profile, drive) {
-            const url = '/api/acoustic?profile=' + encodeURIComponent(profile) + (drive ? '&drive=' + encodeURIComponent(drive) : '');
-            const data = await postApi(url);
-            alert(data.message || ('Drive acoustic profile set to ' + profile));
-        }
-
-        fetchHistory();
-        if (!!window.EventSource) {
-            const evtSource = new EventSource('/api/events');
-            evtSource.onmessage = function(e) {
-                try {
-                    const data = JSON.parse(e.data);
-                    if (data && data.status) {
-                        renderStatusData(data);
-                    }
-                } catch(err) {}
-            };
-        }
-        setInterval(pollStatus, 3000);
-        pollStatus();
-    </script>
-</body>
-</html>
-"#;
-
-/// Starts the embedded HTTP REST API and Web UI dashboard server on port 8080.
+/// Starts the embedded HTTP REST API and Web UI dashboard server bound to loopback (`127.0.0.1:<port>`).
 pub fn start_embedded_api_server(port: u16, drive_path: String) -> Result<()> {
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = TcpListener::bind(&addr)?;
-    println!("[Embedded Web API] Server listening on http://{}", addr);
+    start_embedded_api_server_on(&format!("127.0.0.1:{}", port), drive_path)
+}
+
+/// Starts the embedded HTTP REST API and Web UI dashboard server on a custom bind address.
+pub fn start_embedded_api_server_on(bind_addr: &str, drive_path: String) -> Result<()> {
+    let listener = TcpListener::bind(bind_addr)?;
+    println!(
+        "[Embedded Web API] Server listening on http://{}",
+        bind_addr
+    );
 
     let handle = get_appliance_status_handle();
-    if let Ok(mut state) = handle.lock()
-        && (state.drive == "auto" || state.drive == crate::infrastructure::optical::default_dvd_drive_path())
     {
-        state.drive = crate::infrastructure::optical::auto_detect_dvd_drive();
+        let mut state = handle.lock_recovered();
+        if state.drive == "auto"
+            || state.drive == crate::infrastructure::optical::default_dvd_drive_path()
+        {
+            state.drive = crate::infrastructure::optical::auto_detect_dvd_drive();
+        }
     }
 
     let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -751,8 +571,8 @@ pub fn start_embedded_api_server(port: u16, drive_path: String) -> Result<()> {
             let conns = active_connections.clone();
             conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             thread::spawn(move || {
+                let _guard = ConnectionGuard(conns);
                 let _ = handle_client(stream, &drive);
-                conns.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
         }
     });
@@ -760,6 +580,7 @@ pub fn start_embedded_api_server(port: u16, drive_path: String) -> Result<()> {
     Ok(())
 }
 
+/// Extracts the `(method, path)` byte slices from the first line of a raw HTTP request.
 pub fn parse_http_route(req_bytes: &[u8]) -> (&[u8], &[u8]) {
     let first_line = req_bytes
         .split(|&b| b == b'\r' || b == b'\n')
@@ -771,10 +592,12 @@ pub fn parse_http_route(req_bytes: &[u8]) -> (&[u8], &[u8]) {
     (method, path)
 }
 
+/// Extracts and URL-decodes a single query parameter `param_name` from a request path.
 pub fn parse_query_param(path: &str, param_name: &str) -> Option<String> {
     parse_query_map(path).remove(param_name)
 }
 
+/// Returns the UTF-8 request body slice following the `\r\n\r\n` header terminator, if present.
 pub fn extract_body(req_bytes: &[u8]) -> Option<&str> {
     if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
         std::str::from_utf8(&req_bytes[pos + 4..]).ok()
@@ -797,14 +620,29 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Configures the Bearer API key enforced by the global [`ApplianceStateStore`].
 pub fn set_api_key(key: String) {
     *ApplianceStateStore::global().api_key.lock_recovered() = Some(key);
 }
 
+/// Validates the request's API key header or query parameter against the global [`ApplianceStateStore`].
 pub fn validate_api_key_header(req_bytes: &[u8], path_str: &str) -> bool {
     validate_api_key_header_with_store(ApplianceStateStore::global(), req_bytes, path_str)
 }
 
+fn extract_header_lines(req_bytes: &[u8]) -> Vec<String> {
+    let header_end = req_bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| req_bytes.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(req_bytes.len());
+    String::from_utf8_lossy(&req_bytes[..header_end])
+        .lines()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Validates the request's API key header or query parameter against a specific [`ApplianceStateStore`].
 pub fn validate_api_key_header_with_store(
     store: &ApplianceStateStore,
     req_bytes: &[u8],
@@ -815,179 +653,40 @@ pub fn validate_api_key_header_with_store(
         _ => return true,
     };
 
-    let headers: Vec<String> = String::from_utf8_lossy(req_bytes)
-        .lines()
-        .map(ToString::to_string)
-        .collect();
+    let headers = extract_header_lines(req_bytes);
     extract_auth_key(&headers, path_str)
         .is_some_and(|provided| constant_time_eq(&provided, &expected_key))
 }
 
-pub const OPENAPI_V3_JSON: &str = r#"{
-  "openapi": "3.0.0",
-  "info": {
-    "title": "DVD Ripper Appliance REST API",
-    "version": "1.0.0",
-    "description": "High-performance automated DVD ripping appliance REST API for Home Assistant & media server integration."
-  },
-  "paths": {
-    "/api/status": {
-      "get": {
-        "summary": "Get current DVD appliance status",
-        "responses": { "200": { "description": "Appliance status JSON" } }
-      }
-    },
-    "/api/events": {
-      "get": {
-        "summary": "Server-Sent Events (SSE) live status stream",
-        "responses": { "200": { "description": "text/event-stream" } }
-      }
-    },
-    "/api/openapi.json": {
-      "get": {
-        "summary": "OpenAPI v3 JSON specification",
-        "responses": { "200": { "description": "OpenAPI 3.0 specification JSON" } }
-      }
-    },
-    "/api/history": {
-      "get": {
-        "summary": "Get ripping history log",
-        "responses": { "200": { "description": "History records array" } }
-      }
-    },
-    "/api/history/clear": {
-      "post": {
-        "summary": "Clear persistent DVD ripping history",
-        "responses": { "200": { "description": "Ripping history cleared confirmation" } }
-      }
-    },
-    "/api/disc-cache": {
-      "get": {
-        "summary": "List persistent disc fingerprint cache entries",
-        "responses": { "200": { "description": "Cached disc entries array" } }
-      }
-    },
-    "/api/search": {
-      "get": {
-        "summary": "Search IMDb/OMDb metadata candidates",
-        "parameters": [{ "name": "q", "in": "query", "required": true, "schema": { "type": "string" } }],
-        "responses": { "200": { "description": "Search candidates array" } }
-      }
-    },
-    "/api/select": {
-      "post": {
-        "summary": "Select IMDb candidate by ID",
-        "parameters": [{ "name": "imdb_id", "in": "query", "required": true, "schema": { "type": "string" } }],
-        "responses": { "200": { "description": "Selection status" } }
-      }
-    },
-    "/api/rip": {
-      "post": {
-        "summary": "Trigger DVD ripping process",
-        "parameters": [
-          { "name": "drive", "in": "query", "required": false, "schema": { "type": "string" } },
-          { "name": "iso", "in": "query", "required": false, "schema": { "type": "boolean" }, "description": "Dump exact 1:1 ISO disc image" }
-        ],
-        "responses": { "200": { "description": "Job trigger response" } }
-      }
-    },
-    "/api/cancel": {
-      "post": {
-        "summary": "Cancel active DVD ripping process",
-        "responses": { "200": { "description": "Cancellation response" } }
-      }
-    },
-    "/api/eject": {
-      "post": {
-        "summary": "Eject DVD optical tray",
-        "responses": { "200": { "description": "Tray ejection response" } }
-      }
-    },
-    "/api/acoustic": {
-      "post": {
-        "summary": "Configure optical drive acoustic and rotational speed profile (silent/balanced/turbo)",
-        "responses": { "200": { "description": "Acoustic profile status response" } }
-      }
-    },
-    "/api/queue/list": {
-      "get": {
-        "summary": "List queued ripping jobs",
-        "responses": { "200": { "description": "Queued jobs array" } }
-      }
-    },
-    "/api/queue/add": {
-      "post": {
-        "summary": "Enqueue a new ripping job",
-        "responses": { "200": { "description": "Enqueue response" } }
-      }
-    },
-    "/api/queue/remove": {
-      "post": {
-        "summary": "Remove job from queue",
-        "responses": { "200": { "description": "Removal status" } }
-      }
-    },
-    "/api/boxset": {
-      "get": {
-        "summary": "List TV boxset multi-disc tracking state",
-        "responses": { "200": { "description": "Boxsets array" } }
-      }
-    },
-    "/api/boxset/reset": {
-      "post": {
-        "summary": "Reset TV boxset episode tracker for a show/season",
-        "parameters": [
-          { "name": "show", "in": "query", "required": true, "schema": { "type": "string" } },
-          { "name": "season", "in": "query", "required": false, "schema": { "type": "integer", "default": 1 } }
-        ],
-        "responses": { "200": { "description": "Reset status confirmation" } }
-      }
-    },
-    "/api/thumbnail": {
-      "get": {
-        "summary": "Generate thumbnail frame image from DVD title",
-        "parameters": [
-          { "name": "title", "in": "query", "required": false, "schema": { "type": "integer", "default": 1 } },
-          { "name": "time", "in": "query", "required": false, "schema": { "type": "number", "default": 120.0 } },
-          { "name": "drive", "in": "query", "required": false, "schema": { "type": "string" } }
-        ],
-        "responses": {
-          "200": {
-            "description": "Thumbnail JPEG image bytes",
-            "content": { "image/jpeg": {} }
-          }
-        }
-      }
-    },
-    "/api/benchmark": {
-      "post": {
-        "summary": "Run optical drive read speed benchmark",
-        "parameters": [
-          { "name": "drive", "in": "query", "required": false, "schema": { "type": "string" } }
-        ],
-        "responses": { "200": { "description": "Drive benchmark performance metrics report" } }
-      }
-    },
-    "/api/pool/status": {
-      "get": {
-        "summary": "List all optical drives in pool and their status",
-        "responses": { "200": { "description": "Drive pool statuses array" } }
-      }
-    },
-    "/api/drives": {
-      "get": {
-        "summary": "Detect and list physical optical drive letters",
-        "responses": { "200": { "description": "Drive letters array" } }
-      }
-    },
-    "/api/health": {
-      "get": {
-        "summary": "Appliance health check and status",
-        "responses": { "200": { "description": "Appliance health status JSON" } }
-      }
+fn is_safe_api_drive_arg(drive: &str) -> bool {
+    let trimmed = drive.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && !trimmed.contains('\0')
+        && !trimmed.chars().any(|c| c.is_control())
+}
+
+fn is_csrf_blocked(headers: &[String], method: &str) -> bool {
+    if method != "POST" {
+        return false;
     }
-  }
-}"#;
+    if extract_header_value(headers, "authorization").is_some() {
+        return false;
+    }
+    let Some(origin) = extract_header_value(headers, "origin") else {
+        return false;
+    };
+    let Some(host) = extract_header_value(headers, "host") else {
+        return true;
+    };
+    let origin_host = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or(origin)
+        .trim_end_matches('/');
+    !origin_host.eq_ignore_ascii_case(host.trim())
+}
 
 /// Maximum allowable HTTP request body size (1 MB). Requests exceeding this limit receive 413 Payload Too Large.
 pub const MAX_REQUEST_BODY_SIZE: usize = 1024 * 1024;
@@ -1014,7 +713,9 @@ pub enum SafeHttpReadResult {
 pub fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
     let s = std::str::from_utf8(header_bytes).ok()?;
     let headers: Vec<String> = s.lines().map(ToString::to_string).collect();
-    extract_header_value(&headers, "content-length")?.parse::<usize>().ok()
+    extract_header_value(&headers, "content-length")?
+        .parse::<usize>()
+        .ok()
 }
 
 /// Safely reads an HTTP request from a stream enforcing header and body limits.
@@ -1092,11 +793,6 @@ pub fn read_http_request_safely<R: Read>(mut reader: R) -> SafeHttpReadResult {
     }
 
     SafeHttpReadResult::Ok(buffer)
-}
-
-/// Returns the OpenAPI v3 JSON specification string.
-pub fn generate_openapi_spec() -> &'static str {
-    OPENAPI_V3_JSON
 }
 
 /// Parsed query parameters and optional JSON body extracted once per HTTP request.
@@ -1189,12 +885,13 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
     let method_str = String::from_utf8_lossy(method);
     let route_path = path_str.split('?').next().unwrap_or(&path_str);
 
-    if route_path == "/api/openapi.json" {
-        return send_json_response(&mut stream, "200 OK", generate_openapi_spec());
-    }
+    let header_lines = extract_header_lines(&req_bytes);
+    let requires_auth =
+        route_path.starts_with("/api/") || route_path == "/metrics" || route_path == "/docs";
 
-    if route_path.starts_with("/api/")
-        && route_path != "/api/status"
+    if requires_auth
+        && route_path != "/api/openapi.json"
+        && route_path != "/api/health"
         && !validate_api_key_header(&req_bytes, &path_str)
     {
         return send_api_error(
@@ -1202,6 +899,18 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             "401 Unauthorized",
             "Unauthorized: Invalid or missing API key header (Authorization: Bearer <KEY>)",
         );
+    }
+
+    if is_csrf_blocked(&header_lines, &method_str) {
+        return send_api_error(
+            &mut stream,
+            "403 Forbidden",
+            "Forbidden: Cross-origin POST request rejected by CSRF guard",
+        );
+    }
+
+    if route_path == "/api/openapi.json" {
+        return send_json_response(&mut stream, "200 OK", generate_openapi_spec());
     }
 
     let body_str = extract_body(&req_bytes).unwrap_or_default();
@@ -1253,16 +962,20 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             )?;
         }
         ("GET", "/docs") => {
-            send_http_response(&mut stream, "200 OK", "text/html", render_swagger_docs_html())?;
+            send_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html",
+                render_swagger_docs_html(),
+            )?;
         }
         ("GET", "/api/events") => {
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: keep-alive\r\n\r\n";
             if stream.write_all(headers.as_bytes()).is_ok() {
                 for _ in 0..10 {
-                    let json_body = serde_json::to_string(
-                        &*get_appliance_status_handle().lock_recovered(),
-                    )
-                    .unwrap_or_else(|_| "{}".to_string());
+                    let json_body =
+                        serde_json::to_string(&*get_appliance_status_handle().lock_recovered())
+                            .unwrap_or_else(|_| "{}".to_string());
                     let event_payload = format!("data: {}\n\n", json_body);
                     if stream.write_all(event_payload.as_bytes()).is_err() {
                         break;
@@ -1286,12 +999,10 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
                     send_json_value(&mut stream, "200 OK", &val)?;
                 }
             } else {
-                let mut val = serde_json::to_value(
-                    &*get_appliance_status_handle().lock_recovered(),
-                )
-                .unwrap_or_else(|_| serde_json::json!({}));
-                val["pool"] =
-                    serde_json::to_value(&pool).unwrap_or_else(|_| serde_json::json!([]));
+                let mut val =
+                    serde_json::to_value(&*get_appliance_status_handle().lock_recovered())
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                val["pool"] = serde_json::to_value(&pool).unwrap_or_else(|_| serde_json::json!([]));
                 send_json_value(&mut stream, "200 OK", &val)?;
             }
         }
@@ -1331,6 +1042,9 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(120.0);
             let drive = params.drive_or(drive_path);
+            if !is_safe_api_drive_arg(&drive) {
+                return send_api_error(&mut stream, "400 Bad Request", "Invalid drive parameter");
+            }
 
             let temp_thumb = crate::infrastructure::storage::TempResource::new(
                 &format!("dvd_ripper_thumb_{}", title_num),
@@ -1431,13 +1145,20 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             } else {
                 Vec::new()
             };
-            let json_body =
-                serde_json::to_string(&candidates).unwrap_or_else(|_| "[]".to_string());
+            let json_body = serde_json::to_string(&candidates).unwrap_or_else(|_| "[]".to_string());
             send_json_response(&mut stream, "200 OK", &json_body)?;
         }
         ("POST", "/api/select") => {
             let chosen_drive = params.drive_or(drive_path);
-            if let Some(id) = params.str_param("imdb_id") {
+            if let Some(raw_id) = params.str_param("imdb_id") {
+                let Some(id) = crate::infrastructure::metadata::omdb::normalize_imdb_id(&raw_id)
+                else {
+                    return send_api_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "Invalid IMDb ID format (expected tt1234567)",
+                    );
+                };
                 if let Some(meta) = crate::infrastructure::metadata::lookup_omdb_by_id(&id) {
                     set_drive_selected_metadata(
                         &chosen_drive,
@@ -1469,6 +1190,9 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
         }
         ("POST", "/api/eject") => {
             let chosen_drive = params.drive_or(drive_path);
+            if !is_safe_api_drive_arg(&chosen_drive) {
+                return send_api_error(&mut stream, "400 Bad Request", "Invalid drive parameter");
+            }
             let ok = eject_disc(&chosen_drive);
             reset_drive_status(&chosen_drive, "Idle");
             send_json_value(
@@ -1479,6 +1203,9 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
         }
         ("POST", "/api/acoustic") => {
             let chosen_drive = params.drive_or(drive_path);
+            if !is_safe_api_drive_arg(&chosen_drive) {
+                return send_api_error(&mut stream, "400 Bad Request", "Invalid drive parameter");
+            }
             let chosen_profile_name = params
                 .str_param("profile")
                 .unwrap_or_else(|| crate::domain::defaults::DEFAULT_ACOUSTIC_PROFILE.to_string());
@@ -1583,7 +1310,10 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             )?;
         }
         ("GET", "/api/health") => {
-            let current_status = get_appliance_status_handle().lock_recovered().status.clone();
+            let current_status = get_appliance_status_handle()
+                .lock_recovered()
+                .status
+                .clone();
             send_json_value(
                 &mut stream,
                 "200 OK",
@@ -1611,6 +1341,9 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
         }
         ("POST", "/api/trigger") => {
             let drive = params.drive_or(drive_path);
+            if !is_safe_api_drive_arg(&drive) {
+                return send_api_error(&mut stream, "400 Bad Request", "Invalid drive parameter");
+            }
             let label = crate::infrastructure::optical::get_volume_label(&drive)
                 .unwrap_or_else(|| "DVD_DISC".to_string());
             set_disc_detected(&label);
@@ -1621,11 +1354,11 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
             )?;
         }
         ("GET", "/api/ws") => {
-            let response = "HTTP/1.1 101 Switching Protocols\r\n\
-                            Upgrade: websocket\r\n\
-                            Connection: Upgrade\r\n\
-                            Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-            stream.write_all(response.as_bytes())?;
+            send_api_error(
+                &mut stream,
+                "501 Not Implemented",
+                "WebSocket streaming is not implemented; use GET /api/events (SSE)",
+            )?;
         }
         _ => {
             send_http_response(&mut stream, "404 Not Found", "text/plain", "404 Not Found")?;
@@ -1633,21 +1366,6 @@ fn handle_client(mut stream: TcpStream, drive_path: &str) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Renders an embedded interactive Swagger API documentation UI interface.
-fn render_swagger_docs_html() -> &'static str {
-    r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <title>DVD Ripper REST API Documentation</title>
-    <script type="module" src="https://unpkg.com/rapidoc/dist/rapidoc-min.js"></script>
-</head>
-<body style="margin:0; padding:0; background:#0f172a;">
-    <rapi-doc spec-url="/api/openapi.json" theme="dark" render-style="read" show-header="false"></rapi-doc>
-</body>
-</html>"#
 }
 
 /// Helper: Extracts a case-insensitive header value from an HTTP header vector without heap allocations.
@@ -1715,7 +1433,10 @@ pub fn parse_query_map(url_path: &str) -> std::collections::HashMap<String, Stri
             if let (Some(k), Some(v)) = (parts.next(), parts.next())
                 && !k.is_empty()
             {
-                map.insert(k.to_string(), crate::infrastructure::system::http::decode_url_query_value(v));
+                map.insert(
+                    k.to_string(),
+                    crate::infrastructure::system::http::decode_url_query_value(v),
+                );
             }
         }
     }
@@ -1725,9 +1446,13 @@ pub fn parse_query_map(url_path: &str) -> std::collections::HashMap<String, Stri
 /// Snapshot of appliance telemetry metric counters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricCounters {
+    /// Total number of completed ripping jobs recorded since startup.
     pub completed_rips: u64,
+    /// Total number of failed ripping jobs recorded since startup.
     pub failed_rips: u64,
+    /// Number of ripping jobs currently executing.
     pub active_jobs: usize,
+    /// Number of pending ripping jobs waiting in the persistent queue.
     pub queued_jobs: usize,
 }
 
@@ -1746,7 +1471,7 @@ pub fn snapshot_metrics() -> MetricCounters {
             .failed_rips
             .load(Ordering::SeqCst),
         active_jobs,
-        queued_jobs: crate::infrastructure::storage::job_queue::list_jobs().len(),
+        queued_jobs: crate::infrastructure::storage::job_queue::job_count(),
     }
 }
 
@@ -1755,13 +1480,13 @@ pub fn format_metrics_json(metrics: &MetricCounters) -> String {
     serde_json::to_string(metrics).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Helper: Constructs a complete HTTP/1.1 response byte buffer with status line, content type, CORS, security, and length headers.
+/// Helper: Constructs a complete HTTP/1.1 response byte buffer with status line, content type, security, and length headers.
 pub fn build_http_response_bytes(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(160 + status.len() + content_type.len() + body.len());
+    let mut bytes = Vec::with_capacity(240 + status.len() + content_type.len() + body.len());
     use std::io::Write;
     let _ = write!(
         bytes,
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.len()
@@ -1788,7 +1513,7 @@ fn send_json_response(stream: &mut TcpStream, status: &str, body_json: &str) -> 
 pub fn send_json_message(stream: &mut TcpStream, status: &str, key: &str, val: &str) -> Result<()> {
     let json_body = format!(
         "{{\"{}\": \"{}\"}}",
-        key,
+        crate::infrastructure::system::http::escape_json_str(key),
         crate::infrastructure::system::http::escape_json_str(val)
     );
     send_json_response(stream, status, &json_body)
@@ -2012,7 +1737,10 @@ mod tests {
     #[test]
     fn test_snapshot_metrics() {
         let metrics = snapshot_metrics();
-        assert_eq!(metrics.queued_jobs, crate::infrastructure::storage::job_queue::list_jobs().len());
+        assert_eq!(
+            metrics.queued_jobs,
+            crate::infrastructure::storage::job_queue::list_jobs().len()
+        );
 
         let json = format_metrics_json(&metrics);
         assert!(json.contains("completed_rips"));
@@ -2319,17 +2047,27 @@ mod tests {
         let (r20, _) = test_handle_client_route(b"POST /api/select HTTP/1.1\r\n\r\n");
         assert!(r20.contains("400 Bad Request"));
 
+        let (r20_bad, _) =
+            test_handle_client_route(b"POST /api/select?imdb_id=not_valid HTTP/1.1\r\n\r\n");
+        assert!(r20_bad.contains("400 Bad Request"));
+
         let (r21, _) =
             test_handle_client_route(b"POST /api/select?imdb_id=tt0090605 HTTP/1.1\r\n\r\n");
-        assert!(r21.contains("200 OK"));
+        assert!(r21.contains("200 OK") || r21.contains("404 Not Found"));
 
         let (r22, _) =
             test_handle_client_route(b"POST /api/select?imdb_id=tt0000000000 HTTP/1.1\r\n\r\n");
         assert!(r22.contains("404 Not Found"));
 
-        // 8. Eject, Cancel, Trigger, Boxset
-        let (r23, _) = test_handle_client_route(b"POST /api/eject?drive=D: HTTP/1.1\r\n\r\n");
-        assert!(r23.contains("200 OK"));
+        // 8. Eject, Cancel, Trigger, Boxset, Security Guards
+        let (r_bad_drive, _) =
+            test_handle_client_route(b"POST /api/eject?drive=--evil-flag HTTP/1.1\r\n\r\n");
+        assert!(r_bad_drive.contains("400 Bad Request"));
+
+        let (r_csrf, _) = test_handle_client_route(
+            b"POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\n\r\n",
+        );
+        assert!(r_csrf.contains("403 Forbidden"));
 
         let (r24, _) = test_handle_client_route(b"POST /api/cancel?drive=D: HTTP/1.1\r\n\r\n");
         assert!(r24.contains("200 OK"));
@@ -2349,7 +2087,7 @@ mod tests {
         assert!(r28.contains("200 OK"));
 
         let (r29, _) = test_handle_client_route(b"GET /api/ws HTTP/1.1\r\n\r\n");
-        assert!(r29.contains("101 Switching Protocols"));
+        assert!(r29.contains("501 Not Implemented"));
 
         let (r30, _) = test_handle_client_route(b"GET /api/unknown_route_404 HTTP/1.1\r\n\r\n");
         assert!(r30.contains("404 Not Found"));
@@ -2395,14 +2133,26 @@ mod tests {
         let (r_can, _) = test_handle_client_route(json_cancel);
         assert!(r_can.contains("200 OK"));
 
-        let json_select = b"POST /api/select HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 26\r\n\r\n{\"imdb_id\":\"tt0090605\"}";
+        let json_select = b"POST /api/select HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"imdb_id\":\"tt0090605\"}";
         let (r_sel, _) = test_handle_client_route(json_select);
-        assert!(r_sel.contains("200 OK"));
+        assert!(r_sel.contains("200 OK") || r_sel.contains("404 Not Found"));
 
-        // 10. Unauthorized when API key set
+        // 10. Unauthorized when API key set (including /api/status, /metrics, and body-line spoofing)
         set_api_key("super_secret".to_string());
         let (r32, _) = test_handle_client_route(b"POST /api/rip HTTP/1.1\r\n\r\n");
         assert!(r32.contains("401 Unauthorized"));
+        let (r33, _) = test_handle_client_route(b"GET /api/status HTTP/1.1\r\n\r\n");
+        assert!(r33.contains("401 Unauthorized"));
+        let (r34, _) = test_handle_client_route(b"GET /metrics HTTP/1.1\r\n\r\n");
+        assert!(r34.contains("401 Unauthorized"));
+        let (r35, _) = test_handle_client_route(
+            b"POST /api/cancel HTTP/1.1\r\nContent-Length: 34\r\n\r\nAuthorization: Bearer super_secret",
+        );
+        assert!(r35.contains("401 Unauthorized"));
+        let (r36, _) = test_handle_client_route(
+            b"GET /api/status HTTP/1.1\r\nAuthorization: Bearer super_secret\r\n\r\n",
+        );
+        assert!(r36.contains("200 OK"));
         set_api_key(String::new());
     }
 

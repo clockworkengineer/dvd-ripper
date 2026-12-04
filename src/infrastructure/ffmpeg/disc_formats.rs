@@ -9,10 +9,17 @@ use anyhow::{Context, Result, anyhow};
 use crate::cli::Args;
 
 /// Builds an FFmpeg `concat` demuxer manifest string for stitching multi-disc movie parts.
+///
+/// Strips newline/control characters and escapes single quotes to prevent concat directive injection.
 pub fn build_multi_disc_concat_list(part_files: &[PathBuf]) -> String {
     let mut manifest = String::new();
     for path in part_files {
-        let escaped = path.to_string_lossy().replace('\'', "'\\''");
+        let raw = path.to_string_lossy();
+        let sanitized: String = raw
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect();
+        let escaped = sanitized.replace('\'', "'\\''");
         manifest.push_str(&format!("file '{}'\n", escaped));
     }
     manifest
@@ -41,15 +48,13 @@ pub fn merge_multi_disc_files(
         std::fs::create_dir_all(parent)?;
     }
 
-    let list_path = std::env::temp_dir().join(format!(
-        "dvd_ripper_concat_{}.txt",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+    let list_temp = crate::infrastructure::storage::TempResource::new("dvd_ripper_concat", "txt");
     let manifest = build_multi_disc_concat_list(part_files);
-    std::fs::write(&list_path, manifest)?;
+    {
+        use std::io::Write;
+        let mut f = list_temp.create_exclusive()?;
+        f.write_all(manifest.as_bytes())?;
+    }
 
     let mut cmd = Command::new(ffmpeg_path);
     crate::infrastructure::system::configure_silent_command(&mut cmd);
@@ -62,13 +67,13 @@ pub fn merge_multi_disc_files(
         .arg("-safe")
         .arg("0")
         .arg("-i")
-        .arg(&list_path)
+        .arg(list_temp.path())
         .arg("-c")
         .arg("copy")
         .arg(output_path)
         .status();
 
-    let _ = std::fs::remove_file(&list_path);
+    drop(list_temp);
 
     let exit = status.context("Failed to spawn FFmpeg concat process")?;
     if !exit.success() {

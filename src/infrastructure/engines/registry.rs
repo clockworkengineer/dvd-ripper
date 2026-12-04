@@ -205,12 +205,16 @@ pub fn recommended_engine_for_disc(
 /// Configuration paths and binary identifiers for transcoding engines.
 #[derive(Debug, Clone, Default)]
 pub struct EngineConfig {
+    /// Configured path or command name for the `ffmpeg` executable.
     pub ffmpeg_bin: String,
+    /// Configured path or command name for the `makemkvcon` executable.
     pub makemkv_bin: String,
+    /// Configured path or command name for the `HandBrakeCLI` executable.
     pub handbrake_bin: String,
 }
 
 impl EngineConfig {
+    /// Creates a new `EngineConfig` with explicit binary paths or names.
     pub fn new(
         ffmpeg_bin: impl Into<String>,
         makemkv_bin: impl Into<String>,
@@ -529,6 +533,10 @@ impl TranscoderRegistry {
         options: TranscodeOptions,
     ) -> Result<(Arc<dyn Transcoder>, Vec<&'static str>)> {
         if !engine_name.eq_ignore_ascii_case("auto") {
+            if let Some(factory) = self.find_factory(engine_name) {
+                let transcoder = factory.create(config, options)?;
+                return Ok((transcoder, vec![factory.engine_id()]));
+            }
             let transcoder = self
                 .create_transcoder(engine_name, config, options.clone())
                 .unwrap_or_else(|_| {
@@ -569,10 +577,8 @@ impl TranscoderRegistry {
             .create_transcoder("native", config, options.clone())
             .unwrap_or_else(|_| Arc::new(NativeIfoTranscoder::new(ffmpeg_bin, options.clone())));
 
-        let mut engines: Vec<(&'static str, Arc<dyn Transcoder>)> = vec![
-            ("ffmpeg", ffmpeg_transcoder),
-            ("native", native_transcoder),
-        ];
+        let mut engines: Vec<(&'static str, Arc<dyn Transcoder>)> =
+            vec![("ffmpeg", ffmpeg_transcoder), ("native", native_transcoder)];
         if self.is_available("handbrake", config)
             && let Ok(hb) = self.create_transcoder("handbrake", config, options.clone())
         {
@@ -757,7 +763,9 @@ mod tests {
             _cfg: &EngineConfig,
             _opts: TranscodeOptions,
         ) -> Result<Arc<dyn Transcoder>> {
-            Ok(Arc::new(crate::domain::ports::testing::MockTranscoder::new()))
+            Ok(Arc::new(
+                crate::domain::ports::testing::MockTranscoder::new(),
+            ))
         }
     }
 

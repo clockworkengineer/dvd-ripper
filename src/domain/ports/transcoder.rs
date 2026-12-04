@@ -1,19 +1,28 @@
+//! Domain ports and options for media transcoding, progress observation, and codec resolution.
+
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// Immutable job specification for transcoding a title track.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TranscodeJob<'a> {
+    /// Optical disc root path, device path, or `.iso` image path.
     pub source_dvd: &'a Path,
+    /// 1-based title number on the disc.
     pub title_number: u32,
+    /// Destination file path for the transcoded or remuxed media file.
     pub output_path: &'a Path,
+    /// Human-readable movie or episode title shown in logs and progress streams.
     pub display_title: &'a str,
+    /// Optional known title duration in seconds used to calculate percentage progress.
     pub expected_duration_secs: Option<f64>,
 }
 
 impl<'a> TranscodeJob<'a> {
     /// Creates a new [`TranscodeJob`] with the given source, title, output path, display title, and optional expected duration.
+    #[must_use]
     pub const fn new(
         source_dvd: &'a Path,
         title_number: u32,
@@ -33,23 +42,72 @@ impl<'a> TranscodeJob<'a> {
 
 /// Observer interface for decoupled transcode progress notifications.
 pub trait ProgressObserver: Send + Sync {
+    /// Receives live encoding progress percentage (`0.0..=100.0`), frames-per-second, and speed ratio.
     fn on_progress(&self, percent: f64, fps: &str, speed: &str);
+    /// Receives a diagnostic or status log line emitted by the ripping engine.
     fn on_log(&self, line: &str);
+    /// Invoked when a title track begins ripping.
     fn on_title_start(&self, _title_num: u32) {}
+    /// Invoked when a title track finishes writing to `output_path`.
     fn on_title_complete(&self, _title_num: u32, _output_path: &Path) {}
+}
+
+/// Zero-output [`ProgressObserver`] suitable for silent library/headless invocations.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopProgressObserver;
+
+impl ProgressObserver for NoopProgressObserver {
+    fn on_progress(&self, _percent: f64, _fps: &str, _speed: &str) {}
+    fn on_log(&self, _line: &str) {}
+}
+
+/// Closure-backed [`ProgressObserver`] adapter for lightweight progress callbacks.
+pub struct FnProgressObserver<F>
+where
+    F: Fn(f64, &str, &str) + Send + Sync,
+{
+    on_progress_fn: F,
+}
+
+impl<F> FnProgressObserver<F>
+where
+    F: Fn(f64, &str, &str) + Send + Sync,
+{
+    /// Creates a new closure-backed [`ProgressObserver`].
+    #[must_use]
+    pub fn new(on_progress_fn: F) -> Self {
+        Self { on_progress_fn }
+    }
+}
+
+impl<F> ProgressObserver for FnProgressObserver<F>
+where
+    F: Fn(f64, &str, &str) + Send + Sync,
+{
+    fn on_progress(&self, percent: f64, fps: &str, speed: &str) {
+        (self.on_progress_fn)(percent, fps, speed);
+    }
+
+    fn on_log(&self, _line: &str) {}
 }
 
 /// Declares engine capabilities and supported features (LSP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineCapabilities {
+    /// Short static identifier naming the underlying transcoding engine (for example, `"ffmpeg"`).
     pub engine_name: &'static str,
+    /// Whether the engine supports transcoding explicit `(start_chapter, end_chapter)` ranges.
     pub supports_chapter_ranges: bool,
+    /// Whether the engine emits incremental live progress callbacks during execution.
     pub supports_live_progress: bool,
+    /// Whether the engine supports GPU hardware-accelerated video encoding.
     pub supports_hardware_accel: bool,
+    /// Whether the engine supports lossless stream remuxing without re-encoding.
     pub supports_lossless_passthrough: bool,
 }
 
 impl EngineCapabilities {
+    /// Creates an [`EngineCapabilities`] descriptor with the specified feature support flags.
     pub const fn new(
         engine_name: &'static str,
         supports_chapter_ranges: bool,
@@ -134,6 +192,7 @@ pub trait Transcoder: Send + Sync {
 
 /// Open/Closed Principle (OCP/SOLID): Trait contract for video codec strategy resolvers.
 pub trait VideoCodecResolver: Send + Sync {
+    /// Resolves a user-facing codec name (such as `"h264"`, `"hevc"`, or `"av1"`) to a concrete encoder name.
     fn resolve(&self, codec: &str) -> &'static str;
 }
 
@@ -178,47 +237,82 @@ impl VideoCodecResolver for DefaultVideoCodecResolver {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TranscodeOptions {
+    /// Whether to re-encode video streams (`true`) or perform lossless stream passthrough (`false`).
     pub transcode: bool,
+    /// Whether to output a Matroska (`.mkv`) container instead of `.mp4`.
     pub mkv: bool,
+    /// Target video codec identifier (for example, `"h264"`, `"hevc"`, or `"av1"`).
     pub codec: String,
+    /// Quality profile preset name (for example, `"high"`, `"balanced"`, or `"archive"`).
     pub profile: String,
+    /// Encoder speed/efficiency preset (for example, `"fast"`, `"medium"`, or `"slow"`).
     pub preset: String,
+    /// Hardware acceleration backend selector (for example, `"auto"`, `"nvenc"`, `"qsv"`, or `"none"`).
     pub hwaccel: String,
+    /// Whether to automatically fall back to software encoding if hardware acceleration fails.
     pub hwaccel_fallback: bool,
+    /// Whether to apply deinterlacing filters to interlaced optical video sources.
     pub deinterlace: bool,
+    /// Optional explicit deinterlacing filter algorithm (for example, `"yadif"` or `"bwdif"`).
     pub deinterlace_algo: Option<String>,
+    /// Whether to apply temporal/spatial video denoising filters.
     pub denoise: bool,
+    /// Whether to include all available audio tracks in the output container.
     pub all_audio: bool,
+    /// Whether to apply loudness normalization to audio tracks.
     pub normalize_audio: bool,
+    /// Optional loudness normalization target in integrated LUFS (for example, `-16`).
     pub norm_target: Option<i32>,
+    /// Whether to retain both original-language and primary-language audio tracks.
     pub dual_audio: bool,
+    /// Optional explicit 0-based audio track index to select.
     pub audio_track: Option<u32>,
+    /// Optional preferred ISO-639 audio language code (for example, `"eng"`).
     pub audio_lang: Option<String>,
+    /// Optional automatic audio track preference rule (for example, `"surround"` or `"stereo"`).
     pub auto_audio_pref: Option<String>,
+    /// Optional custom metadata title applied to the primary audio stream.
     pub audio_title: Option<String>,
+    /// Optional channel downmix layout (for example, `"stereo"` or `"mono"`).
     pub audio_downmix: Option<String>,
+    /// Whether to extract or mux subtitle streams.
     pub subtitles: bool,
+    /// Optional preferred ISO-639 subtitle language code.
     pub sub_lang: Option<String>,
+    /// Optional subtitle output format (for example, `"srt"`, `"vobsub"`, or `"mov_text"`).
     pub sub_format: Option<String>,
+    /// Whether to select only forced subtitle streams.
     pub sub_forced_only: bool,
+    /// Whether to mark the selected subtitle track as the default stream.
     pub sub_default: bool,
+    /// Whether to burn subtitles directly into the encoded video frames.
     pub sub_burnin: bool,
+    /// Optional HDR-to-SDR tone-mapping operator name.
     pub tonemap: Option<String>,
+    /// Whether to tolerate corrupt disc sectors and decoding errors during ripping.
     pub ignore_errors: bool,
+    /// Optional inclusive 1-based starting chapter number for partial title extraction.
     #[serde(default)]
     pub start_chapter: Option<u32>,
+    /// Optional inclusive 1-based ending chapter number for partial title extraction.
     #[serde(default)]
     pub end_chapter: Option<u32>,
+    /// Whether to split the output into separate files per chapter.
     #[serde(default)]
     pub split_chapters: bool,
+    /// Optional 1-based camera angle index for multi-angle discs.
     #[serde(default)]
     pub angle: Option<u32>,
+    /// Whether to automatically detect and crop letterbox/pillarbox black bars.
     #[serde(default)]
     pub auto_crop: bool,
+    /// Whether to apply inverse telecine (IVTC) cadence restoration for 29.97fps NTSC film sources.
     #[serde(default)]
     pub detelecine: bool,
+    /// Optional explicit Constant Rate Factor (CRF) override value.
     #[serde(default)]
     pub crf: Option<u8>,
+    /// Optional target output file size in megabytes for two-pass bitrate calculation.
     #[serde(default)]
     pub target_size_mb: Option<u32>,
 }

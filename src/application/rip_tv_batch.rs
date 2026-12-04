@@ -18,18 +18,31 @@ use crate::domain::ports::transcoder::{ProgressObserver, Transcoder};
 /// Request parameter object for executing a batch TV season ripping operation.
 #[derive(Debug, Clone)]
 pub struct RipTvBatchRequest {
+    /// Path to the source optical drive or mounted DVD directory.
     pub source_dvd: PathBuf,
+    /// Television series title used for folder naming and metadata lookups.
     pub series_title: String,
+    /// 1-based television season number.
     pub season_number: u32,
+    /// Starting 1-based episode number on the disc.
     pub start_episode: u32,
+    /// Optional inclusive upper bound on episode numbers to rip.
     pub end_episode: Option<u32>,
+    /// Root output directory where series and season folders are created.
     pub output_dir: PathBuf,
+    /// Ordered list of detected TV episode titles to extract.
     pub episodes: Vec<TvEpisodeInfo>,
+    /// Optional resolved series metadata for year tagging and NFO generation.
     pub metadata: Option<FilmMetadata>,
+    /// Minimum required free disk space in gigabytes before ripping each episode.
     pub min_free_gb: u64,
+    /// Optional output container file extension override (defaults to `"mp4"`).
     pub file_extension: Option<String>,
+    /// Whether to look up individual episode titles from the TV metadata provider.
     pub lookup_episode_titles: bool,
+    /// Whether to record ripped episode counts in the persistent multi-disc box-set tracker.
     pub track_boxset: bool,
+    /// Optional custom TV subfolder name under `output_dir` (defaults to `"TV"`).
     pub tv_dir: Option<String>,
 }
 
@@ -67,6 +80,7 @@ impl RipTvBatchRequest {
         RipTvBatchRequestBuilder::new(source_dvd, series_title, output_dir)
     }
 
+    /// Constructs a [`RipTvBatchRequest`] directly from its primary parameters.
     pub fn new(
         source_dvd: PathBuf,
         series_title: String,
@@ -122,6 +136,7 @@ pub struct RipTvBatchRequestBuilder {
 }
 
 impl RipTvBatchRequestBuilder {
+    /// Creates a new [`RipTvBatchRequestBuilder`] for the given disc path, series title, and output directory.
     pub fn new(
         source_dvd: impl Into<PathBuf>,
         series_title: impl Into<String>,
@@ -144,56 +159,67 @@ impl RipTvBatchRequestBuilder {
         }
     }
 
+    /// Sets the 1-based season number.
     pub fn season(mut self, season: u32) -> Self {
         self.season_number = season;
         self
     }
 
+    /// Sets the starting 1-based episode number.
     pub fn start_episode(mut self, episode: u32) -> Self {
         self.start_episode = episode;
         self
     }
 
+    /// Sets an inclusive upper bound on episode numbers to rip.
     pub fn end_episode(mut self, episode: u32) -> Self {
         self.end_episode = Some(episode);
         self
     }
 
+    /// Sets the list of detected [`TvEpisodeInfo`] entries to rip.
     pub fn episodes(mut self, episodes: Vec<TvEpisodeInfo>) -> Self {
         self.episodes = episodes;
         self
     }
 
+    /// Attaches resolved [`FilmMetadata`] for the TV series.
     pub fn metadata(mut self, meta: FilmMetadata) -> Self {
         self.metadata = Some(meta);
         self
     }
 
+    /// Sets the minimum required free disk space threshold in gigabytes.
     pub fn min_free_gb(mut self, gb: u64) -> Self {
         self.min_free_gb = gb;
         self
     }
 
+    /// Sets the output media file extension (e.g. `"mkv"` or `"mp4"`).
     pub fn file_extension(mut self, ext: impl Into<String>) -> Self {
         self.file_extension = Some(ext.into());
         self
     }
 
+    /// Enables or disables automatic online episode title lookup.
     pub fn lookup_episode_titles(mut self, enable: bool) -> Self {
         self.lookup_episode_titles = enable;
         self
     }
 
+    /// Enables or disables cumulative multi-disc box-set episode tracking.
     pub fn track_boxset(mut self, enable: bool) -> Self {
         self.track_boxset = enable;
         self
     }
 
+    /// Sets a custom TV subfolder name under the destination root directory.
     pub fn tv_dir(mut self, dir: impl Into<String>) -> Self {
         self.tv_dir = Some(dir.into());
         self
     }
 
+    /// Finalizes and returns the configured [`RipTvBatchRequest`].
     pub fn build(self) -> Result<RipTvBatchRequest> {
         Ok(RipTvBatchRequest {
             source_dvd: self.source_dvd,
@@ -227,6 +253,7 @@ pub struct RipTvBatchUseCase {
 }
 
 impl RipTvBatchUseCase {
+    /// Creates a new [`RipTvBatchUseCase`] with core transcoder, notification, disk guard, and history ports.
     pub fn new(
         transcoder: Arc<dyn Transcoder>,
         notifier: Arc<dyn Notifier>,
@@ -422,7 +449,7 @@ impl RipTvBatchUseCase {
         }
 
         if request.track_boxset && completed_count > 0 {
-            let default_boxset = crate::infrastructure::storage::FileBoxSetEpisodeTracker;
+            let default_boxset = crate::infrastructure::storage::FileBoxSetEpisodeTracker::new();
             let boxset_repo: &dyn BoxSetRepository =
                 self.boxset_repo.as_deref().unwrap_or(&default_boxset);
             boxset_repo.record_episodes_ripped(

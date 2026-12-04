@@ -9,7 +9,8 @@ use crate::domain::heuristics::{
 };
 use crate::domain::ports::metadata::{DiscFingerprintRepository, MetadataProvider};
 use crate::domain::ports::optical_drive::OpticalDrive;
-use crate::infrastructure::system::sync::MutexExt;
+use crate::domain::ports::rosetta::RosettaStoneRegistry;
+use crate::domain::sync::MutexExt;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,10 +18,15 @@ use std::sync::{Arc, Mutex};
 /// Result of probing a disc, combining disc hardware details, title tracks, TV episodes, and metadata.
 #[derive(Debug, Clone)]
 pub struct DiscProbeResult {
+    /// Physical or virtual disc metadata, volume label, fingerprint, titles, and protection report.
     pub disc_info: DiscInfo,
+    /// Recommended 1-based main-feature title number selected by ranking or Rosetta Stone lookup.
     pub primary_title_num: u32,
+    /// Duration in seconds of the selected primary title, if available.
     pub primary_duration_secs: Option<f64>,
+    /// Resolved film or TV series metadata from cache, Rosetta Stone, or online lookup.
     pub metadata: Option<FilmMetadata>,
+    /// Detected TV series episode titles found on the disc.
     pub tv_episodes: Vec<TvEpisodeInfo>,
 }
 
@@ -58,6 +64,7 @@ impl SessionDiscCache {
 pub struct ProbeDiscUseCase {
     metadata_provider: Option<Arc<dyn MetadataProvider>>,
     fingerprint_repo: Option<Arc<dyn DiscFingerprintRepository>>,
+    rosetta_registry: Option<Arc<dyn RosettaStoneRegistry>>,
     ranking_strategy: Option<Arc<dyn TitleRankingStrategy>>,
     episode_strategy: Option<Arc<dyn EpisodeDetectionStrategy>>,
     session_cache: SessionDiscCache,
@@ -72,6 +79,7 @@ impl ProbeDiscUseCase {
         Self {
             metadata_provider,
             fingerprint_repo: None,
+            rosetta_registry: None,
             ranking_strategy: None,
             episode_strategy: None,
             session_cache: SessionDiscCache::new(),
@@ -86,6 +94,7 @@ impl ProbeDiscUseCase {
         Self {
             metadata_provider,
             fingerprint_repo: None,
+            rosetta_registry: None,
             ranking_strategy: None,
             episode_strategy: None,
             session_cache,
@@ -93,6 +102,7 @@ impl ProbeDiscUseCase {
     }
 
     /// Injects a [`DiscFingerprintRepository`] port for offline disc recognition.
+    #[must_use]
     pub fn with_fingerprint_repo(
         mut self,
         fingerprint_repo: Arc<dyn DiscFingerprintRepository>,
@@ -101,13 +111,26 @@ impl ProbeDiscUseCase {
         self
     }
 
+    /// Injects a [`RosettaStoneRegistry`] port for canonical offline disc metadata
+    /// and main-feature title resolution (bypassing decoy playlist traps).
+    #[must_use]
+    pub fn with_rosetta_registry(
+        mut self,
+        rosetta_registry: Arc<dyn RosettaStoneRegistry>,
+    ) -> Self {
+        self.rosetta_registry = Some(rosetta_registry);
+        self
+    }
+
     /// Injects a custom [`TitleRankingStrategy`] implementation (OCP/DIP).
+    #[must_use]
     pub fn with_ranking_strategy(mut self, strategy: Arc<dyn TitleRankingStrategy>) -> Self {
         self.ranking_strategy = Some(strategy);
         self
     }
 
     /// Injects a custom [`EpisodeDetectionStrategy`] implementation (OCP/DIP).
+    #[must_use]
     pub fn with_episode_strategy(mut self, strategy: Arc<dyn EpisodeDetectionStrategy>) -> Self {
         self.episode_strategy = Some(strategy);
         self
@@ -137,6 +160,12 @@ impl ProbeDiscUseCase {
         let protection = drive.inspect_protection();
         let titles = drive.probe_titles();
 
+        // 0. Check offline Rosetta Stone registry for canonical disc entry
+        let rosetta_entry = self
+            .rosetta_registry
+            .as_ref()
+            .and_then(|reg| reg.lookup(&fingerprint));
+
         // 1. Check local persistent fingerprint repository for instant offline match
         let cached_meta = if let Some(ref fp_repo) = self.fingerprint_repo {
             fp_repo.lookup_fingerprint(&fingerprint)
@@ -144,37 +173,55 @@ impl ProbeDiscUseCase {
             crate::infrastructure::metadata::DiskFingerprintCache::new().lookup(&fingerprint)
         };
 
-        // 2. Fall back to online metadata provider lookup if not in cache
-        let metadata = cached_meta.or_else(|| {
-            if let Some(ref provider) = self.metadata_provider {
-                if let Some(ref label) = volume_label {
-                    let clean_title = crate::domain::naming::normalize_volume_label_title(label);
-                    let fetched = provider
-                        .get_details_by_title_and_year(&clean_title, None)
-                        .ok()
-                        .flatten();
-                    if let Some(ref meta) = fetched
-                        && let Some(ref fp_repo) = self.fingerprint_repo
-                    {
-                        let _ = fp_repo.save_fingerprint(&fingerprint, meta);
+        // 2. Fall back to Rosetta Stone metadata or online metadata provider lookup
+        let metadata = cached_meta
+            .or_else(|| {
+                rosetta_entry.as_ref().map(|entry| FilmMetadata {
+                    title: entry.canonical_title.clone(),
+                    year: entry.release_year,
+                    plot: entry.notes.clone(),
+                    is_series: entry.is_tv_series,
+                    ..FilmMetadata::default()
+                })
+            })
+            .or_else(|| {
+                if let Some(ref provider) = self.metadata_provider {
+                    if let Some(ref label) = volume_label {
+                        let clean_title =
+                            crate::domain::naming::normalize_volume_label_title(label);
+                        let fetched = provider
+                            .get_details_by_title_and_year(&clean_title, None)
+                            .ok()
+                            .flatten();
+                        if let Some(ref meta) = fetched
+                            && let Some(ref fp_repo) = self.fingerprint_repo
+                        {
+                            let _ = fp_repo.save_fingerprint(&fingerprint, meta);
+                        }
+                        fetched
+                    } else {
+                        None
                     }
-                    fetched
                 } else {
                     None
                 }
-            } else {
-                None
-            }
-        });
+            });
 
-        // 3. Rank best theatrical title using injected strategy or duration cluster detector
+        // 3. Rank best theatrical title (preferring Rosetta Stone main_feature_title when known)
         let expected_runtime = metadata.as_ref().and_then(|m| m.runtime_secs);
-        let (primary_title_num, primary_duration_secs) =
-            if let Some(ref strategy) = self.ranking_strategy {
-                strategy.rank_title(&titles, expected_runtime)
-            } else {
-                rank_best_title_from_slice(&titles, expected_runtime)
-            };
+        let (primary_title_num, primary_duration_secs) = if let Some(ref entry) = rosetta_entry
+            && entry.main_feature_title > 0
+        {
+            let matched_dur = titles
+                .iter()
+                .find(|t| t.title_num == entry.main_feature_title)
+                .map(|t| t.duration_secs);
+            (entry.main_feature_title, matched_dur)
+        } else if let Some(ref strategy) = self.ranking_strategy {
+            strategy.rank_title(&titles, expected_runtime)
+        } else {
+            rank_best_title_from_slice(&titles, expected_runtime)
+        };
 
         // 4. Detect TV episodes using injected strategy or TV detector heuristic
         let show_title = metadata

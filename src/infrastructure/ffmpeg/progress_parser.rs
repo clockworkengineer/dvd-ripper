@@ -3,9 +3,13 @@
 /// Structured metrics parsed from an FFmpeg stderr progress line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FfmpegProgressMetrics {
+    /// Current encoding rate in frames per second, if reported.
     pub fps: Option<f64>,
+    /// Current encoding speed multiplier string (e.g., `"2.4x"`), if reported.
     pub speed: Option<String>,
+    /// Current output bitrate string (e.g., `"2450.0kbits/s"`), if reported.
     pub bitrate: Option<String>,
+    /// Elapsed encoded media duration in seconds, if reported.
     pub time_secs: Option<f64>,
 }
 
@@ -25,9 +29,13 @@ pub fn parse_duration(s: &str) -> Option<f64> {
 /// Zero-allocation view of parsed FFmpeg progress metrics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProgressSlice<'a> {
+    /// Current encoding rate in frames per second, if reported.
     pub fps: Option<f64>,
+    /// Borrowed slice of the encoding speed multiplier (e.g., `"2.4x"`), if reported.
     pub speed: Option<&'a str>,
+    /// Borrowed slice of the output bitrate (e.g., `"2450.0kbits/s"`), if reported.
     pub bitrate: Option<&'a str>,
+    /// Elapsed encoded media duration in seconds, if reported.
     pub time_secs: Option<f64>,
 }
 
@@ -52,7 +60,8 @@ pub fn extract_kv_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     extract_kv_field_bytes(line.as_bytes(), key.as_bytes())
 }
 
-/// Parses an FFmpeg progress output byte slice (e.g., `frame= 100 fps=25.5 ...`) with zero heap allocations.
+/// Parses an FFmpeg progress output byte slice (e.g., `frame= 100 fps=25.5 ...`) with zero heap allocations
+/// in a single linear pass over the line.
 ///
 /// # Examples
 ///
@@ -66,16 +75,73 @@ pub fn extract_kv_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// assert_eq!(metrics.time_secs, Some(90.5));
 /// ```
 pub fn parse_ffmpeg_progress_bytes(line_bytes: &[u8]) -> Option<ProgressSlice<'_>> {
-    let has_time = line_bytes.windows(5).any(|w| w == b"time=");
-    let has_fps = line_bytes.windows(4).any(|w| w == b"fps=");
-    if !has_time && !has_fps {
-        return None;
+    let mut fps: Option<f64> = None;
+    let mut speed: Option<&str> = None;
+    let mut bitrate: Option<&str> = None;
+    let mut time_secs: Option<f64> = None;
+    let mut saw_time_or_fps = false;
+
+    let mut i = 0;
+    let len = line_bytes.len();
+    while i < len {
+        // Advance to next '=' delimiter
+        while i < len && line_bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let eq_pos = i;
+        // Walk backwards over ASCII key token before '='
+        let mut key_start = eq_pos;
+        while key_start > 0 {
+            let b = line_bytes[key_start - 1];
+            if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+                break;
+            }
+            key_start -= 1;
+        }
+        let key = &line_bytes[key_start..eq_pos];
+
+        // Skip whitespace after '=' and read the value token
+        let mut val_start = eq_pos + 1;
+        while val_start < len && matches!(line_bytes[val_start], b' ' | b'\t' | b'\r' | b'\n') {
+            val_start += 1;
+        }
+        let mut val_end = val_start;
+        while val_end < len && !matches!(line_bytes[val_end], b' ' | b'\t' | b'\r' | b'\n') {
+            val_end += 1;
+        }
+        let val = std::str::from_utf8(&line_bytes[val_start..val_end]).ok();
+
+        match key {
+            b"fps" => {
+                saw_time_or_fps = true;
+                if fps.is_none() {
+                    fps = val.and_then(|v| v.parse::<f64>().ok());
+                }
+            }
+            b"time" => {
+                saw_time_or_fps = true;
+                if time_secs.is_none() {
+                    time_secs = val.and_then(parse_duration);
+                }
+            }
+            b"speed" if speed.is_none() => {
+                speed = val.filter(|v| !v.is_empty());
+            }
+            b"bitrate" if bitrate.is_none() => {
+                bitrate = val.filter(|v| !v.is_empty());
+            }
+            _ => {}
+        }
+
+        i = val_end;
     }
 
-    let fps = extract_kv_field_bytes(line_bytes, b"fps=").and_then(|v| v.parse::<f64>().ok());
-    let speed = extract_kv_field_bytes(line_bytes, b"speed=");
-    let bitrate = extract_kv_field_bytes(line_bytes, b"bitrate=");
-    let time_secs = extract_kv_field_bytes(line_bytes, b"time=").and_then(parse_duration);
+    if !saw_time_or_fps {
+        return None;
+    }
 
     Some(ProgressSlice {
         fps,

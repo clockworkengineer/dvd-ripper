@@ -13,26 +13,43 @@ use std::sync::atomic::AtomicBool;
 /// Context parameter object for recording rip or dump outcomes.
 #[derive(Debug, Clone)]
 pub struct RipOutcomeContext<'a> {
+    /// Human-readable display title recorded in history and notifications.
     pub display_title: &'a str,
+    /// Media category label (e.g. `"movie"`, `"tv"`, or `"ISO Image"`).
     pub media_type: &'a str,
+    /// Primary destination output file path.
     pub output_path: &'a Path,
+    /// Optional raw optical disc volume label.
     pub volume_label: Option<String>,
+    /// Optional release year associated with the media item.
     pub year: Option<u32>,
+    /// Elapsed execution time in seconds.
     pub duration_secs: f64,
+    /// Total bytes written to the destination, if measured directly.
     pub bytes_written: Option<u64>,
+    /// Video codec identifier used for the rip, if applicable.
     pub codec: Option<String>,
 }
 
 /// Lifecycle specification passed to [`RipLifecycleExecutor::execute`].
 pub struct RipLifecycleSpec<'a> {
+    /// Source optical drive path or mounted DVD directory.
     pub source_dvd: &'a Path,
+    /// Primary target output file path whose parent directory is checked for free space.
     pub output_path: &'a Path,
+    /// Additional target file paths whose parent directories must also pass disk-space checks.
     pub extra_space_check_paths: &'a [&'a Path],
+    /// Minimum required free disk space in gigabytes.
     pub min_free_gb: u64,
+    /// Human-readable title displayed in notifications and history records.
     pub display_title: &'a str,
+    /// Media category label recorded in history upon completion.
     pub media_type: &'a str,
+    /// Optional raw optical disc volume label.
     pub volume_label: Option<String>,
+    /// Optional resolved film or series metadata for NFO sidecar generation.
     pub metadata: Option<&'a FilmMetadata>,
+    /// Optional video codec identifier recorded in rip history.
     pub codec: Option<String>,
 }
 
@@ -40,12 +57,16 @@ pub struct RipLifecycleSpec<'a> {
 /// timing, optional NFO sidecar generation, history recording, and outcome notifications (DRY).
 #[derive(Clone)]
 pub struct RipLifecycleExecutor {
+    /// Notification dispatcher port for start, success, cancel, and failure events.
     pub notifier: Arc<dyn Notifier>,
+    /// Disk space guard port verifying free storage before starting a job.
     pub disk_guard: Arc<dyn DiskSpaceGuard>,
+    /// Persistent history repository port recording job outcomes.
     pub history_repo: Arc<dyn HistoryRepository>,
 }
 
 impl RipLifecycleExecutor {
+    /// Creates a new [`RipLifecycleExecutor`] with the given notification, disk guard, and history ports.
     pub fn new(
         notifier: Arc<dyn Notifier>,
         disk_guard: Arc<dyn DiskSpaceGuard>,

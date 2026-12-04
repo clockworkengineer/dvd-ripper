@@ -1,3 +1,5 @@
+//! FFmpeg-backed [`Transcoder`] implementation for DVD ripping and transcoding.
+
 use crate::domain::ports::transcoder::{
     ProgressObserver, TranscodeJob, TranscodeOptions, Transcoder,
 };
@@ -8,7 +10,9 @@ use std::sync::atomic::AtomicBool;
 /// Concrete FFmpeg subprocess transcoder implementing the domain Transcoder port.
 #[derive(Debug, Clone)]
 pub struct FfmpegTranscoder {
+    /// Path or executable name of the `ffmpeg` binary.
     pub ffmpeg_path: String,
+    /// Encoding, filtering, and stream-selection options applied to transcode jobs.
     pub options: TranscodeOptions,
 }
 
@@ -115,23 +119,58 @@ impl Transcoder for FfmpegTranscoder {
         let display_title = job.display_title.to_string();
         let expected_duration_secs = job.expected_duration_secs;
 
-        crate::infrastructure::pipeline::run_with_progress_bridge(
-            observer,
-            "FFmpeg transcoding",
-            move |tx| {
-                crate::infrastructure::ffmpeg::process_runner::run_ffmpeg_process(
-                    &args,
-                    &source_dvd,
-                    &output_path,
-                    &display_title,
-                    expected_duration_secs,
-                    tx,
-                    None,
-                    cancel_flag,
-                    is_batch,
-                )
-            },
-        )
+        let run_once = |run_args: crate::cli::Args, cancel: Option<Arc<AtomicBool>>| {
+            let src = source_dvd.clone();
+            let out = output_path.clone();
+            let title = display_title.clone();
+            crate::infrastructure::pipeline::run_with_progress_bridge(
+                observer,
+                "FFmpeg transcoding",
+                move |tx| {
+                    crate::infrastructure::ffmpeg::process_runner::run_ffmpeg_process(
+                        &run_args,
+                        &src,
+                        &out,
+                        &title,
+                        expected_duration_secs,
+                        tx,
+                        None,
+                        cancel,
+                        is_batch,
+                    )
+                },
+            )
+        };
+
+        let hw_active = !args.hwaccel.eq_ignore_ascii_case("none")
+            && !args.hwaccel.eq_ignore_ascii_case("copy")
+            && !args.hwaccel.trim().is_empty();
+
+        match run_once(args.clone(), cancel_flag.clone()) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if args.hwaccel_fallback
+                    && hw_active
+                    && !crate::domain::entities::DvdError::is_cancelled(
+                        &err,
+                        cancel_flag.as_ref(),
+                    ) =>
+            {
+                let msg = format!(
+                    "[HWAccel Fallback] Hardware encoder '{}' failed ({}); retrying with software encoding...",
+                    args.hwaccel, err
+                );
+                if let Some(obs) = observer {
+                    obs.on_log(&msg);
+                } else {
+                    eprintln!("{}", msg);
+                }
+                let mut sw_args = args;
+                sw_args.hwaccel = "none".to_string();
+                run_once(sw_args, cancel_flag)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 

@@ -1,10 +1,15 @@
+//! Domain ports for film/TV metadata providers, episodic catalogs, and disc fingerprint caching.
+
 use crate::domain::entities::media::{FilmMetadata, SearchCandidate, TvEpisodeMetadata};
 use anyhow::Result;
 
 /// Abstraction for online and offline film/TV metadata lookups.
 pub trait MetadataProvider: Send + Sync {
+    /// Searches the metadata backend for candidate films or TV series matching `query`.
     fn search(&self, query: &str) -> Result<Vec<SearchCandidate>>;
+    /// Fetches detailed metadata for a single title by its provider or IMDb identifier.
     fn get_details_by_id(&self, id: &str) -> Result<Option<FilmMetadata>>;
+    /// Fetches detailed metadata matching a title name and optional release year.
     fn get_details_by_title_and_year(
         &self,
         title: &str,

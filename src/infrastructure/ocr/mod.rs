@@ -1,3 +1,5 @@
+//! Subtitle OCR infrastructure including VobSub palette normalization, SubRip (`.srt`) formatting, and Tesseract execution.
+
 pub mod clut_normalizer;
 pub mod srt;
 pub mod tesseract;

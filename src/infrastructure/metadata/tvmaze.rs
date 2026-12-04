@@ -1,18 +1,22 @@
-/**
- * @file tvmaze.rs
- * @brief TVMaze REST API client for fetching TV series episode names and metadata.
- */
+//! TVMaze REST API client for fetching TV series episode names and metadata.
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Represents a TV episode returned from TVMaze.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TvMazeEpisode {
+    /// Unique TVMaze episode identifier.
     pub id: u64,
+    /// Episode title.
     pub name: String,
+    /// Season number containing this episode.
     pub season: u32,
+    /// Episode number within the season, if assigned (specials may be `None`).
     pub number: Option<u32>,
+    /// Episode runtime in minutes, if reported.
     pub runtime: Option<u32>,
+    /// Optional episode summary text (may contain HTML markup from TVMaze).
     pub summary: Option<String>,
 }
 
@@ -41,21 +45,32 @@ pub fn fetch_tvmaze_episodes(show_name: &str) -> Result<Vec<TvMazeEpisode>> {
         return Ok(Vec::new());
     }
 
-    let url = format!(
-        "https://api.tvmaze.com/singlesearch/shows?q={}&embed=episodes",
-        crate::infrastructure::system::url_query_escape(clean_query)
-    );
-
-    let response = crate::infrastructure::system::shared_http_client()
-        .get(&url)
-        .send()?;
-
-    if !response.status().is_success() {
-        return Ok(Vec::new());
+    #[cfg(not(feature = "http"))]
+    {
+        let _ = clean_query;
+        Ok(Vec::new())
     }
+    #[cfg(feature = "http")]
+    {
+        let url = format!(
+            "https://api.tvmaze.com/singlesearch/shows?q={}&embed=episodes",
+            crate::infrastructure::system::url_query_escape(clean_query)
+        );
 
-    let text = response.text()?;
-    parse_tvmaze_response(&text)
+        let response = crate::infrastructure::system::shared_http_client()
+            .get(&url)
+            .send()?;
+
+        if !response.status().is_success() {
+            return Ok(Vec::new());
+        }
+
+        let text = crate::infrastructure::system::read_response_text_capped(
+            response,
+            crate::infrastructure::system::MAX_HTTP_JSON_BYTES,
+        )?;
+        parse_tvmaze_response(&text)
+    }
 }
 
 /// Finds the episode title for a specific season and episode number.
@@ -78,6 +93,7 @@ use crate::domain::ports::metadata::TvSeriesMetadataProvider;
 pub struct TvmazeMetadataProvider;
 
 impl TvmazeMetadataProvider {
+    /// Creates a new `TvmazeMetadataProvider` instance.
     pub fn new() -> Self {
         Self
     }

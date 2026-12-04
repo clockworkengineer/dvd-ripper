@@ -31,7 +31,7 @@ impl PostProcessor for AuditLogPostProcessor {
                 "dvd_path": ctx.dvd_path,
                 "output_file": ctx.output_file,
             });
-            let _ = append_audit_log_entry(audit_path, "RipCompleted", &details);
+            append_audit_log_entry(audit_path, "RipCompleted", &details)?;
         }
         Ok(())
     }

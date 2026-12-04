@@ -16,69 +16,128 @@ use std::collections::HashMap;
 
 /// Borrowed state slice rendered by the primary Rip Disc tab.
 pub struct RipTabState<'a> {
+    /// Whether Simple Mode is active (`false` reveals Advanced Mode controls).
     pub simple_mode: &'a mut bool,
+    /// Selected optical drive path, mount point, or source ISO/directory path.
     pub input_drive: &'a mut String,
+    /// Cached list of optical drive paths detected on the system.
     pub detected_drives: &'a [String],
+    /// Cached free disk space in gigabytes at the current output directory, if available.
     pub cached_free_disk_gb: Option<f64>,
+    /// Selected ripping/transcoding engine identifier.
     pub engine: &'a mut String,
+    /// User-entered or auto-detected movie or show title.
     pub film_name: &'a mut String,
+    /// User-entered or auto-detected release year string.
     pub film_year: &'a mut String,
+    /// Root output directory path for ripped files.
     pub out_dir: &'a mut String,
+    /// Recently selected output directories shown for quick recall.
     pub recent_out_dirs: &'a [String],
+    /// Subdirectory name under `out_dir` for movie outputs.
     pub films_dir: &'a str,
+    /// Subdirectory name under `out_dir` for TV series outputs.
     pub tv_dir: &'a str,
+    /// Disc title number to extract (`0` selects the longest/main title automatically).
     pub title_number: &'a mut u32,
+    /// Whether to perform a 1:1 raw ISO disc dump.
     pub iso_mode: &'a mut bool,
+    /// Whether to package output in a Matroska (`.mkv`) container instead of MP4.
     pub mkv: &'a mut bool,
+    /// Whether to re-encode video instead of performing a lossless stream copy.
     pub transcode: &'a mut bool,
+    /// Selected encoding quality/device profile name.
     pub profile: &'a mut String,
+    /// Selected video codec identifier (e.g., `"h264"`, `"hevc"`, `"av1"`, `"copy"`).
     pub codec: &'a mut String,
+    /// Selected encoder speed preset name.
     pub preset: &'a mut String,
+    /// Whether video deinterlacing is enabled.
     pub deinterlace: &'a mut bool,
+    /// Selected deinterlacing filter algorithm (e.g., `"bwdif"`, `"yadif"`).
     pub deinterlace_algo: &'a mut String,
+    /// Whether video denoising (`hqdn3d`) is enabled.
     pub denoise: &'a mut bool,
+    /// Whether to fall back to software encoding if hardware acceleration fails.
     pub hwaccel_fallback: &'a mut bool,
+    /// Whether to retain all available audio streams from the disc.
     pub all_audio: &'a mut bool,
+    /// Whether EBU R128 loudness normalization is enabled.
     pub normalize_audio: &'a mut bool,
+    /// Target integrated loudness in LUFS for audio normalization.
     pub norm_target: &'a mut f64,
+    /// Whether to output dual audio streams (e.g., stereo AAC plus original surround passthrough).
     pub dual_audio: &'a mut bool,
+    /// Preferred ISO-639 audio language filter (e.g., `"eng"`).
     pub audio_lang: &'a mut String,
+    /// Whether subtitle extraction/muxing is enabled.
     pub subtitles: &'a mut bool,
+    /// Preferred ISO-639 subtitle language filter.
     pub sub_lang: &'a mut String,
+    /// Subtitle output format or handling mode.
     pub sub_format: &'a mut String,
+    /// Whether to include only forced subtitle tracks.
     pub sub_forced_only: &'a mut bool,
+    /// Whether to export subtitles as an external `.srt` sidecar file.
     pub sub_external_srt: &'a mut bool,
+    /// Whether OCR conversion of bitmap DVD subtitles to text is enabled.
     pub ocr: &'a mut bool,
+    /// Language code passed to Tesseract for subtitle OCR.
     pub ocr_lang: &'a mut String,
+    /// Whether automatic black-bar crop detection is enabled.
     pub auto_crop: &'a mut bool,
+    /// Whether inverse telecine (IVTC / detelecine) filtering is enabled.
     pub detelecine: &'a mut bool,
+    /// Whether to split output into separate files per chapter.
     pub split_chapters: &'a mut bool,
+    /// Optional 1-based starting chapter for partial title extraction.
     pub start_chapter: &'a mut Option<u32>,
+    /// Optional 1-based ending chapter for partial title extraction.
     pub end_chapter: &'a mut Option<u32>,
+    /// Optional multi-angle DVD video angle selection.
     pub angle: &'a mut Option<u32>,
+    /// Optional custom Constant Rate Factor (CRF) quality override.
     pub custom_crf: &'a mut Option<u8>,
+    /// Probed video, audio, subtitle, and chapter metadata for the current title.
     pub probed_stream_details: Option<&'a TitleStreamDetails>,
+    /// Loaded poster artwork texture handle for the matched title, if available.
     pub poster_texture: Option<&'a egui::TextureHandle>,
+    /// IMDb/OMDb rating string for the matched title.
     pub rating: &'a str,
+    /// Genre string for the matched title.
     pub genre: &'a str,
+    /// Plot synopsis for the matched title.
     pub plot: &'a str,
+    /// Director credit for the matched title.
     pub director: &'a str,
+    /// Cast / actors list for the matched title.
     pub actors: &'a str,
+    /// Cached preview thumbnails keyed by disc title number.
     pub title_thumbnails: &'a HashMap<u32, (Vec<u8>, Option<egui::TextureHandle>)>,
 }
 
 /// Typed user action emitted by the primary Rip Disc tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RipTabAction {
+    /// Triggers optical drive scanning and automatic metadata detection.
     DetectDrive,
+    /// Triggers an online OMDb/IMDb metadata search using the entered title.
     SearchMetadata,
+    /// Opens the OS folder picker to choose the output directory.
     BrowseOutDir,
+    /// Opens the current output directory in the OS file manager.
     OpenOutDir,
+    /// Requests capturing a preview thumbnail frame for the specified disc title number.
     PreviewThumb(u32),
+    /// Probes the disc title to automatically select an optimal CRF value.
     AutoCrf,
+    /// Generates a short encoded video preview sample using the current settings.
     PreviewClip,
+    /// Adds the currently configured disc extraction job to the batch queue.
     EnqueueCurrent,
+    /// Starts ripping the currently configured disc immediately.
     StartRip,
+    /// Requests cancellation of the currently running rip operation.
     CancelRip,
 }
 

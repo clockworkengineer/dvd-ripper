@@ -1,18 +1,13 @@
+//! Cross-platform filesystem free disk space inspection and [`DiskSpaceGuard`] implementation.
+
 use crate::domain::ports::storage::DiskSpaceGuard;
 use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 
-/// Queries available free disk space on the specified directory in bytes.
-#[cfg(target_os = "windows")]
-pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
-    // 1. Attempt to create destination directory so it exists
-    let _ = std::fs::create_dir_all(dir_path);
-
-    // 2. Resolve relative paths against current working directory
+/// Resolves `dir_path` to the nearest existing ancestor directory without creating any directories.
+fn resolve_nearest_existing_dir(dir_path: &Path) -> PathBuf {
     let abs_path = if dir_path.as_os_str().is_empty() {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"))
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     } else if dir_path.is_relative() {
         std::env::current_dir()
             .map(|cwd| cwd.join(dir_path))
@@ -21,24 +16,27 @@ pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
         dir_path.to_path_buf()
     };
 
-    // 3. Walk upwards until an existing directory is found (or drive root)
     let mut target = abs_path;
     while !target.exists() {
-        if let Some(parent) = target.parent() {
-            if parent.as_os_str().is_empty() || parent == target {
-                target = PathBuf::from("C:\\");
-                break;
+        match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != target => {
+                target = parent.to_path_buf();
             }
-            target = parent.to_path_buf();
-        } else {
-            target = PathBuf::from("C:\\");
-            break;
+            _ => break,
         }
     }
+    target
+}
 
-    // 4. Windows API requires root paths to have a trailing backslash (e.g. "C:\\")
-    let normalized =
-        crate::infrastructure::optical::disc_analysis::normalize_dvd_path(&target.to_string_lossy());
+/// Queries available free disk space on the specified directory in bytes.
+#[cfg(target_os = "windows")]
+pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let target = resolve_nearest_existing_dir(dir_path);
+    let normalized = crate::infrastructure::optical::disc_analysis::normalize_dvd_path(
+        &target.to_string_lossy(),
+    );
     let path_wide = crate::infrastructure::system::win32::to_wide_null(normalized.as_os_str());
 
     let mut free_bytes_available: u64 = 0;
@@ -54,7 +52,7 @@ pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
         )
     };
 
-    if res.is_err() {
+    if let Err(primary_err) = res {
         let fallback_res = unsafe {
             GetDiskFreeSpaceExW(
                 windows::core::PCWSTR::null(),
@@ -63,27 +61,59 @@ pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
                 Some(&mut total_number_of_free_bytes),
             )
         };
-        if fallback_res.is_err() {
-            return Ok(500 * 1024 * 1024 * 1024);
+        if let Err(fallback_err) = fallback_res {
+            return Err(anyhow!(
+                "Failed to query free disk space for '{}': {} (fallback: {})",
+                dir_path.display(),
+                primary_err,
+                fallback_err
+            ));
         }
     }
 
     Ok(free_bytes_available)
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn get_free_disk_space_bytes(_dir_path: &Path) -> Result<u64> {
-    Ok(100 * 1024 * 1024 * 1024)
+/// Queries available free disk space on Unix (Linux / macOS) via `libc::statvfs`.
+#[cfg(unix)]
+pub fn get_free_disk_space_bytes(dir_path: &Path) -> Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let target = resolve_nearest_existing_dir(dir_path);
+    let effective = if target.exists() {
+        target
+    } else {
+        PathBuf::from("/")
+    };
+    let c_path = CString::new(effective.as_os_str().as_bytes())
+        .map_err(|_| anyhow!("Path '{}' contains interior NUL byte", effective.display()))?;
+
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(anyhow!(
+            "statvfs failed for '{}': {}",
+            effective.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Ok((stat.f_bavail as u64).saturating_mul(block_size))
 }
 
-/// Verifies that available free disk space on target_dir exceeds min_free_gb threshold.
+/// Verifies that available free disk space on `target_dir` exceeds `min_free_gb` threshold.
 pub fn check_disk_space_guard(target_dir: &Path, min_free_gb: u64) -> Result<u64> {
     if min_free_gb == 0 {
         let free = get_free_disk_space_bytes(target_dir).unwrap_or(0);
         return Ok(free);
     }
     let free_bytes = get_free_disk_space_bytes(target_dir)?;
-    let required_bytes = min_free_gb * 1024 * 1024 * 1024;
+    let required_bytes = min_free_gb.saturating_mul(1024 * 1024 * 1024);
     if free_bytes < required_bytes {
         let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         return Err(anyhow!(
@@ -96,7 +126,7 @@ pub fn check_disk_space_guard(target_dir: &Path, min_free_gb: u64) -> Result<u64
     Ok(free_bytes)
 }
 
-/// Verifies available disk space, falling back to secondary fallback_dir if primary space is below min_free_gb threshold.
+/// Verifies available disk space, falling back to secondary `fallback_dir` if primary space is below `min_free_gb`.
 pub fn check_disk_space_guard_with_fallback(
     primary_dir: &Path,
     fallback_dir: Option<&Path>,
@@ -115,11 +145,12 @@ pub fn check_disk_space_guard_with_fallback(
     }
 }
 
-/// Implementation of DiskSpaceGuard querying filesystem free capacity.
+/// Concrete [`DiskSpaceGuard`] querying OS filesystem free capacity.
 #[derive(Debug, Default, Clone)]
 pub struct SystemDiskSpaceGuard;
 
 impl SystemDiskSpaceGuard {
+    /// Creates a new [`SystemDiskSpaceGuard`].
     pub fn new() -> Self {
         Self
     }
@@ -140,8 +171,8 @@ mod tests {
         let guard = SystemDiskSpaceGuard::new();
         assert!(guard.check_free_space(Path::new("."), 0).is_ok());
 
-        // Extremely high threshold to exercise the error branch
-        let err_res = guard.check_free_space(Path::new("."), 1_000_000);
+        // Extremely high threshold (including u64::MAX overflow test) triggers safeguard cleanly
+        let err_res = guard.check_free_space(Path::new("."), u64::MAX);
         assert!(err_res.is_err());
         assert!(
             err_res

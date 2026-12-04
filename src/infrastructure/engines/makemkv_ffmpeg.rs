@@ -28,8 +28,11 @@ use crate::infrastructure::storage::{TempResource, ensure_parent_dir};
 
 /// Two-stage pipeline transcoder: MakeMKV optical decryption -> FFmpeg compression pass.
 pub struct MakeMkvFfmpegTranscoder {
+    /// Underlying MakeMKV transcoder used for Stage 1 optical decryption.
     pub makemkv: MakeMkvTranscoder,
+    /// Path or executable name of the `ffmpeg` binary used for Stage 2 compression.
     pub ffmpeg_path: String,
+    /// Transcode options applied during Stage 2 FFmpeg encoding.
     pub options: TranscodeOptions,
 }
 

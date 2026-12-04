@@ -13,12 +13,18 @@ use eframe::egui;
 /// Active top-level workflow tab in the GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
+    /// Primary single-title movie and 1:1 ISO extraction workflow tab.
     #[default]
     Rip,
+    /// Multi-episode TV series season box set batch ripping tab.
     TvSeries,
+    /// Batch job queue and fast-spooling management tab.
     Queue,
+    /// Optical drive read throughput benchmark diagnostic tab.
     Benchmark,
+    /// Persistent history log of past ripping operations.
     History,
+    /// Global application settings, paths, and encoding defaults tab.
     Settings,
 }
 

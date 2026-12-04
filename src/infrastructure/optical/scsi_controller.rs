@@ -1,7 +1,7 @@
 //! Concrete optical drive acoustic supervisor implementing SCSI speed control and laser thermal management.
 
 use crate::domain::ports::acoustic_supervisor::{AcousticSupervisor, DriveAcousticProfile};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use std::time::Duration;
 pub struct ScsiSpeedController;
 
 impl ScsiSpeedController {
+    /// Creates a new `ScsiSpeedController` instance.
     pub fn new() -> Self {
         Self
     }
@@ -94,14 +95,26 @@ impl AcousticSupervisor for ScsiSpeedController {
 
                     let _ = CloseHandle(h);
 
-                    if success.is_ok() {
-                        println!(
-                            "[Optical Supervisor] Applied acoustic profile '{}' (Target: {} KB/s) to drive {}:",
-                            profile.display_label(),
-                            kbps,
-                            letter
-                        );
+                    if let Err(err) = success {
+                        return Err(anyhow!(
+                            "IOCTL_CDROM_SET_SPEED failed on drive {}: ({})",
+                            letter,
+                            err
+                        ));
                     }
+                    println!(
+                        "[Optical Supervisor] Applied acoustic profile '{}' (Target: {} KB/s) to drive {}:",
+                        profile.display_label(),
+                        kbps,
+                        letter
+                    );
+                    return Ok(());
+                } else if let Err(err) = handle {
+                    return Err(anyhow!(
+                        "Failed to open optical drive {}: for acoustic speed control: {}",
+                        letter,
+                        err
+                    ));
                 }
             }
         }
@@ -110,27 +123,40 @@ impl AcousticSupervisor for ScsiSpeedController {
         {
             use std::os::unix::fs::OpenOptionsExt;
             let dev_str = drive_path.to_string_lossy();
-            let target_x = (kbps / 1385).max(1) as i32;
+            // Linux CDROM_SELECT_SPEED takes CD 1x multiples (150 KB/s), NOT DVD 1x (1385 KB/s).
+            let target_x = (kbps / 150).max(1) as i32;
 
-            if let Ok(file) = std::fs::OpenOptions::new()
+            let file = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&*dev_str)
-            {
-                use std::os::unix::io::AsRawFd;
-                // CDROM_SELECT_SPEED = 0x5322
-                const CDROM_SELECT_SPEED: u64 = 0x5322;
-                unsafe {
-                    let res = libc::ioctl(file.as_raw_fd(), CDROM_SELECT_SPEED as _, target_x);
-                    if res == 0 {
-                        println!(
-                            "[Optical Supervisor] Applied acoustic profile '{}' ({}x speed) to {}",
-                            profile.display_label(),
-                            target_x,
-                            dev_str
-                        );
-                    }
+                .map_err(|e| {
+                    anyhow!(
+                        "Failed to open optical device '{}' for acoustic speed control: {}",
+                        dev_str,
+                        e
+                    )
+                })?;
+
+            use std::os::unix::io::AsRawFd;
+            // CDROM_SELECT_SPEED = 0x5322
+            const CDROM_SELECT_SPEED: u64 = 0x5322;
+            unsafe {
+                let res = libc::ioctl(file.as_raw_fd(), CDROM_SELECT_SPEED as _, target_x);
+                if res != 0 {
+                    return Err(anyhow!(
+                        "CDROM_SELECT_SPEED ioctl failed on '{}': {}",
+                        dev_str,
+                        std::io::Error::last_os_error()
+                    ));
                 }
+                println!(
+                    "[Optical Supervisor] Applied acoustic profile '{}' ({}x CD speed / ~{} KB/s) to {}",
+                    profile.display_label(),
+                    target_x,
+                    kbps,
+                    dev_str
+                );
             }
         }
 
@@ -179,9 +205,12 @@ mod tests {
     #[test]
     fn test_scsi_controller_apply_profile_dummy_path() {
         let supervisor = ScsiSpeedController::new();
-        // Should safely execute and not panic even on nonexistent path
+        // Should never panic on nonexistent device path and should report OS open/IOCTL errors cleanly
         let res =
             supervisor.apply_profile(Path::new("Z:\\NonExistent"), DriveAcousticProfile::Silent);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert!(res.is_err());
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         assert!(res.is_ok());
     }
 }

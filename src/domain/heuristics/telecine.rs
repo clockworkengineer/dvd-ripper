@@ -132,11 +132,10 @@ impl CadenceAnalyzer {
     /// Analyzes stream metrics and classifies the video cadence.
     ///
     /// # Heuristics
-    /// - High RFF ratio (>= 0.35) -> Soft Telecine (original 23.976p film).
-    /// - Sequence marked progressive with low combed ratio (< 0.05) -> Progressive.
-    /// - Low combed ratio (< 0.05) -> Progressive.
-    /// - High combed ratio (>= 0.70) with 29.97/25 fps -> True Interlaced.
-    /// - Combed ratio between 0.20 and 0.70 with ~29.97 fps -> Hard 3:2 Telecine.
+    /// - High RFF ratio (>= 0.30) -> Soft Telecine (original 23.976p film).
+    /// - Sequence marked progressive with low combed ratio (< 0.08), or any stream with combed ratio < 0.04 -> Progressive.
+    /// - Combed ratio in `0.25..0.65` with ~29.97/30 fps -> Hard 3:2 Telecine.
+    /// - High combed ratio (>= 0.65) -> True Interlaced.
     /// - Otherwise -> Mixed Cadence.
     #[must_use]
     pub fn classify(metrics: &TelecineMetrics) -> VideoCadence {

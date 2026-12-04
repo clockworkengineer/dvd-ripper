@@ -5,37 +5,56 @@ use crate::domain::naming::{format_episode_name_with_title, parse_season_disc_fr
 use crate::domain::ports::metadata::MetadataProvider;
 use crate::domain::value_objects::sanitize_filename;
 use crate::infrastructure::metadata::cache::DiskFingerprintCache;
-use crate::infrastructure::system::http::{shared_http_client, url_query_escape};
+#[cfg(not(feature = "http"))]
+#[allow(unused_imports)]
+use crate::infrastructure::system::http::url_query_escape;
+#[cfg(feature = "http")]
+use crate::infrastructure::system::http::{
+    MAX_HTTP_IMAGE_BYTES, MAX_HTTP_JSON_BYTES, read_response_bytes_capped,
+    read_response_text_capped, shared_http_client, url_query_escape, validate_safe_http_url,
+};
+#[allow(unused_imports)]
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
-
-const DEFAULT_OMDB_API_KEY: &str = "trilogy";
+use std::fmt;
 
 /// Single movie/series detail response from the OMDb API.
 #[derive(Deserialize, Debug)]
 pub struct OmdbResponse {
+    /// Film or series title (`Title`).
     #[serde(rename = "Title")]
     pub title: Option<String>,
+    /// Release year or year range string (`Year`).
     #[serde(rename = "Year")]
     pub year: Option<String>,
+    /// Runtime string reported by OMDb (e.g., `"136 min"`).
     #[serde(rename = "Runtime")]
     pub runtime: Option<String>,
+    /// Short plot synopsis (`Plot`).
     #[serde(rename = "Plot")]
     pub plot: Option<String>,
+    /// Poster image URL or `"N/A"` (`Poster`).
     #[serde(rename = "Poster")]
     pub poster: Option<String>,
+    /// Comma-separated genre list (`Genre`).
     #[serde(rename = "Genre")]
     pub genre: Option<String>,
+    /// Director credit string (`Director`).
     #[serde(rename = "Director")]
     pub director: Option<String>,
+    /// Comma-separated cast list (`Actors`).
     #[serde(rename = "Actors")]
     pub actors: Option<String>,
+    /// IMDb rating string such as `"8.7"` (`imdbRating`).
     #[serde(rename = "imdbRating")]
     pub imdb_rating: Option<String>,
+    /// Media type reported by OMDb, such as `"movie"` or `"series"` (`Type`).
     #[serde(rename = "Type")]
     pub type_field: Option<String>,
+    /// Total number of seasons as a string for series entries (`totalSeasons`).
     #[serde(rename = "totalSeasons")]
     pub total_seasons: Option<String>,
+    /// OMDb API status flag (`"True"` or `"False"`).
     #[serde(rename = "Response")]
     pub response: Option<String>,
 }
@@ -43,14 +62,19 @@ pub struct OmdbResponse {
 /// Single search entry from OMDb (`s=`).
 #[derive(Deserialize, Debug)]
 pub struct OmdbSearchItem {
+    /// Matched title string (`Title`).
     #[serde(rename = "Title")]
     pub title: Option<String>,
+    /// Release year or year range string (`Year`).
     #[serde(rename = "Year")]
     pub year: Option<String>,
+    /// IMDb identifier (e.g., `"tt0133093"`) (`imdbID`).
     #[serde(rename = "imdbID")]
     pub imdb_id: Option<String>,
+    /// Media type such as `"movie"` or `"series"` (`Type`).
     #[serde(rename = "Type")]
     pub type_field: Option<String>,
+    /// Poster image URL or `"N/A"` (`Poster`).
     #[serde(rename = "Poster")]
     pub poster: Option<String>,
 }
@@ -70,6 +94,7 @@ impl From<&OmdbSearchItem> for SearchCandidate {
     }
 }
 
+#[cfg(any(test, feature = "http"))]
 #[derive(Deserialize, Debug)]
 struct OmdbSearchResponse {
     #[serde(rename = "Search")]
@@ -78,6 +103,7 @@ struct OmdbSearchResponse {
     response: Option<String>,
 }
 
+#[cfg(any(test, feature = "http"))]
 #[derive(Deserialize, Debug)]
 struct TmdbSearchResultItem {
     id: Option<u64>,
@@ -91,11 +117,13 @@ struct TmdbSearchResultItem {
     media_type: Option<String>,
 }
 
+#[cfg(any(test, feature = "http"))]
 #[derive(Deserialize, Debug)]
 struct TmdbSearchContainer {
     results: Option<Vec<TmdbSearchResultItem>>,
 }
 
+#[cfg(any(test, feature = "http"))]
 #[derive(Deserialize, Debug)]
 struct ImdbEntry {
     l: String,
@@ -103,6 +131,7 @@ struct ImdbEntry {
     q: Option<String>,
 }
 
+#[cfg(any(test, feature = "http"))]
 #[derive(Deserialize, Debug)]
 struct ImdbSuggestResponse {
     d: Vec<ImdbEntry>,
@@ -179,10 +208,12 @@ pub fn normalize_imdb_id(raw_id: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(test, feature = "http"))]
 fn non_na(opt: Option<String>) -> Option<String> {
     opt.filter(|v| v != "N/A" && !v.trim().is_empty())
 }
 
+#[cfg(any(test, feature = "http"))]
 fn parse_omdb_response(omdb: OmdbResponse) -> Option<FilmMetadata> {
     if omdb.response.as_deref() != Some("True") {
         return None;
@@ -202,15 +233,17 @@ fn parse_omdb_response(omdb: OmdbResponse) -> Option<FilmMetadata> {
         .as_deref()
         .and_then(|s| s.parse::<u32>().ok());
 
+    #[cfg(feature = "http")]
     let poster_bytes = poster_url.as_deref().and_then(|p_url| {
-        shared_http_client()
-            .get(p_url)
-            .send()
-            .ok()?
-            .bytes()
-            .ok()
-            .map(|b| b.to_vec())
+        let safe_url = validate_safe_http_url(p_url).ok()?;
+        let resp = shared_http_client().get(safe_url).send().ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        read_response_bytes_capped(resp, MAX_HTTP_IMAGE_BYTES).ok()
     });
+    #[cfg(not(feature = "http"))]
+    let poster_bytes = None;
 
     Some(FilmMetadata {
         title,
@@ -228,11 +261,14 @@ fn parse_omdb_response(omdb: OmdbResponse) -> Option<FilmMetadata> {
     })
 }
 
-fn effective_omdb_key(custom_key: Option<&str>) -> &str {
-    custom_key
-        .map(str::trim)
+fn effective_omdb_key(custom_key: Option<&str>) -> Option<String> {
+    if let Some(k) = custom_key.map(str::trim).filter(|k| !k.is_empty()) {
+        return Some(k.to_string());
+    }
+    std::env::var("OMDB_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
-        .unwrap_or(DEFAULT_OMDB_API_KEY)
 }
 
 /// Fetches candidate search matches from OMDb for interactive UI selection.
@@ -240,7 +276,9 @@ pub fn fetch_search_candidates_with_key(
     query: &str,
     api_key: Option<&str>,
 ) -> Vec<SearchCandidate> {
-    let key = effective_omdb_key(api_key);
+    let Some(key) = effective_omdb_key(api_key) else {
+        return Vec::new();
+    };
     let parsed_info = parse_season_disc_from_label(query);
     let mut search_terms = Vec::new();
 
@@ -255,66 +293,85 @@ pub fn fetch_search_candidates_with_key(
         search_terms.push(query.to_string());
     }
 
-    let mut results = Vec::new();
-    for term in search_terms {
-        let url = format!(
-            "https://www.omdbapi.com/?s={}&apikey={}",
-            url_query_escape(&term),
-            url_query_escape(key)
-        );
-        if let Ok(resp) = shared_http_client().get(&url).send()
-            && let Ok(text) = resp.text()
-            && let Ok(omdb_search) = serde_json::from_str::<OmdbSearchResponse>(&text)
-            && omdb_search.response.as_deref() == Some("True")
-            && let Some(items) = omdb_search.search
-        {
-            for item in &items {
-                if item.title.is_some() && item.imdb_id.is_some() {
-                    let candidate = SearchCandidate::from(item);
-                    if !results.contains(&candidate) {
-                        results.push(candidate);
+    #[cfg(not(feature = "http"))]
+    {
+        let _ = (&key, &search_terms);
+        Vec::new()
+    }
+    #[cfg(feature = "http")]
+    {
+        let mut results = Vec::new();
+        for term in search_terms {
+            let url = format!(
+                "https://www.omdbapi.com/?s={}&apikey={}",
+                url_query_escape(&term),
+                url_query_escape(&key)
+            );
+            if let Ok(resp) = shared_http_client().get(&url).send()
+                && let Ok(text) = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES)
+                && let Ok(omdb_search) = serde_json::from_str::<OmdbSearchResponse>(&text)
+                && omdb_search.response.as_deref() == Some("True")
+                && let Some(items) = omdb_search.search
+            {
+                for item in &items {
+                    if item.title.is_some() && item.imdb_id.is_some() {
+                        let candidate = SearchCandidate::from(item);
+                        if !results.contains(&candidate) {
+                            results.push(candidate);
+                        }
                     }
                 }
             }
+            if !results.is_empty() {
+                break;
+            }
         }
-        if !results.is_empty() {
-            break;
-        }
+        results
     }
-    results
 }
 
-/// Fetches candidate search matches using the default OMDb API key.
+/// Fetches candidate search matches using `OMDB_API_KEY` environment variable if configured.
 pub fn fetch_search_candidates(query: &str) -> Vec<SearchCandidate> {
     fetch_search_candidates_with_key(query, None)
 }
 
 /// Queries OMDb API by IMDb ID (`i=tt...`) using an optional custom API key.
 pub fn lookup_omdb_by_id_with_key(imdb_id: &str, api_key: Option<&str>) -> Option<FilmMetadata> {
-    let key = effective_omdb_key(api_key);
-    let url = format!(
-        "https://www.omdbapi.com/?i={}&apikey={}",
-        url_query_escape(imdb_id),
-        url_query_escape(key)
-    );
-    let text = shared_http_client().get(&url).send().ok()?.text().ok()?;
-    let omdb: OmdbResponse = serde_json::from_str(&text).ok()?;
-    parse_omdb_response(omdb)
+    #[cfg(not(feature = "http"))]
+    {
+        let _ = (imdb_id, api_key);
+        None
+    }
+    #[cfg(feature = "http")]
+    {
+        let key = effective_omdb_key(api_key)?;
+        let url = format!(
+            "https://www.omdbapi.com/?i={}&apikey={}",
+            url_query_escape(imdb_id),
+            url_query_escape(&key)
+        );
+        let resp = shared_http_client().get(&url).send().ok()?;
+        let text = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES).ok()?;
+        let omdb: OmdbResponse = serde_json::from_str(&text).ok()?;
+        parse_omdb_response(omdb)
+    }
 }
 
-/// Queries OMDb API by IMDb ID (`i=tt...`) using the default API key.
+/// Queries OMDb API by IMDb ID (`i=tt...`) using `OMDB_API_KEY` if configured.
 pub fn lookup_omdb_by_id(imdb_id: &str) -> Option<FilmMetadata> {
     lookup_omdb_by_id_with_key(imdb_id, None)
 }
 
+#[cfg(feature = "http")]
 fn lookup_omdb_search_with_key(query: &str, api_key: Option<&str>) -> Option<FilmMetadata> {
-    let key = effective_omdb_key(api_key);
+    let key = effective_omdb_key(api_key)?;
     let url = format!(
         "https://www.omdbapi.com/?s={}&apikey={}",
         url_query_escape(query),
-        url_query_escape(key)
+        url_query_escape(&key)
     );
-    let text = shared_http_client().get(&url).send().ok()?.text().ok()?;
+    let resp = shared_http_client().get(&url).send().ok()?;
+    let text = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES).ok()?;
     let omdb_search: OmdbSearchResponse = serde_json::from_str(&text).ok()?;
     if omdb_search.response.as_deref() == Some("True")
         && let Some(first) = omdb_search.search.and_then(|v| v.into_iter().next())
@@ -327,104 +384,171 @@ fn lookup_omdb_search_with_key(query: &str, api_key: Option<&str>) -> Option<Fil
 
 /// Queries OMDb API by exact title (`t=`), falling back to search (`s=`).
 pub fn lookup_omdb_details_with_key(query: &str, api_key: Option<&str>) -> Option<FilmMetadata> {
-    let key = effective_omdb_key(api_key);
-    let url = format!(
-        "https://www.omdbapi.com/?t={}&apikey={}",
-        url_query_escape(query),
-        url_query_escape(key)
-    );
-    if let Ok(resp) = shared_http_client().get(&url).send()
-        && let Ok(text) = resp.text()
-        && let Ok(omdb) = serde_json::from_str::<OmdbResponse>(&text)
-        && let Some(meta) = parse_omdb_response(omdb)
+    #[cfg(not(feature = "http"))]
     {
-        return Some(meta);
+        let _ = (query, api_key);
+        None
     }
-    lookup_omdb_search_with_key(query, api_key)
+    #[cfg(feature = "http")]
+    {
+        let key = effective_omdb_key(api_key)?;
+        let url = format!(
+            "https://www.omdbapi.com/?t={}&apikey={}",
+            url_query_escape(query),
+            url_query_escape(&key)
+        );
+        if let Ok(resp) = shared_http_client().get(&url).send()
+            && let Ok(text) = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES)
+            && let Ok(omdb) = serde_json::from_str::<OmdbResponse>(&text)
+            && let Some(meta) = parse_omdb_response(omdb)
+        {
+            return Some(meta);
+        }
+        lookup_omdb_search_with_key(query, api_key)
+    }
 }
 
-/// Queries OMDb API by title using the default API key.
+/// Queries OMDb API by title using `OMDB_API_KEY` if configured.
 pub fn lookup_omdb_details(query: &str) -> Option<FilmMetadata> {
     lookup_omdb_details_with_key(query, None)
 }
 
-/// Resolves the TMDB API key from `TMDB_API_KEY` environment variable or built-in fallback.
-pub fn get_tmdb_api_key() -> String {
-    std::env::var("TMDB_API_KEY").unwrap_or_else(|_| "3aec63790d50f3b9fc2efb4c15a8cf99".to_string())
+/// Resolves the TMDB API key from the `TMDB_API_KEY` environment variable (no hardcoded fallback).
+pub fn get_tmdb_api_key() -> Option<String> {
+    std::env::var("TMDB_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
+#[cfg(any(test, feature = "http"))]
+fn is_safe_tmdb_poster_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains("..")
+        && !path.contains('?')
+        && !path.contains('#')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
+}
+
+#[cfg(feature = "http")]
+fn send_tmdb_get(
+    endpoint: &str,
+    query_param: Option<(&str, &str)>,
+    api_key: &str,
+) -> Option<String> {
+    // Support both TMDB v4 Bearer tokens and v3 API keys cleanly without leaking v4 tokens in URLs.
+    let (url, use_bearer) = if api_key.contains('.') {
+        let u = match query_param {
+            Some((k, v)) => format!("{}?{}={}", endpoint, k, url_query_escape(v)),
+            None => endpoint.to_string(),
+        };
+        (u, true)
+    } else {
+        let u = match query_param {
+            Some((k, v)) => format!(
+                "{}?api_key={}&{}={}",
+                endpoint,
+                url_query_escape(api_key),
+                k,
+                url_query_escape(v)
+            ),
+            None => format!("{}?api_key={}", endpoint, url_query_escape(api_key)),
+        };
+        (u, false)
+    };
+    let mut req = shared_http_client().get(&url);
+    if use_bearer {
+        req = req.header("Authorization", format!("Bearer {}", api_key));
+    }
+    let resp = req.send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    read_response_text_capped(resp, MAX_HTTP_JSON_BYTES).ok()
 }
 
 /// Queries TMDB multi-search endpoint for movie/TV metadata details.
 pub fn lookup_tmdb_details(query: &str) -> Option<FilmMetadata> {
-    let api_key = get_tmdb_api_key();
-    let url = reqwest::Url::parse_with_params(
-        "https://api.themoviedb.org/3/search/multi",
-        &[("api_key", api_key.as_str()), ("query", query)],
-    )
-    .ok()?;
+    #[cfg(not(feature = "http"))]
+    {
+        let _ = query;
+        None
+    }
+    #[cfg(feature = "http")]
+    {
+        let api_key = get_tmdb_api_key()?;
+        let text = send_tmdb_get(
+            "https://api.themoviedb.org/3/search/multi",
+            Some(("query", query)),
+            &api_key,
+        )?;
+        let resp: TmdbSearchContainer = serde_json::from_str(&text).ok()?;
+        let item = resp.results?.into_iter().next()?;
 
-    let text = shared_http_client().get(url).send().ok()?.text().ok()?;
-    let resp: TmdbSearchContainer = serde_json::from_str(&text).ok()?;
-    let item = resp.results?.into_iter().next()?;
+        let title = item.title.or(item.name)?;
+        let year = item
+            .release_date
+            .as_deref()
+            .or(item.first_air_date.as_deref())
+            .and_then(parse_year_from_str);
+        let plot = item.overview.filter(|p| !p.is_empty());
+        let rating = item.vote_average.map(|v| format!("{:.1}", v));
+        let is_series = item.media_type.as_deref() == Some("tv");
 
-    let title = item.title.or(item.name)?;
-    let year = item
-        .release_date
-        .as_deref()
-        .or(item.first_air_date.as_deref())
-        .and_then(parse_year_from_str);
-    let plot = item.overview.filter(|p| !p.is_empty());
-    let rating = item.vote_average.map(|v| format!("{:.1}", v));
-    let is_series = item.media_type.as_deref() == Some("tv");
+        let (poster_url, poster_bytes) = if let Some(path) = item.poster_path
+            && is_safe_tmdb_poster_path(&path)
+        {
+            let full_url = format!("https://image.tmdb.org/t/p/w500{}", path);
+            let bytes = validate_safe_http_url(&full_url)
+                .ok()
+                .and_then(|u| shared_http_client().get(u).send().ok())
+                .filter(|r| r.status().is_success())
+                .and_then(|r| read_response_bytes_capped(r, MAX_HTTP_IMAGE_BYTES).ok());
+            (Some(full_url), bytes)
+        } else {
+            (None, None)
+        };
 
-    let (poster_url, poster_bytes) = if let Some(path) = item.poster_path {
-        let full_url = format!("https://image.tmdb.org/t/p/w500{}", path);
-        let bytes = shared_http_client()
-            .get(&full_url)
-            .send()
-            .ok()
-            .and_then(|r| r.bytes().ok())
-            .map(|b| b.to_vec());
-        (Some(full_url), bytes)
-    } else {
-        (None, None)
-    };
-
-    Some(FilmMetadata {
-        title,
-        year,
-        runtime_secs: None,
-        poster_url,
-        plot,
-        genre: None,
-        director: None,
-        actors: None,
-        rating,
-        is_series,
-        total_seasons: None,
-        poster_bytes,
-    })
+        Some(FilmMetadata {
+            title,
+            year,
+            runtime_secs: None,
+            poster_url,
+            plot,
+            genre: None,
+            director: None,
+            actors: None,
+            rating,
+            is_series,
+            total_seasons: None,
+            poster_bytes,
+        })
+    }
 }
 
 /// Queries TMDB to fetch a formatted TV episode filename including the episode title.
 pub fn fetch_tv_episode_title(show_name: &str, season: u32, episode_num: u32) -> String {
     let clean_show = sanitize_filename(show_name);
-    let api_key = get_tmdb_api_key();
-    if let Ok(url) = reqwest::Url::parse_with_params(
-        "https://api.themoviedb.org/3/search/tv",
-        &[("api_key", api_key.as_str()), ("query", clean_show.as_str())],
-    ) && let Ok(resp) = shared_http_client().get(url).send()
-        && let Ok(text) = resp.text()
+    #[cfg(feature = "http")]
+    if let Some(api_key) = get_tmdb_api_key()
+        && let Some(text) = send_tmdb_get(
+            "https://api.themoviedb.org/3/search/tv",
+            Some(("query", clean_show.as_str())),
+            &api_key,
+        )
         && let Ok(data) = serde_json::from_str::<TmdbSearchContainer>(&text)
-        && let Some(show_id) = data.results.and_then(|r| r.into_iter().next()).and_then(|s| s.id)
+        && let Some(show_id) = data
+            .results
+            .and_then(|r| r.into_iter().next())
+            .and_then(|s| s.id)
     {
         let ep_url = format!(
             "https://api.themoviedb.org/3/tv/{}/season/{}/episode/{}",
             show_id, season, episode_num
         );
-        if let Ok(ep_url_parsed) =
-            reqwest::Url::parse_with_params(&ep_url, &[("api_key", api_key.as_str())])
-            && let Ok(ep_resp) = shared_http_client().get(ep_url_parsed).send()
-            && let Ok(ep_text) = ep_resp.text()
+        if let Some(ep_text) = send_tmdb_get(&ep_url, None, &api_key)
             && let Ok(ep_json) = serde_json::from_str::<serde_json::Value>(&ep_text)
             && let Some(ep_name) = ep_json.get("name").and_then(|n| n.as_str())
             && !ep_name.trim().is_empty()
@@ -490,45 +614,57 @@ pub fn lookup_film_details_with_key(query: &str, api_key: Option<&str>) -> Resul
         return Ok(omdb_res);
     }
 
-    // Fallback to IMDb Suggest JSONP API
-    let first_char = cleaned
-        .chars()
-        .next()
-        .ok_or_else(|| anyhow!("Empty query"))?;
-    let mut url = reqwest::Url::parse("https://sg.media-imdb.com")?;
-    url.set_path(&format!("suggests/{}/{}.json", first_char, cleaned));
-
-    let response_text = shared_http_client()
-        .get(url)
-        .send()
-        .context("Failed to send request to IMDb Suggest API")?
-        .text()
-        .context("Failed to read response body from IMDb Suggest API")?;
-
-    let start_idx = response_text
-        .find('{')
-        .ok_or_else(|| anyhow!("Invalid JSONP response from IMDb: opening bracket not found"))?;
-    let end_idx = response_text
-        .rfind('}')
-        .ok_or_else(|| anyhow!("Invalid JSONP response from IMDb: closing bracket not found"))?;
-    if start_idx >= end_idx {
-        return Err(anyhow!("Invalid JSONP response bounds"));
+    // Fallback to IMDb Suggest JSONP API (requires `http` feature)
+    #[cfg(not(feature = "http"))]
+    {
+        Err(anyhow!(
+            "Online metadata lookup disabled (enable the `http` feature)"
+        ))
     }
+    #[cfg(feature = "http")]
+    {
+        let first_char = cleaned
+            .chars()
+            .next()
+            .ok_or_else(|| anyhow!("Empty query"))?;
+        let url = format!(
+            "https://sg.media-imdb.com/suggests/{}/{}.json",
+            first_char,
+            url_query_escape(&cleaned)
+        );
 
-    let parsed: ImdbSuggestResponse = serde_json::from_str(&response_text[start_idx..=end_idx])
-        .context("Failed to parse IMDb Suggest JSON response")?;
-    let best_match = parsed
-        .d
-        .iter()
-        .find(|entry| entry.q.as_deref() == Some("feature"))
-        .or_else(|| parsed.d.first())
-        .ok_or_else(|| anyhow!("No match found on IMDb for query: {}", query))?;
+        let resp = shared_http_client()
+            .get(&url)
+            .send()
+            .context("Failed to send request to IMDb Suggest API")?;
+        let response_text = read_response_text_capped(resp, MAX_HTTP_JSON_BYTES)
+            .context("Failed to read response body from IMDb Suggest API")?;
 
-    Ok(FilmMetadata {
-        title: best_match.l.clone(),
-        year: best_match.y,
-        ..Default::default()
-    })
+        let start_idx = response_text.find('{').ok_or_else(|| {
+            anyhow!("Invalid JSONP response from IMDb: opening bracket not found")
+        })?;
+        let end_idx = response_text.rfind('}').ok_or_else(|| {
+            anyhow!("Invalid JSONP response from IMDb: closing bracket not found")
+        })?;
+        if start_idx >= end_idx {
+            return Err(anyhow!("Invalid JSONP response bounds"));
+        }
+
+        let parsed: ImdbSuggestResponse = serde_json::from_str(&response_text[start_idx..=end_idx])
+            .context("Failed to parse IMDb Suggest JSON response")?;
+        let best_match = parsed
+            .d
+            .iter()
+            .find(|entry| entry.q.as_deref() == Some("feature"))
+            .or_else(|| parsed.d.first())
+            .ok_or_else(|| anyhow!("No match found on IMDb for query: {}", query))?;
+
+        Ok(FilmMetadata {
+            title: best_match.l.clone(),
+            year: best_match.y,
+            ..Default::default()
+        })
+    }
 }
 
 /// Resolves film details using the default API key.
@@ -537,12 +673,25 @@ pub fn lookup_film_details(query: &str) -> Result<FilmMetadata> {
 }
 
 /// Concrete OMDb REST API metadata provider implementing [`MetadataProvider`].
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct OmdbMetadataProvider {
+    /// Optional user-supplied OMDb API key overriding the built-in default key.
     pub custom_api_key: Option<String>,
 }
 
+impl fmt::Debug for OmdbMetadataProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OmdbMetadataProvider")
+            .field(
+                "custom_api_key",
+                &self.custom_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 impl OmdbMetadataProvider {
+    /// Creates a new `OmdbMetadataProvider` with an optional custom OMDb API key.
     pub fn new(api_key: Option<String>) -> Self {
         Self {
             custom_api_key: api_key,
@@ -614,10 +763,13 @@ mod tests {
 
         let provider = OmdbMetadataProvider::new(Some("custom_key".to_string()));
         assert_eq!(provider.custom_api_key.as_deref(), Some("custom_key"));
+        assert!(!format!("{:?}", provider).contains("custom_key"));
         assert_eq!(
-            effective_omdb_key(provider.custom_api_key.as_deref()),
-            "custom_key"
+            effective_omdb_key(provider.custom_api_key.as_deref()).as_deref(),
+            Some("custom_key")
         );
-        assert_eq!(effective_omdb_key(None), DEFAULT_OMDB_API_KEY);
+        assert!(is_safe_tmdb_poster_path("/abc123.jpg"));
+        assert!(!is_safe_tmdb_poster_path("/../evil.jpg"));
+        assert!(!is_safe_tmdb_poster_path("https://evil.com/x.jpg"));
     }
 }

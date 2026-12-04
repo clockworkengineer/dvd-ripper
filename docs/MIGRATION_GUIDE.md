@@ -99,6 +99,18 @@ let request = RipPlanRequest {
 
 ---
 
+## 5. Quality-Attributes Refactor Updates (`v0.4.0+`)
+
+The 10-Attribute Software Library refactor introduced the following behavioral security and library API improvements:
+
+- **REST API Loopback Default**: `dvd-ripper --daemon` and `api::start_embedded_api_server` now bind to `127.0.0.1:8080` by default instead of `0.0.0.0:8080`. Pass `--api-bind 0.0.0.0:8080 --api-key <secret>` (or set `DVD_RIPPER_API_KEY`) for LAN exposure; unauthenticated non-loopback binds require explicit `--allow-unauthenticated-lan`.
+- **Explicit Config Path Only**: Implicit `./dvd-ripper.toml` autoloading from the current working directory was removed to prevent untrusted-directory config hijacking. Pass `--config ./dvd-ripper.toml` explicitly or place config in the user app data directory.
+- **No Hardcoded Metadata Keys**: Removed bundled default TMDB/OMDb API keys. Set `OMDB_API_KEY` / `TMDB_API_KEY` or pass `--omdb-key` / configure `omdb_api_key` in `config.toml`.
+- **Feature-Gated Test Doubles & Optional Crates**: Downstream crates using test doubles should enable `features = ["test-utils"]` under `[dev-dependencies]`. Enable `config`, `http`, `online-metadata`, `http-notifications`, `api`, `daemon`, `cli`, or `gui` as needed when using `default-features = false`.
+- **`#[non_exhaustive]` Domain Enums**: `DvdError`, `OpticalDiscFormat`, `DvdSource`, and the new typed encoding enums (`VideoCodec`, `RipEngine`, etc.) are marked `#[non_exhaustive]`; include a wildcard arm (`_ =>`) in external `match` expressions.
+
+---
+
 ## Related Documentation
 
 - [Documentation Hub](README.md)

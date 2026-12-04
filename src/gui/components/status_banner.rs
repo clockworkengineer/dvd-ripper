@@ -8,14 +8,20 @@ use std::time::Instant;
 /// Status state of the optical disc and ripping engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemDriveState {
+    /// A readable disc is present and the application is idle and ready to rip.
     Ready,
+    /// The drive or online metadata service is currently being scanned.
     Scanning,
+    /// An extraction or transcoding job is actively running.
     Ripping,
+    /// No optical disc is currently detected in the selected drive.
     NoDisc,
+    /// The most recent drive or ripping operation reported an error.
     Error,
 }
 
 impl SystemDriveState {
+    /// Returns the display label and background badge color for this drive state.
     pub fn badge(&self) -> (&'static str, egui::Color32) {
         match self {
             Self::Ready => ("🟢 READY", super::super::theme::SUCCESS_COLOR),
@@ -82,7 +88,11 @@ pub fn render_disc_format_banner(
         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(style.banner_title).strong().color(style.text));
+                ui.label(
+                    egui::RichText::new(style.banner_title)
+                        .strong()
+                        .color(style.text),
+                );
                 if let Some(lbl) = volume_label
                     && !lbl.trim().is_empty()
                 {
@@ -267,11 +277,31 @@ mod tests {
                 render_drive_status_pill(ui, SystemDriveState::NoDisc);
                 render_drive_status_pill(ui, SystemDriveState::Error);
 
-                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::DvdVideo, false);
-                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::BluRay, false);
-                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::BluRay, true);
-                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::AudioCd, false);
-                render_disc_format_pill(ui, crate::domain::entities::disc::OpticalDiscFormat::Unknown, false);
+                render_disc_format_pill(
+                    ui,
+                    crate::domain::entities::disc::OpticalDiscFormat::DvdVideo,
+                    false,
+                );
+                render_disc_format_pill(
+                    ui,
+                    crate::domain::entities::disc::OpticalDiscFormat::BluRay,
+                    false,
+                );
+                render_disc_format_pill(
+                    ui,
+                    crate::domain::entities::disc::OpticalDiscFormat::BluRay,
+                    true,
+                );
+                render_disc_format_pill(
+                    ui,
+                    crate::domain::entities::disc::OpticalDiscFormat::AudioCd,
+                    false,
+                );
+                render_disc_format_pill(
+                    ui,
+                    crate::domain::entities::disc::OpticalDiscFormat::Unknown,
+                    false,
+                );
 
                 render_disc_format_banner(
                     ui,

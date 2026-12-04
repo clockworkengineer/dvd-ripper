@@ -1,3 +1,5 @@
+//! Kodi, Jellyfin, and Plex compatible XML `.nfo` metadata sidecar writer.
+
 use crate::domain::entities::media::FilmMetadata;
 use anyhow::Result;
 use std::path::{Path, PathBuf};

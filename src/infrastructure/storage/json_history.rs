@@ -1,24 +1,36 @@
+//! JSON file-backed rip history repository with serialized locking and corrupt-file preservation.
+
 use crate::domain::entities::job::RipRecord;
 use crate::domain::ports::storage::HistoryRepository;
+use crate::domain::sync::MutexExt;
 use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const HISTORY_FILE: &str = "ripping_history.json";
 
-/// JSON file-backed history repository implementing the domain HistoryRepository port.
+/// JSON file-backed history repository implementing the domain [`HistoryRepository`] port
+/// with serialized read-modify-write locking and corrupt-file preservation.
 #[derive(Debug, Default, Clone)]
-pub struct JsonHistoryRepository;
+pub struct JsonHistoryRepository {
+    io_lock: Arc<Mutex<()>>,
+}
 
 impl JsonHistoryRepository {
+    /// Creates a new `JsonHistoryRepository` with an initialized file-access lock.
     pub fn new() -> Self {
-        Self
+        Self {
+            io_lock: Arc::new(Mutex::new(())),
+        }
     }
 
+    /// Resolves the effective history JSON file path using an optional caller override.
     pub fn resolve_path(&self, custom: Option<&Path>) -> PathBuf {
         Self::resolve_history_path(custom)
     }
 
+    /// Resolves the effective history JSON path, preferring `custom`, then a local `ripping_history.json`, then the app data directory.
     pub fn resolve_history_path(custom: Option<&Path>) -> PathBuf {
         if let Some(p) = custom {
             p.to_path_buf()
@@ -31,27 +43,51 @@ impl JsonHistoryRepository {
             }
         }
     }
+
+    fn load_or_backup_corrupt(path: &Path) -> Vec<RipRecord> {
+        match crate::infrastructure::storage::fs_util::load_json_file_strict::<Vec<RipRecord>>(path)
+        {
+            Ok(Some(records)) => records,
+            Ok(None) => Vec::new(),
+            Err(err) => {
+                eprintln!("[History Warning] {}; backing up corrupt file.", err);
+                let backup = path.with_extension(format!(
+                    "corrupt_{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                ));
+                let _ = fs::copy(path, &backup);
+                Vec::new()
+            }
+        }
+    }
 }
 
 impl HistoryRepository for JsonHistoryRepository {
     fn load_history(&self, custom_path: Option<&Path>) -> Vec<RipRecord> {
+        let _guard = self.io_lock.lock_recovered();
         let path = self.resolve_path(custom_path);
-        crate::infrastructure::storage::load_json_file(&path).unwrap_or_default()
+        Self::load_or_backup_corrupt(&path)
     }
 
     fn append_record(&self, record: &RipRecord, custom_path: Option<&Path>) -> Result<()> {
-        let mut history = self.load_history(custom_path);
-        history.insert(0, record.clone());
+        let _guard = self.io_lock.lock_recovered();
         let path = self.resolve_path(custom_path);
+        let mut history = Self::load_or_backup_corrupt(&path);
+        history.insert(0, record.clone());
         crate::infrastructure::storage::save_json_file(&path, &history)
     }
 
     fn save_history(&self, records: &[RipRecord], custom_path: Option<&Path>) -> Result<()> {
+        let _guard = self.io_lock.lock_recovered();
         let path = self.resolve_path(custom_path);
         crate::infrastructure::storage::save_json_file(&path, &records)
     }
 
     fn clear_history(&self, custom_path: Option<&Path>) -> Result<()> {
+        let _guard = self.io_lock.lock_recovered();
         let path = self.resolve_path(custom_path);
         if path.exists() {
             fs::remove_file(path)?;
@@ -96,12 +132,11 @@ pub fn purge_expired_rip_records(max_days: u64, path: Option<&Path>) -> Result<u
     let repo = JsonHistoryRepository::new();
     let mut history = repo.load_history(path);
     let original_len = history.len();
-    let cutoff_sec = max_days * 86400;
-    let now = chrono::Utc::now().timestamp() as u64;
+    let cutoff_sec = max_days.saturating_mul(86400);
+    let now = crate::domain::time::now_unix_secs();
 
     history.retain(|r| {
-        if let Ok(ts) = chrono::NaiveDateTime::parse_from_str(&r.timestamp, "%Y-%m-%d %H:%M:%S") {
-            let record_time = ts.and_utc().timestamp() as u64;
+        if let Some(record_time) = crate::domain::time::parse_utc_timestamp_secs(&r.timestamp) {
             now.saturating_sub(record_time) <= cutoff_sec
         } else {
             true

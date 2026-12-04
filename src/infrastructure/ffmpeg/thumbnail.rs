@@ -13,6 +13,7 @@ pub struct FfmpegMediaProber {
 }
 
 impl FfmpegMediaProber {
+    /// Creates a new `FfmpegMediaProber` using the specified `ffmpeg` binary path or command name.
     pub fn new(ffmpeg_path: impl Into<String>) -> Self {
         Self {
             ffmpeg_path: ffmpeg_path.into(),
@@ -96,7 +97,11 @@ mod tests {
     fn test_ffmpeg_media_prober_construction() {
         let prober = FfmpegMediaProber::new("ffmpeg");
         assert_eq!(prober.ffmpeg_path, "ffmpeg");
-        assert!(prober.probe_titles(Path::new("Z:\\DefinitelyNonExistent")).is_empty());
+        assert!(
+            prober
+                .probe_titles(Path::new("Z:\\DefinitelyNonExistent"))
+                .is_empty()
+        );
         assert!(
             prober
                 .extract_thumbnail(
@@ -112,7 +117,11 @@ mod tests {
         let (crf, ssim) =
             prober.predict_optimal_crf(Path::new("Z:\\DefinitelyNonExistent"), 1, "x264", 0.98);
         assert!(crf > 0 && ssim >= 0.0);
-        assert!(prober.detect_auto_crop(Path::new("Z:\\DefinitelyNonExistent"), 1).is_none());
+        assert!(
+            prober
+                .detect_auto_crop(Path::new("Z:\\DefinitelyNonExistent"), 1)
+                .is_none()
+        );
         assert!(
             prober
                 .detect_forced_subtitle(Path::new("Z:\\DefinitelyNonExistent"), 1, "en")

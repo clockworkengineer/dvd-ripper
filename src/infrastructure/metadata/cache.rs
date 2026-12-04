@@ -2,13 +2,15 @@
 
 use crate::domain::entities::media::FilmMetadata;
 use crate::domain::ports::metadata::DiscFingerprintRepository;
+use crate::domain::sync::MutexExt;
 use crate::infrastructure::storage::fs_util::{
-    ensure_parent_dir, get_app_file_path, load_json_file, save_json_file,
+    ensure_parent_dir, get_app_file_path, load_json_file, load_json_file_strict, save_json_file,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// Sentinel fingerprint hash for unknown/unreadable discs that must never be cached.
 const UNKNOWN_DISC_SENTINEL: &str = "disc_08c643c98b44bb79";
@@ -16,22 +18,47 @@ const UNKNOWN_DISC_SENTINEL: &str = "disc_08c643c98b44bb79";
 /// On-disk cache entry mapping a disc volume fingerprint to verified media metadata and ripping settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CachedDiscEntry {
+    /// Deterministic disc volume fingerprint hash used as the cache key.
     pub fingerprint: String,
+    /// Raw optical disc volume label observed when the entry was cached, if available.
     pub volume_label: Option<String>,
+    /// Verified film or TV series metadata associated with this disc.
     pub metadata: FilmMetadata,
+    /// Selected 1-based main title number for this disc, if known.
     pub title_number: Option<u32>,
+    /// Whether this disc was identified as a TV series release.
     pub is_tv: bool,
+    /// Season number associated with this disc when `is_tv` is `true`.
     pub season: Option<u32>,
+    /// Timestamp recording when this cache entry was stored.
     pub cached_at: String,
 }
 
 /// On-disk cache mapping disc volume fingerprints to verified [`FilmMetadata`] records.
+///
+/// Supports injectable storage paths via [`DiskFingerprintCache::with_path`] for multi-instance
+/// isolation and offline testing, with serialized read-modify-write locking.
 #[derive(Debug, Default, Clone)]
-pub struct DiskFingerprintCache;
+pub struct DiskFingerprintCache {
+    custom_path: Option<PathBuf>,
+    io_lock: Arc<Mutex<()>>,
+}
 
 impl DiskFingerprintCache {
+    /// Creates a cache instance using the default `~/.dvd-ripper/disc_cache.json` path.
     pub fn new() -> Self {
-        Self
+        Self {
+            custom_path: None,
+            io_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Creates an isolated cache instance backed by a caller-specified JSON file path.
+    pub fn with_path(path: impl Into<PathBuf>) -> Self {
+        Self {
+            custom_path: Some(path.into()),
+            io_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Resolves the absolute path to the persistent disc cache file (`disc_cache.json`).
@@ -41,8 +68,30 @@ impl DiskFingerprintCache {
         path
     }
 
+    fn effective_path(&self) -> PathBuf {
+        if let Some(ref p) = self.custom_path {
+            let _ = ensure_parent_dir(p);
+            p.clone()
+        } else {
+            Self::cache_file_path()
+        }
+    }
+
     fn is_ignored_fingerprint(fp: &str) -> bool {
         fp.is_empty() || fp == UNKNOWN_DISC_SENTINEL
+    }
+
+    fn load_map_or_backup(path: &PathBuf) -> HashMap<String, CachedDiscEntry> {
+        match load_json_file_strict::<HashMap<String, CachedDiscEntry>>(path) {
+            Ok(Some(map)) => map,
+            Ok(None) => HashMap::new(),
+            Err(err) => {
+                eprintln!("[DiscCache Warning] {}; backing up corrupt file.", err);
+                let backup = path.with_extension("corrupt.json");
+                let _ = std::fs::copy(path, &backup);
+                HashMap::new()
+            }
+        }
     }
 
     /// Looks up verified [`FilmMetadata`] for a given disc fingerprint.
@@ -55,27 +104,28 @@ impl DiskFingerprintCache {
         if Self::is_ignored_fingerprint(fingerprint) {
             return None;
         }
-        let path = Self::cache_file_path();
-        if let Some(map) = load_json_file::<HashMap<String, CachedDiscEntry>>(&path)
-            && let Some(entry) = map.get(fingerprint)
-        {
+        let _guard = self.io_lock.lock_recovered();
+        let path = self.effective_path();
+        if let Some(entry) = Self::load_map_or_backup(&path).get(fingerprint) {
             return Some(entry.clone());
         }
 
-        // One-way legacy migration read from `fingerprints.json` if present
-        let legacy_path = get_app_file_path("fingerprints.json");
-        if let Some(legacy_map) = load_json_file::<HashMap<String, FilmMetadata>>(&legacy_path)
-            && let Some(meta) = legacy_map.get(fingerprint)
-        {
-            return Some(CachedDiscEntry {
-                fingerprint: fingerprint.to_string(),
-                volume_label: None,
-                is_tv: meta.is_series,
-                metadata: meta.clone(),
-                title_number: None,
-                season: None,
-                cached_at: chrono::Local::now().to_rfc3339(),
-            });
+        // One-way legacy migration read from `fingerprints.json` only for default app path
+        if self.custom_path.is_none() {
+            let legacy_path = get_app_file_path("fingerprints.json");
+            if let Some(legacy_map) = load_json_file::<HashMap<String, FilmMetadata>>(&legacy_path)
+                && let Some(meta) = legacy_map.get(fingerprint)
+            {
+                return Some(CachedDiscEntry {
+                    fingerprint: fingerprint.to_string(),
+                    volume_label: None,
+                    is_tv: meta.is_series,
+                    metadata: meta.clone(),
+                    title_number: None,
+                    season: None,
+                    cached_at: crate::domain::time::now_utc_rfc3339_str(),
+                });
+            }
         }
 
         None
@@ -90,27 +140,28 @@ impl DiskFingerprintCache {
             title_number: None,
             is_tv: metadata.is_series,
             season: None,
-            cached_at: chrono::Local::now().to_rfc3339(),
+            cached_at: crate::domain::time::now_utc_rfc3339_str(),
         };
         self.save_entry(&entry)
     }
 
-    /// Saves full [`CachedDiscEntry`] to `disc_cache.json`.
+    /// Saves full [`CachedDiscEntry`] to the backing JSON cache file atomically.
     pub fn save_entry(&self, entry: &CachedDiscEntry) -> Result<()> {
         if Self::is_ignored_fingerprint(&entry.fingerprint) {
             return Ok(());
         }
-        let path = Self::cache_file_path();
-        let mut map: HashMap<String, CachedDiscEntry> =
-            load_json_file(&path).unwrap_or_default();
+        let _guard = self.io_lock.lock_recovered();
+        let path = self.effective_path();
+        let mut map = Self::load_map_or_backup(&path);
         map.insert(entry.fingerprint.clone(), entry.clone());
         save_json_file(&path, &map)
     }
 
     /// Lists all cached disc entries sorted by most recently updated first.
     pub fn list_all_entries(&self) -> Vec<CachedDiscEntry> {
-        let path = Self::cache_file_path();
-        let map: HashMap<String, CachedDiscEntry> = load_json_file(&path).unwrap_or_default();
+        let _guard = self.io_lock.lock_recovered();
+        let path = self.effective_path();
+        let map = Self::load_map_or_backup(&path);
         let mut entries: Vec<_> = map.into_values().collect();
         entries.sort_by(|a, b| b.cached_at.cmp(&a.cached_at));
         entries
@@ -130,14 +181,20 @@ impl DiscFingerprintRepository for DiskFingerprintCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::ports::testing::TestTempDir;
 
     #[test]
     fn test_disc_fingerprint_cache_roundtrip_and_sentinel_guard() {
-        let cache = DiskFingerprintCache::new();
+        let dir = TestTempDir::new("disc_cache_isolated");
+        let cache = DiskFingerprintCache::with_path(dir.file("disc_cache.json"));
         assert!(cache.lookup_entry("").is_none());
         assert!(cache.lookup_entry(UNKNOWN_DISC_SENTINEL).is_none());
         assert!(cache.save("", &FilmMetadata::default()).is_ok());
-        assert!(cache.save(UNKNOWN_DISC_SENTINEL, &FilmMetadata::default()).is_ok());
+        assert!(
+            cache
+                .save(UNKNOWN_DISC_SENTINEL, &FilmMetadata::default())
+                .is_ok()
+        );
 
         let dummy_fp = "disc_test_fingerprint_12345";
         let entry = CachedDiscEntry {
@@ -153,7 +210,7 @@ mod tests {
             title_number: Some(1),
             is_tv: false,
             season: None,
-            cached_at: chrono::Local::now().to_rfc3339(),
+            cached_at: crate::domain::time::now_utc_rfc3339_str(),
         };
 
         cache.save_entry(&entry).unwrap();

@@ -10,7 +10,9 @@ use super::super::theme;
 /// User action emitted by the History tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryTabAction {
+    /// Requests opening the confirmation dialog to clear all history records.
     RequestClear,
+    /// Requests opening the specified output file or enclosing directory in the OS file manager.
     OpenFolder(PathBuf),
 }
 
@@ -129,7 +131,8 @@ pub fn render_history_tab(
                                 {
                                     let p = std::path::Path::new(&rec.output_path);
                                     if p.exists() {
-                                        action = Some(HistoryTabAction::OpenFolder(p.to_path_buf()));
+                                        action =
+                                            Some(HistoryTabAction::OpenFolder(p.to_path_buf()));
                                     } else if let Some(parent) = p.parent()
                                         && parent.exists()
                                     {

@@ -7,11 +7,17 @@ use crate::domain::entities::options::{
 /// Context passed to each [`FfmpegArgContributor`] stage during command assembly.
 #[derive(Debug, Clone)]
 pub struct TranscodePipelineContext {
+    /// Selected 1-based DVD title number.
     pub title_num: u32,
+    /// Disc selection parameters (chapters, angle, and stream selection).
     pub disc: DiscSelectionSpec,
+    /// Video codec, rate control, and hardware acceleration settings.
     pub video: VideoEncodingSpec,
+    /// Video filter configuration (deinterlacing, scaling, cropping, and tuning).
     pub filters: VideoFilterSpec,
+    /// Audio codec, channel layout, and normalization settings.
     pub audio: AudioEncodingSpec,
+    /// Optional auto-detected `crop=w:h:x:y` filter expression from crop probing.
     pub detected_crop: Option<String>,
 }
 
@@ -92,11 +98,16 @@ impl FfmpegArgContributor for VideoFilterContributor {
                 _ => filters.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string()),
             }
         }
-        if let Some(ref crop) = ctx.detected_crop
-            && !crop.trim().is_empty()
-        {
+        if let Some(ref crop) = ctx.detected_crop {
             let normalized = crop.trim().strip_prefix("crop=").unwrap_or(crop.trim());
-            filters.push(format!("crop={}", normalized));
+            let parts: Vec<&str> = normalized.split(':').collect();
+            if parts.len() == 4
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                filters.push(format!("crop={}", normalized));
+            }
         }
         if ctx.filters.denoise {
             filters.push("hqdn3d=4:3:6:4.5".to_string());

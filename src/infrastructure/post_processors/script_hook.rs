@@ -29,13 +29,12 @@ pub fn run_post_processing_hook(
         .env("DVD_YEAR", year_str);
 
     let status = cmd.status()?;
-    if status.success() {
-        println!("[Post-Script Hook] Script completed successfully.");
-    } else {
-        println!(
-            "[Post-Script Hook] Script exited with code: {:?}",
+    if !status.success() {
+        return Err(anyhow::anyhow!(
+            "Post-processing script '{}' exited with code: {:?}",
+            script_path,
             status.code()
-        );
+        ));
     }
 
     Ok(())
@@ -50,13 +49,7 @@ impl PostProcessor for ScriptHookPostProcessor {
         if let (Some(script), Some(out_file)) =
             (ctx.post_script.as_deref(), ctx.output_file.as_ref())
         {
-            let _ = run_post_processing_hook(
-                script,
-                out_file,
-                &ctx.title,
-                &ctx.media_type,
-                ctx.year,
-            );
+            run_post_processing_hook(script, out_file, &ctx.title, &ctx.media_type, ctx.year)?;
         }
         Ok(())
     }
@@ -87,8 +80,8 @@ mod tests {
             "Movie",
             PathBuf::from("D:\\"),
         );
-        ctx2.post_script = Some("echo Done".to_string());
+        ctx2.post_script = Some("nonexistent_script_binary_xyz_12345".to_string());
         ctx2.year = Some(2020);
-        assert!(processor.process(&ctx2).is_ok());
+        assert!(processor.process(&ctx2).is_err());
     }
 }

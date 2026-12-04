@@ -12,26 +12,42 @@ use std::collections::{HashMap, HashSet};
 
 /// Borrowed state slice rendered by the TV Series batch extraction tab.
 pub struct TvTabState<'a> {
+    /// Active ripping/transcoding engine identifier.
     pub engine: &'a mut String,
+    /// TV series title used for naming and metadata lookup.
     pub show_name: &'a mut String,
+    /// Season number assigned to episodes extracted from the disc.
     pub season_number: &'a mut u32,
+    /// Starting episode number for the first detected episode on the disc.
     pub start_episode: &'a mut u32,
+    /// Optional inclusive ending episode number limiting the batch range.
     pub end_episode: &'a mut Option<u32>,
+    /// Whether automatic multi-disc boxset episode numbering is enabled.
     pub auto_boxset: &'a mut bool,
+    /// Whether all detected episodes in range should be ripped sequentially.
     pub all_episodes: &'a mut bool,
+    /// Slice of candidate episode titles discovered on the current disc.
     pub detected_episodes: &'a [TvEpisodeInfo],
+    /// Set of disc title numbers already completed during this session or found on disk/history.
     pub completed_episodes: &'a HashSet<u32>,
+    /// Disc title number currently being ripped, if any.
     pub current_ripping_title: Option<u32>,
+    /// Cached preview thumbnails keyed by disc title number.
     pub title_thumbnails: &'a HashMap<u32, (Vec<u8>, Option<egui::TextureHandle>)>,
 }
 
 /// Typed user actions emitted by the TV Series tab.
 #[derive(Debug, Default)]
 pub struct TvTabOutcome {
+    /// Indicates that the show name, season, or episode range changed and episode labels should refresh.
     pub range_changed: bool,
+    /// Indicates the user requested scanning the disc for TV episode titles.
     pub scan_disc: bool,
+    /// Optional disc title number for which the user requested a preview thumbnail.
     pub preview_thumb: Option<u32>,
+    /// Indicates the user triggered batch ripping of the selected episodes.
     pub start_batch_rip: bool,
+    /// Indicates the user requested cancellation of the active rip.
     pub cancel_rip: bool,
 }
 
@@ -46,7 +62,12 @@ enum EpisodeRowStatus {
 impl EpisodeRowStatus {
     fn badge(self) -> (&'static str, egui::Color32, &'static str, bool) {
         match self {
-            Self::Done => ("✅ Done", theme::SUCCESS_COLOR, "Episode successfully ripped", true),
+            Self::Done => (
+                "✅ Done",
+                theme::SUCCESS_COLOR,
+                "Episode successfully ripped",
+                true,
+            ),
             Self::Ripping => (
                 "⏳ Ripping...",
                 theme::ACCENT_COLOR,

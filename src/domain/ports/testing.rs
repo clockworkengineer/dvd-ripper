@@ -12,27 +12,31 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow};
 
 use crate::domain::entities::disc::{
-    Chapter, DiscCopyProtectionReport, DvdTitleInfo, TitleStreamDetails,
+    Chapter, DiscCopyProtectionReport, DriveBenchmarkReport, DvdTitleInfo, TitleStreamDetails,
 };
 use crate::domain::entities::error::DvdError;
 use crate::domain::entities::job::{BoxSetRecord, JobItem, RipRecord};
 use crate::domain::entities::media::{FilmMetadata, SearchCandidate, TvEpisodeMetadata};
+use crate::domain::ports::acoustic_supervisor::{AcousticSupervisor, DriveAcousticProfile};
+use crate::domain::ports::benchmark::DriveBenchmarkService;
+use crate::domain::ports::dialogs::FileDialogService;
 use crate::domain::ports::iso_archiver::IsoArchiver;
-use crate::domain::ports::media_probe::StreamProber;
+use crate::domain::ports::media_probe::{StreamProber, ThumbnailExtractor, VideoAnalyzer};
 use crate::domain::ports::metadata::{
     DiscFingerprintRepository, MetadataProvider, TvSeriesMetadataProvider,
 };
 use crate::domain::ports::optical_drive::{
-    DiscInspector, DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber, TrayController,
-    TrayOperator,
+    DiscInspector, DriveDetector, DriveIdentity, OpticalDrive, ProtectionInspector, TitleProber,
+    TrayController, TrayOperator,
 };
 use crate::domain::ports::post_processor::{PostProcessContext, PostProcessor};
 use crate::domain::ports::queue::BoxSetRepository;
-use crate::domain::ports::transcoder::{TranscodeJob, Transcoder};
+use crate::domain::ports::rosetta::{RosettaDiscEntry, RosettaStoneRegistry};
+use crate::domain::ports::transcoder::{TranscodeJob, Transcoder, VideoCodecResolver};
 use crate::domain::ports::{
     DiskSpaceGuard, HistoryRepository, NotificationEvent, Notifier, ProgressObserver,
 };
-use crate::infrastructure::system::sync::MutexExt;
+use crate::domain::sync::MutexExt;
 
 /// Thread-safe, in-memory [`HistoryRepository`] test double.
 ///
@@ -86,8 +90,11 @@ impl HistoryRepository for InMemoryHistoryRepository {
 /// Owned representation of a recorded [`NotificationEvent`] for assertions in tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedNotification {
+    /// Variant name of the dispatched notification event (for example, `"RipStarted"`).
     pub kind: String,
+    /// Title or disc label carried by the recorded event.
     pub title: String,
+    /// Secondary detail payload such as drive path, progress value, output path, or error message.
     pub detail: String,
 }
 
@@ -156,6 +163,7 @@ impl Notifier for RecordingNotifier {
 /// Configurable [`DiskSpaceGuard`] test double that simulates a fixed amount of available free space in GB.
 #[derive(Debug, Clone, Copy)]
 pub struct FixedDiskSpaceGuard {
+    /// Simulated free storage capacity in gigabytes.
     pub available_gb: u64,
 }
 
@@ -229,6 +237,7 @@ pub struct InMemoryJobQueueRepository {
 }
 
 impl InMemoryJobQueueRepository {
+    /// Creates an empty [`InMemoryJobQueueRepository`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -260,7 +269,7 @@ impl crate::domain::ports::JobQueueRepository for InMemoryJobQueueRepository {
             media_type: media_type.to_string(),
             drive: drive.to_string(),
             status: "Queued".to_string(),
-            timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            timestamp: crate::domain::time::now_utc_timestamp_str(),
             spool_path: None,
             output_path: None,
             progress: 0.0,
@@ -339,12 +348,19 @@ impl crate::domain::ports::JobQueueRepository for InMemoryJobQueueRepository {
 /// without requiring physical hardware or subprocesses.
 #[derive(Debug, Clone)]
 pub struct VirtualOpticalDrive {
+    /// Simulated optical drive device or mount path.
     pub path: PathBuf,
+    /// Simulated DVD titles returned by [`TitleProber::probe_titles`].
     pub titles: Vec<DvdTitleInfo>,
+    /// Optional simulated disc volume label.
     pub volume_label: Option<String>,
+    /// Simulated structural disc fingerprint string.
     pub fingerprint: String,
+    /// Simulated copy-protection diagnostic report.
     pub protection: DiscCopyProtectionReport,
+    /// Shared counter tracking how many times [`TrayOperator::eject`] was invoked.
     pub eject_count: Arc<AtomicUsize>,
+    /// Shared counter tracking how many times [`TitleProber::probe_titles`] was invoked.
     pub probe_count: Arc<AtomicUsize>,
 }
 
@@ -558,8 +574,11 @@ impl TrayController for MockTrayController {
 #[derive(Debug, Default)]
 pub struct MockTranscoder {
     calls: Mutex<Vec<String>>,
+    /// When `true`, every [`Transcoder::transcode`] invocation returns an error.
     pub should_fail: bool,
+    /// Optional custom error message returned when `should_fail` is `true`.
     pub custom_error: Option<String>,
+    /// When `true`, emits synthetic progress and log callbacks to the observer during transcoding.
     pub emit_sample_progress: bool,
 }
 
@@ -642,7 +661,9 @@ impl Transcoder for MockTranscoder {
 /// Configurable [`MetadataProvider`] test double.
 #[derive(Debug, Default, Clone)]
 pub struct MockMetadataProvider {
+    /// Canned search candidates returned by [`MetadataProvider::search`].
     pub candidates: Vec<SearchCandidate>,
+    /// Canned detailed metadata returned by detail lookup methods.
     pub details: Option<FilmMetadata>,
 }
 
@@ -686,6 +707,7 @@ impl MetadataProvider for MockMetadataProvider {
 /// Configurable [`TvSeriesMetadataProvider`] test double.
 #[derive(Debug, Default, Clone)]
 pub struct MockTvSeriesMetadataProvider {
+    /// Canned episode metadata list returned by [`TvSeriesMetadataProvider::fetch_episodes`].
     pub episodes: Vec<TvEpisodeMetadata>,
 }
 
@@ -702,10 +724,14 @@ impl TvSeriesMetadataProvider for MockTvSeriesMetadataProvider {
     }
 }
 
+/// Convenience alias for [`MockTvSeriesMetadataProvider`].
+pub type MockTvMetadataProvider = MockTvSeriesMetadataProvider;
+
 /// Thread-safe [`IsoArchiver`] test double recording archival calls.
 #[derive(Debug)]
 pub struct MockIsoArchiver {
     calls: Mutex<Vec<(PathBuf, PathBuf, Option<String>)>>,
+    /// Simulated byte count returned by [`IsoArchiver::dump_disc_to_iso`].
     pub reported_bytes: u64,
 }
 
@@ -759,7 +785,9 @@ impl IsoArchiver for MockIsoArchiver {
 /// Configurable [`StreamProber`] test double.
 #[derive(Debug, Default, Clone)]
 pub struct MockStreamProber {
+    /// Canned DVD titles returned by [`StreamProber::probe_titles`].
     pub titles: Vec<DvdTitleInfo>,
+    /// Canned chapters returned by [`StreamProber::probe_stream_details`].
     pub chapters: Vec<Chapter>,
 }
 
@@ -800,10 +828,12 @@ impl StreamProber for MockStreamProber {
 /// Mock [`OcrProcessor`](crate::domain::ports::ocr::OcrProcessor) for offline unit tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockOcrProcessor {
+    /// Canned UTF-8 text returned by `recognize_text`.
     pub simulated_text: String,
 }
 
 impl MockOcrProcessor {
+    /// Creates a [`MockOcrProcessor`] that returns `text` for every OCR request.
     pub fn new(text: &str) -> Self {
         Self {
             simulated_text: text.to_string(),
@@ -828,6 +858,7 @@ pub struct InMemoryFingerprintRepository {
 }
 
 impl InMemoryFingerprintRepository {
+    /// Creates an empty [`InMemoryFingerprintRepository`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -853,6 +884,7 @@ pub struct InMemoryBoxSetRepository {
 }
 
 impl InMemoryBoxSetRepository {
+    /// Creates an empty [`InMemoryBoxSetRepository`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -904,14 +936,17 @@ pub struct RecordingPostProcessor {
 }
 
 impl RecordingPostProcessor {
+    /// Creates a new [`RecordingPostProcessor`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Returns `true` if [`PostProcessor::process`] was invoked at least once.
     pub fn was_called(&self) -> bool {
         !self.titles.lock_recovered().is_empty()
     }
 
+    /// Returns a snapshot of all titles passed to [`PostProcessor::process`].
     pub fn recorded_titles(&self) -> Vec<String> {
         self.titles.lock_recovered().clone()
     }
@@ -927,12 +962,16 @@ impl PostProcessor for RecordingPostProcessor {
 /// Configurable [`DiscInspector`] test double for offline daemon and drive inspection tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockDiscInspector {
+    /// Optional simulated disc volume label returned by [`DiscInspector::read_volume_label`].
     pub label: Option<String>,
+    /// Simulated structural fingerprint returned by [`DiscInspector::compute_fingerprint`].
     pub fingerprint: String,
+    /// Simulated copy-protection report returned by [`DiscInspector::inspect_protection`].
     pub protection: DiscCopyProtectionReport,
 }
 
 impl MockDiscInspector {
+    /// Creates a [`MockDiscInspector`] pre-configured with the specified volume label and default fingerprint.
     pub fn with_label(label: impl Into<String>) -> Self {
         Self {
             label: Some(label.into()),
@@ -953,6 +992,359 @@ impl DiscInspector for MockDiscInspector {
 
     fn inspect_protection(&self, _drive_path: &Path) -> DiscCopyProtectionReport {
         self.protection.clone()
+    }
+}
+
+/// Configurable [`DriveDetector`] test double returning a deterministic list of drive paths.
+#[derive(Debug, Clone, Default)]
+pub struct MockDriveDetector {
+    /// Simulated optical drive paths returned by `detect_available_drives`.
+    pub drives: Vec<PathBuf>,
+}
+
+impl MockDriveDetector {
+    /// Creates a [`MockDriveDetector`] reporting the given optical drive paths.
+    #[must_use]
+    pub fn new(drives: Vec<PathBuf>) -> Self {
+        Self { drives }
+    }
+}
+
+impl DriveDetector for MockDriveDetector {
+    fn detect_available_drives(&self) -> Vec<PathBuf> {
+        self.drives.clone()
+    }
+
+    fn auto_detect_primary(&self) -> Option<PathBuf> {
+        self.drives.first().cloned()
+    }
+}
+
+/// Thread-safe [`AcousticSupervisor`] test double recording applied profiles and thermal pauses.
+#[derive(Debug, Default)]
+pub struct MockAcousticSupervisor {
+    applied: Mutex<Vec<(PathBuf, DriveAcousticProfile)>>,
+    pause_ms: u64,
+}
+
+impl MockAcousticSupervisor {
+    /// Creates a new [`MockAcousticSupervisor`] with zero simulated thermal sleep.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures the simulated millisecond value returned by `handle_read_error_thermal_rest`.
+    #[must_use]
+    pub fn with_pause_ms(mut self, pause_ms: u64) -> Self {
+        self.pause_ms = pause_ms;
+        self
+    }
+
+    /// Returns all `(drive_path, profile)` calls recorded so far.
+    #[must_use]
+    pub fn applied_profiles(&self) -> Vec<(PathBuf, DriveAcousticProfile)> {
+        self.applied.lock_recovered().clone()
+    }
+}
+
+impl AcousticSupervisor for MockAcousticSupervisor {
+    fn apply_profile(&self, drive_path: &Path, profile: DriveAcousticProfile) -> Result<()> {
+        self.applied
+            .lock_recovered()
+            .push((drive_path.to_path_buf(), profile));
+        Ok(())
+    }
+
+    fn handle_read_error_thermal_rest(&self, consecutive_errors: u32) -> u64 {
+        if consecutive_errors >= 20 {
+            self.pause_ms
+        } else {
+            0
+        }
+    }
+}
+
+/// Configurable [`DriveBenchmarkService`] test double returning a canned [`DriveBenchmarkReport`].
+#[derive(Debug, Clone)]
+pub struct MockDriveBenchmarkService {
+    /// Report returned by [`DriveBenchmarkService::benchmark`].
+    pub report: DriveBenchmarkReport,
+    /// Optional error message to return instead of `report`.
+    pub error_message: Option<String>,
+}
+
+impl Default for MockDriveBenchmarkService {
+    fn default() -> Self {
+        Self {
+            report: DriveBenchmarkReport {
+                drive_path: "D:\\".to_string(),
+                test_duration_secs: 10,
+                read_bytes: 52_428_800,
+                read_speed_mbps: 5.24,
+                demux_speed_mbps: 5.50,
+                fps: "250.0".to_string(),
+                rating_summary: "Mock High Speed (4x-8x)".to_string(),
+            },
+            error_message: None,
+        }
+    }
+}
+
+impl MockDriveBenchmarkService {
+    /// Creates a [`MockDriveBenchmarkService`] with a default high-speed report.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Overrides the returned [`DriveBenchmarkReport`].
+    #[must_use]
+    pub fn with_report(mut self, report: DriveBenchmarkReport) -> Self {
+        self.report = report;
+        self
+    }
+
+    /// Configures the mock to fail with `message`.
+    #[must_use]
+    pub fn failing_with(message: impl Into<String>) -> Self {
+        Self {
+            error_message: Some(message.into()),
+            ..Self::default()
+        }
+    }
+}
+
+impl DriveBenchmarkService for MockDriveBenchmarkService {
+    fn benchmark(&self, _drive_path: &Path, _duration_secs: u64) -> Result<DriveBenchmarkReport> {
+        if let Some(ref err) = self.error_message {
+            return Err(anyhow!("{}", err));
+        }
+        Ok(self.report.clone())
+    }
+}
+
+/// Thread-safe [`ThumbnailExtractor`] test double recording extraction calls without spawning FFmpeg.
+#[derive(Debug, Default)]
+pub struct MockThumbnailExtractor {
+    calls: Mutex<Vec<(PathBuf, u32, PathBuf)>>,
+    payload: Option<Vec<u8>>,
+}
+
+impl MockThumbnailExtractor {
+    /// Creates a new [`MockThumbnailExtractor`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Optional synthetic bytes to write to `output_path` when `extract_thumbnail` is called.
+    #[must_use]
+    pub fn with_payload(mut self, bytes: Vec<u8>) -> Self {
+        self.payload = Some(bytes);
+        self
+    }
+
+    /// Returns all recorded `(dvd_path, title_num, output_path)` invocations.
+    #[must_use]
+    pub fn calls(&self) -> Vec<(PathBuf, u32, PathBuf)> {
+        self.calls.lock_recovered().clone()
+    }
+}
+
+impl ThumbnailExtractor for MockThumbnailExtractor {
+    fn extract_thumbnail(
+        &self,
+        dvd_path: &Path,
+        title_num: u32,
+        _timestamp_secs: f64,
+        output_path: &Path,
+    ) -> Result<PathBuf> {
+        self.calls.lock_recovered().push((
+            dvd_path.to_path_buf(),
+            title_num,
+            output_path.to_path_buf(),
+        ));
+        if let Some(ref bytes) = self.payload {
+            fs::write(output_path, bytes)?;
+        }
+        Ok(output_path.to_path_buf())
+    }
+}
+
+/// Configurable [`VideoAnalyzer`] test double returning deterministic CRF, crop, and subtitle results.
+#[derive(Debug, Clone)]
+pub struct MockVideoAnalyzer {
+    /// `(crf, mean_ssim)` tuple returned by `predict_optimal_crf`.
+    pub crf_result: (u8, f64),
+    /// Crop string returned by `detect_auto_crop`.
+    pub crop_result: Option<String>,
+    /// Forced subtitle stream index returned by `detect_forced_subtitle`.
+    pub forced_subtitle: Option<u32>,
+}
+
+impl Default for MockVideoAnalyzer {
+    fn default() -> Self {
+        Self {
+            crf_result: (20, 0.985),
+            crop_result: None,
+            forced_subtitle: None,
+        }
+    }
+}
+
+impl MockVideoAnalyzer {
+    /// Creates a new [`MockVideoAnalyzer`] with sensible defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures the crop dimensions returned by `detect_auto_crop`.
+    #[must_use]
+    pub fn with_crop(mut self, crop: impl Into<String>) -> Self {
+        self.crop_result = Some(crop.into());
+        self
+    }
+}
+
+impl VideoAnalyzer for MockVideoAnalyzer {
+    fn predict_optimal_crf(
+        &self,
+        _dvd_path: &Path,
+        _title_num: u32,
+        _codec: &str,
+        _target_ssim: f64,
+    ) -> (u8, f64) {
+        self.crf_result
+    }
+
+    fn detect_auto_crop(&self, _dvd_path: &Path, _title_num: u32) -> Option<String> {
+        self.crop_result.clone()
+    }
+
+    fn detect_forced_subtitle(
+        &self,
+        _dvd_path: &Path,
+        _title_num: u32,
+        _preferred_lang: &str,
+    ) -> Option<u32> {
+        self.forced_subtitle
+    }
+}
+
+/// Headless [`FileDialogService`] test double recording opened paths and returning preset selections.
+#[derive(Debug, Default)]
+pub struct MockFileDialogService {
+    /// Folder path returned by `pick_folder`.
+    pub selected_folder: Option<PathBuf>,
+    /// File path returned by `pick_file`.
+    pub selected_file: Option<PathBuf>,
+    opened_paths: Mutex<Vec<PathBuf>>,
+}
+
+impl MockFileDialogService {
+    /// Creates an empty [`MockFileDialogService`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all directory/file paths passed to `open_in_explorer` or `open_file`.
+    #[must_use]
+    pub fn opened_paths(&self) -> Vec<PathBuf> {
+        self.opened_paths.lock_recovered().clone()
+    }
+}
+
+impl FileDialogService for MockFileDialogService {
+    fn pick_folder(&self, _starting_dir: Option<&Path>, _title: &str) -> Option<PathBuf> {
+        self.selected_folder.clone()
+    }
+
+    fn pick_file(
+        &self,
+        _starting_dir: Option<&Path>,
+        _title: &str,
+        _filter_name: Option<&str>,
+        _extensions: Option<&[&str]>,
+    ) -> Option<PathBuf> {
+        self.selected_file.clone()
+    }
+
+    fn open_in_explorer(&self, directory: &Path) {
+        self.opened_paths
+            .lock_recovered()
+            .push(directory.to_path_buf());
+    }
+
+    fn open_file(&self, path: &Path) {
+        self.opened_paths.lock_recovered().push(path.to_path_buf());
+    }
+}
+
+/// Thread-safe, in-memory [`RosettaStoneRegistry`] test double with zero filesystem I/O.
+#[derive(Debug, Default)]
+pub struct InMemoryRosettaRegistry {
+    entries: Mutex<HashMap<String, RosettaDiscEntry>>,
+}
+
+impl InMemoryRosettaRegistry {
+    /// Creates an empty [`InMemoryRosettaRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-populates the registry with a [`RosettaDiscEntry`] in builder style.
+    #[must_use]
+    pub fn with_entry(self, entry: RosettaDiscEntry) -> Self {
+        let _ = self.register(entry);
+        self
+    }
+}
+
+impl RosettaStoneRegistry for InMemoryRosettaRegistry {
+    fn lookup(&self, fingerprint: &str) -> Option<RosettaDiscEntry> {
+        self.entries.lock_recovered().get(fingerprint).cloned()
+    }
+
+    fn register(&self, entry: RosettaDiscEntry) -> Result<()> {
+        self.entries
+            .lock_recovered()
+            .insert(entry.fingerprint.clone(), entry);
+        Ok(())
+    }
+
+    fn entry_count(&self) -> usize {
+        self.entries.lock_recovered().len()
+    }
+}
+
+/// Configurable [`VideoCodecResolver`] test double returning a fixed FFmpeg encoder name.
+#[derive(Debug, Clone, Copy)]
+pub struct MockVideoCodecResolver {
+    /// Encoder identifier returned by [`VideoCodecResolver::resolve`].
+    pub encoder: &'static str,
+}
+
+impl MockVideoCodecResolver {
+    /// Creates a [`MockVideoCodecResolver`] always resolving to `encoder`.
+    #[must_use]
+    pub fn new(encoder: &'static str) -> Self {
+        Self { encoder }
+    }
+}
+
+impl Default for MockVideoCodecResolver {
+    fn default() -> Self {
+        Self { encoder: "libx264" }
+    }
+}
+
+impl VideoCodecResolver for MockVideoCodecResolver {
+    fn resolve(&self, _codec: &str) -> &'static str {
+        self.encoder
     }
 }
 

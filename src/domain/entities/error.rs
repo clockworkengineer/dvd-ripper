@@ -1,9 +1,29 @@
+//! Typed domain error hierarchy and [`DvdResult`] alias.
+
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Domain-specific errors representing failures in optical drives, transcoding, storage, and metadata.
+/// Convenience result alias using [`DvdError`].
+pub type DvdResult<T> = std::result::Result<T, DvdError>;
+
+/// Domain-specific errors representing failures in optical drives, transcoding, storage,
+/// security safeguards, configuration, and metadata lookup.
+///
+/// # Examples
+///
+/// ```
+/// use dvd_ripper::domain::entities::DvdError;
+///
+/// let err = DvdError::InsufficientDiskSpace {
+///     required_gb: 10,
+///     available_gb: 2.5,
+///     path: "/media/rips".to_string(),
+/// };
+/// assert!(err.to_string().contains("10 GB"));
+/// ```
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum DvdError {
     /// Optical drive device or path was not found.
     DriveNotFound(String),
@@ -11,20 +31,47 @@ pub enum DvdError {
     NoDiscDetected(String),
     /// Available storage capacity does not meet minimum safety threshold.
     InsufficientDiskSpace {
+        /// Minimum required free capacity in GiB.
         required_gb: u64,
+        /// Available free capacity in GiB observed on disk.
         available_gb: f64,
+        /// Destination filesystem path checked.
         path: String,
     },
     /// Optical copy protection (CSS, ARccOS, RipGuard) or dirty disc sector trap encountered.
-    CopyProtectionTrap { title: u32, message: String },
-    /// FFmpeg transcoding or demuxing process exited with an error.
+    CopyProtectionTrap {
+        /// 1-based DVD/Blu-ray title number.
+        title: u32,
+        /// Diagnostic description of the protection trap or bad sector cluster.
+        message: String,
+    },
+    /// FFmpeg or external transcoding/demuxing process exited with an error.
     TranscodeFailed(String),
-    /// Online metadata lookup failed or returned no valid candidate.
+    /// Online or offline metadata lookup failed or returned no valid candidate.
     MetadataNotFound(String),
     /// Requested engine operation or feature is not supported by the underlying implementation (LSP).
     UnsupportedCapability(String),
+    /// Filesystem or OS I/O error.
+    Io(String),
+    /// Configuration or user-input validation error.
+    Config(String),
+    /// Security safeguard triggered (path traversal, SSRF, injection, or authentication failure).
+    SecurityViolation(String),
+    /// External subprocess spawn, timeout, or non-zero exit failure.
+    Subprocess {
+        /// Name or path of the external executable.
+        program: String,
+        /// Failure details or exit code summary.
+        message: String,
+    },
     /// Operation was cancelled by user request or cancellation token.
     Cancelled,
+}
+
+impl From<std::io::Error> for DvdError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
 }
 
 impl fmt::Display for DvdError {
@@ -51,6 +98,12 @@ impl fmt::Display for DvdError {
             Self::TranscodeFailed(msg) => write!(f, "Transcoding failure: {}", msg),
             Self::MetadataNotFound(query) => write!(f, "Metadata not found for query: {}", query),
             Self::UnsupportedCapability(msg) => write!(f, "Unsupported capability: {}", msg),
+            Self::Io(msg) => write!(f, "I/O failure: {}", msg),
+            Self::Config(msg) => write!(f, "Configuration error: {}", msg),
+            Self::SecurityViolation(msg) => write!(f, "Security safeguard triggered: {}", msg),
+            Self::Subprocess { program, message } => {
+                write!(f, "Subprocess '{}' failed: {}", program, message)
+            }
             Self::Cancelled => write!(f, "Ripping process cancelled by user"),
         }
     }
@@ -60,8 +113,9 @@ impl std::error::Error for DvdError {}
 
 impl DvdError {
     /// Canonical cancellation check shared across use cases, lifecycles, and engine fallbacks.
+    #[must_use]
     pub fn is_cancelled(err: &anyhow::Error, cancel_flag: Option<&Arc<AtomicBool>>) -> bool {
-        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
             return true;
         }
         if err
@@ -120,6 +174,12 @@ mod tests {
             meta_not_found.to_string(),
             "Metadata not found for query: The Matrix 1999"
         );
+
+        let sec = DvdError::SecurityViolation("path escape".to_string());
+        assert!(sec.to_string().contains("Security safeguard"));
+
+        let io_err: DvdError = std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
+        assert!(matches!(io_err, DvdError::Io(_)));
 
         let cloned = err.clone();
         assert_eq!(err, cloned);

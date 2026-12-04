@@ -3,6 +3,7 @@
 //! Watches optical disc drives for disc insertion events, transitioning the system
 //! from idle standby to automated recognition, ripping, and ejection.
 
+use crate::domain::sync::MutexExt;
 use anyhow::Result;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -47,9 +48,7 @@ impl PollingMediaMonitor {
 
     /// Resets the internal state of a drive (e.g. after it has been ejected).
     pub fn mark_ejected(&self, drive_path: &Path) {
-        if let Ok(mut set) = self.loaded_drives.lock() {
-            set.remove(drive_path);
-        }
+        self.loaded_drives.lock_recovered().remove(drive_path);
     }
 
     /// Monitors in a loop until a disc arrives or `cancel_flag` is set.
@@ -71,8 +70,9 @@ impl PollingMediaMonitor {
 
 impl MediaArrivalMonitor for PollingMediaMonitor {
     fn check_for_arrival(&self, drive_path: &Path) -> Option<MediaArrivalEvent> {
-        let mut set = self.loaded_drives.lock().ok()?;
-        let label_opt = crate::infrastructure::optical::get_volume_label(drive_path.to_string_lossy().as_ref());
+        let mut set = self.loaded_drives.lock_recovered();
+        let label_opt =
+            crate::infrastructure::optical::get_volume_label(drive_path.to_string_lossy().as_ref());
         let has_video_ts = drive_path.join("VIDEO_TS").exists();
         let is_loaded = label_opt.is_some() || has_video_ts;
 

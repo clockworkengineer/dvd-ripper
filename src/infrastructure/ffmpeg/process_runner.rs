@@ -3,7 +3,7 @@
 use crate::cli::Args;
 use crate::domain::entities::job::ProgressEvent;
 use crate::domain::ports::transcoder::ProgressObserver;
-use crate::infrastructure::ffmpeg::builder::build_ffmpeg_command;
+use crate::infrastructure::ffmpeg::builder::FfmpegCommandBuilder;
 use crate::infrastructure::ffmpeg::prober::{detect_best_title_info, probe_single_title_duration};
 use crate::infrastructure::ffmpeg::progress_parser::{
     extract_kv_field, extract_kv_field_bytes, parse_duration, parse_ffmpeg_progress_bytes,
@@ -21,29 +21,47 @@ use std::sync::mpsc::{Receiver, Sender};
 /// Evaluates whether an FFmpeg rip execution produced a verified output despite trailing disc EOF notices.
 #[derive(Debug, PartialEq)]
 pub enum RipOutcome {
+    /// FFmpeg exited cleanly with a verified output file.
     Success,
+    /// FFmpeg exited non-zero near end-of-disc, but the output met size and duration checks.
     TrailingSectorNotice {
+        /// Process exit code returned by FFmpeg, if available.
         exit_code: Option<i32>,
+        /// Size of the produced output file in megabytes.
         output_size_mb: f64,
+        /// Duration of media successfully processed in minutes.
         ripped_mins: f64,
     },
+    /// Rip failed with an unrecoverable error described by the message.
     FatalError(String),
 }
 
 /// Typed context for evaluating whether an FFmpeg rip execution produced a verified, complete output.
 #[derive(Debug, Clone)]
 pub struct RipEvaluationContext<'a> {
+    /// Whether the FFmpeg child process exited with status code `0`.
     pub exit_status_success: bool,
+    /// Raw process exit code, if the process exited normally.
     pub exit_code: Option<i32>,
+    /// Final size of the output file on disk in bytes.
     pub output_size: u64,
+    /// Last encoded timestamp reported by FFmpeg progress output, in seconds.
     pub last_progress_secs: f64,
+    /// Expected total duration of the title in seconds, if known.
     pub total_seconds: Option<f64>,
+    /// Whether stderr contained a demuxer/read error indicator.
     pub demux_error: bool,
+    /// Whether stderr indicated an empty output stream.
     pub empty_output: bool,
+    /// Whether stderr indicated a CSS decryption error.
     pub css_error: bool,
+    /// Resolved 1-based DVD title number that was ripped.
     pub resolved_title: u32,
+    /// Destination path of the ripped output file.
     pub output_path: &'a Path,
+    /// Tail buffer of recent error lines captured from FFmpeg stderr.
     pub last_error_lines: &'a [String],
+    /// Whether this rip ran as part of a multi-title batch operation.
     pub is_batch: bool,
 }
 
@@ -163,14 +181,17 @@ pub fn stream_ffmpeg_command_with_progress(
 
     let mut total_duration = expected_duration_secs.unwrap_or(0.0);
     let mut buf = [0u8; 1024];
-    let mut line_bytes = Vec::new();
+    let mut line_bytes = Vec::with_capacity(512);
     let (range_start, range_span) = (
         progress_range.0,
         (progress_range.1 - progress_range.0).max(0.0),
     );
 
     loop {
-        if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
             let _ = child.as_mut().kill();
             let _ = child.as_mut().wait();
             if output_path.exists() {
@@ -261,11 +282,10 @@ fn emit_log(tx: Option<&Sender<ProgressEvent>>, msg: String) {
 
 fn emit_rip_success(
     tx: Option<&Sender<ProgressEvent>>,
-    display_title: &str,
+    _display_title: &str,
     absolute_output: &Path,
     is_batch: bool,
 ) {
-    crate::api::update_appliance_status("Completed", "", display_title, 100.0, "N/A", "N/A");
     if let Some(sender) = tx {
         let _ = sender.send(ProgressEvent::Progress {
             percent: 100.0,
@@ -302,7 +322,7 @@ pub fn run_ffmpeg_process(
     is_batch: bool,
 ) -> Result<()> {
     let max_retries = if dvd_path.exists() {
-        args.sector_retries.min(2)
+        args.sector_retries.min(10)
     } else {
         0
     };
@@ -365,7 +385,9 @@ pub fn run_ffmpeg_process(
         }
 
         let mut cmd =
-            build_ffmpeg_command(&attempt_args, dvd_path, absolute_output, resolved_title);
+            FfmpegCommandBuilder::new(&attempt_args, dvd_path, absolute_output, resolved_title)
+                .with_expected_duration_secs(probed_duration.or(expected_runtime_secs))
+                .build();
 
         let mode_desc = if attempt_args.transcode {
             "Transcoding to high-quality H.264 video & AAC audio..."
@@ -413,7 +435,7 @@ pub fn run_ffmpeg_process(
         let mut last_progress_secs: f64 = 0.0;
         let mut last_error_lines: VecDeque<String> = VecDeque::with_capacity(10);
         let mut buf = [0u8; 1024];
-        let mut line_bytes = Vec::new();
+        let mut line_bytes = Vec::with_capacity(512);
 
         let is_cancelled_now = || {
             cancel_flag
@@ -514,9 +536,7 @@ pub fn run_ffmpeg_process(
                             parse_duration(time_str.trim_start_matches('-')).map(|secs| {
                                 (
                                     secs,
-                                    extract_kv_field(&line, "fps=")
-                                        .unwrap_or("N/A")
-                                        .to_string(),
+                                    extract_kv_field(&line, "fps=").unwrap_or("N/A").to_string(),
                                     extract_kv_field(&line, "speed=")
                                         .unwrap_or("N/A")
                                         .to_string(),
@@ -536,15 +556,6 @@ pub fn run_ffmpeg_process(
                             .filter(|&t| t > 0.0)
                             .map(|t| (secs / t * 100.0).clamp(0.0, 99.5))
                             .unwrap_or(0.0);
-
-                        crate::api::update_appliance_status(
-                            "Ripping",
-                            "",
-                            display_title,
-                            percent,
-                            &fps,
-                            &speed,
-                        );
 
                         if let Some(ref sender) = tx {
                             let _ = sender.send(ProgressEvent::Progress {
@@ -579,7 +590,7 @@ pub fn run_ffmpeg_process(
             if absolute_output.exists() {
                 let _ = std::fs::remove_file(absolute_output);
             }
-            return Err(anyhow!("Ripping process cancelled by user."));
+            return Err(crate::domain::entities::error::DvdError::Cancelled.into());
         }
 
         let status = child
@@ -636,7 +647,6 @@ pub fn run_ffmpeg_process(
                     attempt += 1;
                     continue;
                 }
-                crate::api::fail_appliance_status(display_title, "", &err_msg);
                 if let Some(ref sender) = tx {
                     let _ = sender.send(ProgressEvent::Error(err_msg.clone()));
                 } else {
@@ -655,14 +665,17 @@ pub struct ChildGuard {
 }
 
 impl ChildGuard {
+    /// Wraps a spawned child process so it is killed and reaped on drop unless disarmed.
     pub fn new(child: std::process::Child) -> Self {
         Self { child: Some(child) }
     }
 
+    /// Returns the OS process ID of the guarded child, or `None` if already disarmed.
     pub fn id(&self) -> Option<u32> {
         self.child.as_ref().map(|c| c.id())
     }
 
+    /// Disarms the guard after the child has already exited and been waited on.
     pub fn disarm(mut self) {
         self.child.take();
     }
@@ -690,11 +703,14 @@ impl AsMut<std::process::Child> for ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take()
-            && let Ok(None) = child.try_wait()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => {} // Already exited
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
     }
 }

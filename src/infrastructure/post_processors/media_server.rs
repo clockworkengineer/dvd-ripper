@@ -12,7 +12,7 @@ impl PostProcessor for MediaServerScanPostProcessor {
                 ctx.plex_url.as_deref().zip(ctx.plex_token.as_deref()),
                 ctx.jellyfin_url.as_deref().zip(ctx.jellyfin_key.as_deref()),
                 ctx.emby_url.as_deref().zip(ctx.emby_key.as_deref()),
-            );
+            )?;
         }
         Ok(())
     }
@@ -34,8 +34,23 @@ mod tests {
         assert!(processor.process(&ctx).is_ok());
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn test_media_server_post_processor_enabled() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    use std::io::{Read, Write};
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{}", port);
         let processor = MediaServerScanPostProcessor;
         let mut ctx = PostProcessContext::new(
             Some(PathBuf::from("test.mp4")),
@@ -43,13 +58,14 @@ mod tests {
             PathBuf::from("D:\\"),
         );
         ctx.media_servers_enabled = true;
-        ctx.plex_url = Some("http://127.0.0.1:32400".to_string());
+        ctx.plex_url = Some(base.clone());
         ctx.plex_token = Some("plextoken".to_string());
-        ctx.jellyfin_url = Some("http://127.0.0.1:8096".to_string());
+        ctx.jellyfin_url = Some(base.clone());
         ctx.jellyfin_key = Some("jfkey".to_string());
-        ctx.emby_url = Some("http://127.0.0.1:8096".to_string());
+        ctx.emby_url = Some(base);
         ctx.emby_key = Some("embykey".to_string());
 
         assert!(processor.process(&ctx).is_ok());
+        let _ = handle.join();
     }
 }

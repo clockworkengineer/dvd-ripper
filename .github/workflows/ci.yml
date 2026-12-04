@@ -26,14 +26,69 @@ jobs:
       - name: Check code formatting
         run: cargo fmt --check
 
-  clippy:
-    name: Linting (clippy)
+  docs:
+    name: Rustdoc & Doctests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Install system dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Rustdoc with warnings denied
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+
+      - name: Run library doctests
+        run: cargo test --doc --all-features
+
+  core-footprint:
+    name: Core Dependency Footprint & MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install MSRV Rust toolchain (1.88)
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Check minimal headless core compiles with zero warnings
+        run: cargo check --lib --no-default-features --features core
+
+      - name: Verify core feature excludes heavy GUI/CLI/HTTP crates
+        run: |
+          TREE=$(cargo tree --no-default-features --features core -e normal)
+          echo "$TREE"
+          for forbidden in reqwest tokio hyper clap toml chrono eframe egui rfd image; do
+            if echo "$TREE" | grep -qE "\\b${forbidden} v"; then
+              echo "Forbidden crate '${forbidden}' leaked into --features core!"
+              exit 1
+            fi
+          done
+
+      - name: Test minimal headless core library API
+        run: cargo test --no-default-features --features "core,test-utils" --lib --test library_api_tests
+
+  clippy:
+    name: Linting (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev pkg-config genisoimage
@@ -43,11 +98,14 @@ jobs:
         with:
           components: clippy
 
-      - name: Run clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (minimal core)
+        run: cargo clippy --lib --no-default-features --features core -- -D warnings
 
-      - name: Run clippy (no default features / headless)
-        run: cargo clippy --no-default-features --all-targets -- -D warnings
+      - name: Clippy (cli + api + daemon, no GUI)
+        run: cargo clippy --no-default-features --features cli --all-targets -- -D warnings
+
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -69,8 +127,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run tests (default features)
-        run: cargo test --all-targets
+      - name: Test minimal core + library API integration tests
+        run: cargo test --no-default-features --features "core,test-utils" --lib --test library_api_tests
 
-      - name: Run tests (no default features / headless)
-        run: cargo test --no-default-features --all-targets
+      - name: Test embedded API server integration tests
+        run: cargo test --no-default-features --features api --test api_integration_tests
+
+      - name: Test all targets with all features
+        run: cargo test --all-targets --all-features

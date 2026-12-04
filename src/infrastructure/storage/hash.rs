@@ -1,6 +1,8 @@
 //! Centralized hashing primitives (FNV-1a for disc fingerprinting/Rosetta and FIPS 180-4 SHA-256 for checksums).
 
+/// Standard 64-bit FNV-1a offset basis constant (`0xcbf29ce484222325`).
 pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+/// Standard 64-bit FNV-1a prime multiplier (`0x100000001b3`).
 pub const FNV1A_64_PRIME: u64 = 0x100000001b3;
 
 /// Feeds a byte slice into an incremental 64-bit FNV-1a hash state.
@@ -67,6 +69,7 @@ impl Sha256 {
         0xc67178f2,
     ];
 
+    /// Initializes a new streaming SHA-256 hasher with standard FIPS 180-4 initial state vectors.
     pub fn new() -> Self {
         Self {
             state: [
@@ -79,6 +82,7 @@ impl Sha256 {
         }
     }
 
+    /// Feeds an arbitrary slice of bytes into the streaming SHA-256 hash computation.
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.buffer_len > 0 {
@@ -104,6 +108,7 @@ impl Sha256 {
         }
     }
 
+    /// Finalizes the SHA-256 digest and returns it formatted as a 64-character lowercase hexadecimal string.
     pub fn finalize_hex(mut self) -> String {
         let bit_len = self.total_len.wrapping_mul(8);
         self.update(&[0x80]);

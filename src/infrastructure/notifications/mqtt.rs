@@ -42,14 +42,15 @@ pub fn format_mqtt_topic(prefix: &str, subtopic: &str) -> String {
     }
 }
 
-/// Encodes a string into an MQTT 3.1.1 length-prefixed UTF-8 byte array.
+/// Encodes a string into an MQTT 3.1.1 length-prefixed UTF-8 byte array (clamped to `u16::MAX` bytes).
 pub fn encode_mqtt_string(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
-    let len = bytes.len() as u16;
-    let mut buf = Vec::with_capacity(2 + bytes.len());
+    let clamped_len = bytes.len().min(u16::MAX as usize);
+    let len = clamped_len as u16;
+    let mut buf = Vec::with_capacity(2 + clamped_len);
     buf.push((len >> 8) as u8);
     buf.push((len & 0xFF) as u8);
-    buf.extend_from_slice(bytes);
+    buf.extend_from_slice(&bytes[..clamped_len]);
     buf
 }
 
@@ -132,6 +133,9 @@ pub fn publish_ha_discovery(socket: &mut TcpStream, topic_prefix: &str) -> Resul
 }
 
 /// Formats and publishes binary MQTT status telemetry and Home Assistant discovery payloads.
+///
+/// Resolves both IP literals and DNS hostnames via `ToSocketAddrs`, enforces connect & write
+/// timeouts, sends a clean MQTT 3.1.1 `DISCONNECT` packet, and propagates connection/write errors.
 pub fn publish_mqtt_status_with_prefix(
     broker: &str,
     topic_prefix: &str,
@@ -139,18 +143,31 @@ pub fn publish_mqtt_status_with_prefix(
     status: &str,
     progress: f64,
 ) -> Result<()> {
+    use std::net::ToSocketAddrs;
+
     let effective_prefix = if normalize_mqtt_prefix(topic_prefix).is_empty() {
         "dvd_ripper"
     } else {
         topic_prefix
     };
     let host_port = format_broker_address(broker);
-    let stream = TcpStream::connect_timeout(
-        &host_port
-            .parse()
-            .map_err(|e| anyhow!("Invalid broker address: {}", e))?,
-        Duration::from_secs(3),
-    );
+    let mut addrs = host_port.to_socket_addrs().map_err(|e| {
+        anyhow!(
+            "Failed to resolve MQTT broker address '{}': {}",
+            host_port,
+            e
+        )
+    })?;
+    let addr = addrs.next().ok_or_else(|| {
+        anyhow!(
+            "No socket addresses resolved for MQTT broker '{}'",
+            host_port
+        )
+    })?;
+
+    let mut socket = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| anyhow!("Failed to connect to MQTT broker '{}': {}", host_port, e))?;
+    let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
 
     let rounded_progress = (progress * 10.0).round() / 10.0;
     let state_payload = serde_json::json!({
@@ -163,23 +180,18 @@ pub fn publish_mqtt_status_with_prefix(
     .to_string();
     let progress_payload = serde_json::json!({ "progress": rounded_progress }).to_string();
 
-    if let Ok(mut socket) = stream {
-        let _ = socket.write_all(&build_mqtt_connect_packet("dvd-ripper-appliance"));
-        let _ = publish_ha_discovery(&mut socket, effective_prefix);
-        let _ = socket.write_all(&build_mqtt_publish_packet(
-            &format_mqtt_topic(effective_prefix, "state"),
-            &state_payload,
-        ));
-        let _ = socket.write_all(&build_mqtt_publish_packet(
-            &format_mqtt_topic(effective_prefix, "progress"),
-            &progress_payload,
-        ));
-    }
-
-    println!(
-        "[MQTT Telemetry] Broadcasted payload to {}: {}",
-        broker, state_payload
-    );
+    socket.write_all(&build_mqtt_connect_packet("dvd-ripper-appliance"))?;
+    publish_ha_discovery(&mut socket, effective_prefix)?;
+    socket.write_all(&build_mqtt_publish_packet(
+        &format_mqtt_topic(effective_prefix, "state"),
+        &state_payload,
+    ))?;
+    socket.write_all(&build_mqtt_publish_packet(
+        &format_mqtt_topic(effective_prefix, "progress"),
+        &progress_payload,
+    ))?;
+    // MQTT 3.1.1 DISCONNECT packet (0xE0, remaining length 0)
+    let _ = socket.write_all(&[0xE0, 0x00]);
     Ok(())
 }
 
@@ -196,11 +208,14 @@ pub fn publish_mqtt_status(
 /// Dispatches notifications over MQTT 3.1.1 byte packets.
 #[derive(Debug, Clone)]
 pub struct MqttNotifier {
+    /// MQTT broker address (`host:port` or `mqtt://host:port`).
     pub broker: String,
+    /// Leading topic prefix prepended to published status topics.
     pub topic_prefix: String,
 }
 
 impl MqttNotifier {
+    /// Creates a new `MqttNotifier` targeting the given broker and topic prefix.
     pub fn new(broker: impl Into<String>, topic_prefix: impl Into<String>) -> Self {
         Self {
             broker: broker.into(),
@@ -248,7 +263,10 @@ mod tests {
             format_mqtt_topic("/dvd-ripper/", "/status/"),
             "dvd-ripper/status"
         );
-        assert_eq!(encode_mqtt_string("MQTT"), vec![0x00, 0x04, b'M', b'Q', b'T', b'T']);
+        assert_eq!(
+            encode_mqtt_string("MQTT"),
+            vec![0x00, 0x04, b'M', b'Q', b'T', b'T']
+        );
         assert_eq!(build_mqtt_connect_packet("test-client")[0], 0x10);
         assert_eq!(
             build_mqtt_publish_packet("dvd_ripper/state", "{\"status\":\"Idle\"}")[0],

@@ -1,3 +1,5 @@
+//! FFmpeg command building, probing, process supervision, and progress parsing adapters.
+
 pub mod builder;
 pub mod disc_formats;
 pub mod ivtc_detector;

@@ -2,15 +2,15 @@
 
 use crate::domain::entities::BoxSetRecord;
 use crate::domain::ports::queue::BoxSetRepository;
+use crate::domain::sync::MutexExt;
 use crate::domain::value_objects::sanitize_filename;
 use crate::infrastructure::storage::fs_util::{get_app_file_path, load_json_file, save_json_file};
-use crate::infrastructure::system::sync::MutexExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 static BOXSET_MANAGER: OnceLock<Arc<Mutex<Vec<BoxSetRecord>>>> = OnceLock::new();
 
-/// Returns a reference to the global thread-safe box set manager handle.
+/// Returns a reference to the process-default thread-safe box set manager handle.
 pub fn get_boxset_manager_handle() -> &'static Arc<Mutex<Vec<BoxSetRecord>>> {
     BOXSET_MANAGER.get_or_init(|| Arc::new(Mutex::new(load_boxsets(None))))
 }
@@ -21,12 +21,12 @@ fn resolve_boxsets_path(custom_path: Option<&str>) -> PathBuf {
         .unwrap_or_else(|| get_app_file_path("boxsets.json"))
 }
 
-/// Loads persistent box set records from `~/.dvd-ripper/boxsets.json`.
+/// Loads persistent box set records from `~/.dvd-ripper/boxsets.json` (or `custom_path`).
 pub fn load_boxsets(custom_path: Option<&str>) -> Vec<BoxSetRecord> {
     load_json_file(&resolve_boxsets_path(custom_path)).unwrap_or_default()
 }
 
-/// Saves box set records atomically to `~/.dvd-ripper/boxsets.json`.
+/// Saves box set records atomically to `~/.dvd-ripper/boxsets.json` (or `custom_path`).
 pub fn save_boxsets(records: &[BoxSetRecord], custom_path: Option<&str>) -> anyhow::Result<()> {
     save_json_file(&resolve_boxsets_path(custom_path), &records)
 }
@@ -35,9 +35,7 @@ fn normalize_show_key(show_name: &str) -> String {
     sanitize_filename(show_name).to_lowercase()
 }
 
-/// Returns the next episode number to start with for a given show and season.
-pub fn get_next_boxset_episode(show_name: &str, season: u32) -> u32 {
-    let records = get_boxset_manager_handle().lock_recovered();
+fn get_next_in(records: &[BoxSetRecord], show_name: &str, season: u32) -> u32 {
     let clean_show = normalize_show_key(show_name);
     records
         .iter()
@@ -46,13 +44,16 @@ pub fn get_next_boxset_episode(show_name: &str, season: u32) -> u32 {
         .unwrap_or(1)
 }
 
-/// Records that a disc with `episode_count` episodes was ripped for the given show and season.
-pub fn record_boxset_episodes_ripped(show_name: &str, season: u32, episode_count: u32) -> u32 {
-    let mut records = get_boxset_manager_handle().lock_recovered();
+fn record_in(
+    records: &mut Vec<BoxSetRecord>,
+    show_name: &str,
+    season: u32,
+    episode_count: u32,
+) -> u32 {
     let clean_show = normalize_show_key(show_name);
     let now = crate::domain::naming::now_timestamp_str();
 
-    let new_last = if let Some(r) = records
+    if let Some(r) = records
         .iter_mut()
         .find(|r| normalize_show_key(&r.show_name) == clean_show && r.season == season)
     {
@@ -69,21 +70,38 @@ pub fn record_boxset_episodes_ripped(show_name: &str, season: u32, episode_count
             updated_at: now,
         });
         episode_count
-    };
+    }
+}
 
-    let _ = save_boxsets(&records, None);
+fn reset_in(records: &mut Vec<BoxSetRecord>, show_name: &str, season: u32) -> bool {
+    let clean_show = normalize_show_key(show_name);
+    let initial_len = records.len();
+    records.retain(|r| !(normalize_show_key(&r.show_name) == clean_show && r.season == season));
+    records.len() < initial_len
+}
+
+/// Returns the next episode number to start with for a given show and season.
+pub fn get_next_boxset_episode(show_name: &str, season: u32) -> u32 {
+    let records = get_boxset_manager_handle().lock_recovered();
+    get_next_in(&records, show_name, season)
+}
+
+/// Records that a disc with `episode_count` episodes was ripped for the given show and season.
+pub fn record_boxset_episodes_ripped(show_name: &str, season: u32, episode_count: u32) -> u32 {
+    let mut records = get_boxset_manager_handle().lock_recovered();
+    let new_last = record_in(&mut records, show_name, season, episode_count);
+    if let Err(e) = save_boxsets(&records, None) {
+        eprintln!("[BoxSet Warning] Failed to persist boxset state: {}", e);
+    }
     new_last
 }
 
 /// Resets box set tracking for a given show and season.
 pub fn reset_boxset_tracker(show_name: &str, season: u32) -> bool {
     let mut records = get_boxset_manager_handle().lock_recovered();
-    let clean_show = normalize_show_key(show_name);
-    let initial_len = records.len();
-    records.retain(|r| !(normalize_show_key(&r.show_name) == clean_show && r.season == season));
-    let removed = records.len() < initial_len;
-    if removed {
-        let _ = save_boxsets(&records, None);
+    let removed = reset_in(&mut records, show_name, season);
+    if removed && let Err(e) = save_boxsets(&records, None) {
+        eprintln!("[BoxSet Warning] Failed to persist boxset reset: {}", e);
     }
     removed
 }
@@ -93,25 +111,71 @@ pub fn list_boxsets() -> Vec<BoxSetRecord> {
     get_boxset_manager_handle().lock_recovered().clone()
 }
 
-/// File-persistent [`BoxSetRepository`] adapter.
-#[derive(Debug, Default)]
-pub struct FileBoxSetEpisodeTracker;
+/// File-persistent [`BoxSetRepository`] adapter supporting isolated per-instance storage paths.
+#[derive(Debug, Default, Clone)]
+pub struct FileBoxSetEpisodeTracker {
+    custom_path: Option<PathBuf>,
+    local_state: Option<Arc<Mutex<Vec<BoxSetRecord>>>>,
+}
+
+impl FileBoxSetEpisodeTracker {
+    /// Creates a tracker backed by the default `~/.dvd-ripper/boxsets.json` path.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an isolated tracker backed by a dedicated JSON file path (no global state).
+    pub fn with_path(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let initial = load_json_file(&path).unwrap_or_default();
+        Self {
+            custom_path: Some(path),
+            local_state: Some(Arc::new(Mutex::new(initial))),
+        }
+    }
+}
 
 impl BoxSetRepository for FileBoxSetEpisodeTracker {
     fn get_next_episode(&self, show_name: &str, season: u32) -> u32 {
-        get_next_boxset_episode(show_name, season)
+        if let Some(ref state) = self.local_state {
+            get_next_in(&state.lock_recovered(), show_name, season)
+        } else {
+            get_next_boxset_episode(show_name, season)
+        }
     }
 
     fn record_episodes_ripped(&self, show_name: &str, season: u32, count: u32) -> u32 {
-        record_boxset_episodes_ripped(show_name, season, count)
+        if let (Some(state), Some(path)) = (&self.local_state, &self.custom_path) {
+            let mut records = state.lock_recovered();
+            let new_last = record_in(&mut records, show_name, season, count);
+            if let Err(e) = save_json_file(path, &*records) {
+                eprintln!("[BoxSet Warning] Failed to persist boxset state: {}", e);
+            }
+            new_last
+        } else {
+            record_boxset_episodes_ripped(show_name, season, count)
+        }
     }
 
     fn reset_tracker(&self, show_name: &str, season: u32) -> bool {
-        reset_boxset_tracker(show_name, season)
+        if let (Some(state), Some(path)) = (&self.local_state, &self.custom_path) {
+            let mut records = state.lock_recovered();
+            let removed = reset_in(&mut records, show_name, season);
+            if removed && let Err(e) = save_json_file(path, &*records) {
+                eprintln!("[BoxSet Warning] Failed to persist boxset reset: {}", e);
+            }
+            removed
+        } else {
+            reset_boxset_tracker(show_name, season)
+        }
     }
 
     fn list_boxsets(&self) -> Vec<BoxSetRecord> {
-        list_boxsets()
+        if let Some(ref state) = self.local_state {
+            state.lock_recovered().clone()
+        } else {
+            list_boxsets()
+        }
     }
 }
 
@@ -122,10 +186,11 @@ mod tests {
 
     #[test]
     fn test_boxset_tracking_and_persistence() {
+        let temp = TestTempDir::new("boxsets_isolated");
+        let file = temp.path().join("boxsets.json");
         let show = "The Office Boxset Unit Test";
-        let _ = reset_boxset_tracker(show, 1);
 
-        let tracker = FileBoxSetEpisodeTracker;
+        let tracker = FileBoxSetEpisodeTracker::with_path(&file);
         assert_eq!(tracker.get_next_episode(show, 1), 1);
         assert_eq!(tracker.record_episodes_ripped(show, 1, 4), 4);
         assert_eq!(tracker.get_next_episode(show, 1), 5);
@@ -136,22 +201,12 @@ mod tests {
                 .iter()
                 .any(|b| b.show_name == show && b.last_episode == 8)
         );
+
+        // Reload fresh instance from same temp file to confirm persistence
+        let reloaded = FileBoxSetEpisodeTracker::with_path(&file);
+        assert_eq!(reloaded.get_next_episode(show, 1), 9);
+
         assert!(tracker.reset_tracker(show, 1));
         assert_eq!(tracker.get_next_episode(show, 1), 1);
-
-        let temp = TestTempDir::new("boxsets_custom");
-        let file = temp.path().join("boxsets.json");
-        let file_str = file.to_string_lossy().to_string();
-        let records = vec![BoxSetRecord {
-            show_name: "Custom Show".to_string(),
-            season: 2,
-            last_episode: 5,
-            total_discs_ripped: 1,
-            updated_at: "2026-01-01".to_string(),
-        }];
-        save_boxsets(&records, Some(&file_str)).unwrap();
-        let loaded = load_boxsets(Some(&file_str));
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].show_name, "Custom Show");
     }
 }

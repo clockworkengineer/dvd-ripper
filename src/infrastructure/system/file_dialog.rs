@@ -4,19 +4,35 @@ use crate::domain::ports::dialogs::FileDialogService;
 use crate::infrastructure::storage::fs_util::ensure_parent_dir;
 use std::path::{Path, PathBuf};
 
+/// Spawns a detached OS shell command and reaps its exit status on a background thread
+/// so Unix systems never accumulate zombie child processes.
+fn spawn_and_reap(mut cmd: std::process::Command) {
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 /// Opens a directory path in the operating system's native file explorer.
 pub fn open_folder_in_explorer(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.arg(path);
+        spawn_and_reap(cmd);
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(path).spawn();
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(path);
+        spawn_and_reap(cmd);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(path);
+        spawn_and_reap(cmd);
     }
 }
 
@@ -64,20 +80,22 @@ pub fn open_file_in_default_app(path: &Path) {
         };
 
         if ret <= 32 {
-            let _ = std::process::Command::new("notepad")
-                .arg(&target_path)
-                .spawn();
+            let mut cmd = std::process::Command::new("notepad");
+            cmd.arg(&target_path);
+            spawn_and_reap(cmd);
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(&target_path).spawn();
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(&target_path);
+        spawn_and_reap(cmd);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open")
-            .arg(&target_path)
-            .spawn();
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(&target_path);
+        spawn_and_reap(cmd);
     }
 }
 
@@ -86,6 +104,7 @@ pub fn open_file_in_default_app(path: &Path) {
 pub struct NativeFileDialogService;
 
 impl NativeFileDialogService {
+    /// Creates a new `NativeFileDialogService` instance.
     pub fn new() -> Self {
         Self
     }

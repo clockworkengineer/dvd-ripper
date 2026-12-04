@@ -106,7 +106,9 @@ pub fn resolve_output_path(
         films_root.join(format!("output.{}", extension))
     };
 
-    let target_path = ensure_absolute_parent_dir(target_candidate, args.no_overwrite)?;
+    // Validate containment BEFORE creating any directories on disk.
+    let contained = ensure_path_contained(&films_root, &target_candidate)?;
+    let target_path = ensure_absolute_parent_dir(contained, args.no_overwrite)?;
     ensure_path_contained(&films_root, &target_path)
 }
 
@@ -132,7 +134,9 @@ pub fn resolve_tv_output_path_with_title(
     let tv_root = resolve_tv_root_with_films(&args.out_dir, tv_dir, films_dir);
 
     let target_candidate = tv_root.join(show_folder).join(season_folder).join(filename);
-    let target_path = ensure_absolute_parent_dir(target_candidate, args.no_overwrite)?;
+    // Validate containment BEFORE creating any directories on disk.
+    let contained = ensure_path_contained(&tv_root, &target_candidate)?;
+    let target_path = ensure_absolute_parent_dir(contained, args.no_overwrite)?;
     ensure_path_contained(&tv_root, &target_path)
 }
 

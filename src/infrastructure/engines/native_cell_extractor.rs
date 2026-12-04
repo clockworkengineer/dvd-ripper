@@ -262,13 +262,13 @@ pub fn extract_pgc_cells_to_file(
     })?;
     let mut writer = BufWriter::with_capacity(1024 * 1024, out_file);
 
-    // Build cumulative sector start table for VTS_xx_1..9.VOB
+    // Build cumulative sector start table for VTS_xx_1..9.VOB (with tracked file offset to avoid redundant seek/fstat)
     let mut part_spans = Vec::with_capacity(vob_parts.len());
     let mut cumulative_sec = 0u64;
     for (path, sector_count) in vob_parts {
         let file = File::open(&path)
             .with_context(|| format!("Failed to open VOB part {}", path.display()))?;
-        part_spans.push((cumulative_sec, cumulative_sec + sector_count, file));
+        part_spans.push((cumulative_sec, cumulative_sec + sector_count, file, 0u64));
         cumulative_sec += sector_count;
     }
 
@@ -302,31 +302,38 @@ pub fn extract_pgc_cells_to_file(
                 return Err(anyhow!("Native IFO cell extraction cancelled by user."));
             }
 
-            // Find the VOB part containing `cur_sec`
-            let Some((_, part_end_sec, part_file)) = part_spans
+            // Find the VOB part containing `cur_sec` using stored `part_start_sec` (no per-chunk fstat!)
+            let Some((part_start_sec, part_end_sec, part_file, file_pos)) = part_spans
                 .iter_mut()
-                .find(|(s, e, _)| cur_sec >= *s && cur_sec < *e)
+                .find(|(s, e, _, _)| cur_sec >= *s && cur_sec < *e)
             else {
                 break;
             };
 
-            let part_start_sec = *part_end_sec
-                - (part_file.metadata().map(|m| m.len()).unwrap_or(0) / DVD_SECTOR_BYTES);
-            let rel_sec = cur_sec.saturating_sub(part_start_sec);
+            let rel_sec = cur_sec.saturating_sub(*part_start_sec);
             let max_in_part = (*part_end_sec).min(end_sec_exclusive) - cur_sec;
             let sectors_to_read = max_in_part.min(32) as usize;
             let bytes_to_read = sectors_to_read * (DVD_SECTOR_BYTES as usize);
+            let target_offset = rel_sec * DVD_SECTOR_BYTES;
 
-            if part_file
-                .seek(SeekFrom::Start(rel_sec * DVD_SECTOR_BYTES))
-                .is_ok()
-            {
+            let seek_ok = if *file_pos == target_offset {
+                true
+            } else if part_file.seek(SeekFrom::Start(target_offset)).is_ok() {
+                *file_pos = target_offset;
+                true
+            } else {
+                false
+            };
+
+            if seek_ok {
                 match part_file.read_exact(&mut chunk_buf[..bytes_to_read]) {
                     Ok(()) => {
+                        *file_pos += bytes_to_read as u64;
                         writer.write_all(&chunk_buf[..bytes_to_read])?;
                         consecutive_damaged_chunks = 0;
                     }
                     Err(_) => {
+                        *file_pos = u64::MAX; // Force re-seek after error
                         consecutive_damaged_chunks += 1;
 
                         if let Some(obs) = observer {
@@ -413,6 +420,7 @@ pub struct NativeIfoTranscoder {
 }
 
 impl NativeIfoTranscoder {
+    /// Creates a new `NativeIfoTranscoder` with the given FFmpeg binary path and transcode options.
     pub fn new(ffmpeg_path: impl Into<String>, options: TranscodeOptions) -> Self {
         Self {
             ffmpeg_path: ffmpeg_path.into(),

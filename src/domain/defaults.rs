@@ -68,3 +68,6 @@ pub const DEFAULT_DEINTERLACE_ALGO: &str = "bwdif";
 
 /// Default EBU R128 loudness normalization target in LUFS.
 pub const DEFAULT_NORM_TARGET: f64 = -23.0;
+
+/// Default local bind address for the embedded REST API & dashboard server.
+pub const DEFAULT_API_BIND_ADDR: &str = "127.0.0.1:8080";

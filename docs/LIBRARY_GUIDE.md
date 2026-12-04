@@ -10,33 +10,43 @@ Add `dvd-ripper` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-# Headless library & CLI/API usage without desktop GUI crates (recommended for servers)
-dvd-ripper = { version = "0.4.0", default-features = false, features = ["cli", "api"] }
+# Minimal ultra-lean headless library (~29 crates; zero reqwest/tokio/clap/toml/eframe)
+dvd-ripper = { version = "0.4.0", default-features = false, features = ["core"] }
 
-# Minimal headless library (omits eframe/image/rfd desktop GUI dependencies)
-# dvd-ripper = { version = "0.4.0", default-features = false, features = ["core"] }
+# Headless CLI/API/Daemon appliance without desktop GUI crates (recommended for servers)
+# dvd-ripper = { version = "0.4.0", default-features = false, features = ["cli"] }
 
 # Full desktop distribution including the native immediate-mode GUI
 # dvd-ripper = { version = "0.4.0", features = ["full"] }
+
+[dev-dependencies]
+# Deterministic in-memory test doubles for every domain port
+dvd-ripper = { version = "0.4.0", default-features = false, features = ["core", "test-utils"] }
 ```
 
 ### Cargo Feature Flags
 
-In [`Cargo.toml`](../Cargo.toml), only the `gui` feature gates optional third-party crates (`eframe`, `image`, `rfd`). The `core`, `cli`, and `api` features act as logical marker flags (`[]`), and `full` is a convenience bundle:
+In [`Cargo.toml`](../Cargo.toml), optional dependencies (`clap`, `reqwest`, `toml`, `eframe`, `image`, `rfd`) are gated behind granular features so headless library consumers avoid heavy network, CLI, and GUI dependency trees:
 
 | Feature | Definition in `Cargo.toml` | Description | Default |
 | :--- | :--- | :--- | :---: |
-| `cli` | `[]` | Logical feature marker for CLI parsing (`clap`) and CLI runner utilities. | **Yes** (in `default`) |
-| `gui` | `["dep:eframe", "dep:image", "dep:rfd"]` | Compiles `dvd_ripper::gui` and pulls in the native desktop GUI crates (`eframe`, `image`, `rfd`). | **Yes** (in `default`) |
-| `core` | `[]` | Logical marker for headless library builds when paired with `default-features = false`. | No |
-| `api` | `[]` | Logical marker for the embedded zero-dep HTTP REST API, SSE stream (`/api/events`), and Prometheus `/metrics` module. | No |
-| `full` | `["cli", "gui", "api"]` | Convenience bundle enabling all features. | No |
+| `core` | `[]` | Minimal headless library core (`std` + `anyhow` + `serde` + `serde_json` only; zero `clap`/`reqwest`/`toml`/`eframe`). | No |
+| `config` | `["dep:toml"]` | Persistent TOML config loader/saver (`dvd_ripper::config`, `AppInitializer`). | via `cli` |
+| `http` | `["dep:reqwest"]` | Pooled TLS >= 1.2 blocking HTTP client with SSRF validation. | via `cli` |
+| `online-metadata` | `["http"]` | OMDb, TMDB, IMDb Suggest, and TVMaze metadata providers. | via `cli` |
+| `http-notifications` | `["http"]` | Webhook (Discord/Slack/Ntfy/Telegram) and Plex/Jellyfin/Emby triggers. | via `cli` |
+| `api` | `["config"]` | Embedded pure-`std` HTTP REST API, dashboard, OpenAPI v3, SSE, and Prometheus `/metrics`. | via `cli` |
+| `daemon` | `["api", "config"]` | Autonomous multi-drive appliance daemon (`dvd_ripper::daemon`). | via `cli` |
+| `cli` | `["dep:clap", "config", "online-metadata", "http-notifications", "daemon"]` | Full CLI argument parser and headless binaries. | **Yes** (in `default`) |
+| `gui` | `["cli", "dep:eframe", "dep:image", "dep:rfd"]` | Native desktop GUI (`dvd_ripper::gui`), poster decoding, and OS file dialogs. | **Yes** (in `default`) |
+| `test-utils` | `[]` | Exposes all deterministic in-memory port test doubles in `domain::ports::testing` and `prelude`. | No |
+| `full` | `["cli", "gui", "api", "daemon", "online-metadata", "http-notifications"]` | Convenience bundle enabling all runtime features. | No |
 
 ---
 
 ## 2. The Library Prelude
 
-The [`prelude`](../src/prelude.rs) module re-exports commonly used domain entities, port traits, heuristics, application use cases, infrastructure adapters, and reusable in-memory test doubles:
+The [`prelude`](../src/prelude.rs) module re-exports core domain primitives, typed enums, entities, port traits, heuristics, application use cases, infrastructure adapters, and (under `feature = "test-utils"`) all in-memory test doubles:
 
 ```rust
 use dvd_ripper::prelude::*;
@@ -44,12 +54,13 @@ use dvd_ripper::prelude::*;
 
 ### Exported Types Overview
 
-- **Domain Entities**: `BoxSetRecord`, `Chapter`, `DiscCopyProtectionReport`, `DiscInfo`, `DiscOptions`, `DriveBenchmarkReport`, `DriveStatusInfo`, `DvdError`, `DvdSource`, `DvdTitleInfo`, `FilmMetadata`, `JobItem`, `JobStatus`, `MediaType`, `ProgressEvent`, `RipProgress`, `RipRecord`, `SearchCandidate`, `TvEpisodeInfo`, `TvEpisodeMetadata`.
-- **Domain Ports**: `Transcoder`, `ProgressObserver`, `TranscodeJob`, `TranscodeOptions`, `OpticalDrive`, `DriveIdentity`, `TitleProber`, `ProtectionInspector`, `TrayOperator`, `DriveDetector`, `DiscInspector`, `TrayController`, `MetadataProvider`, `TvSeriesMetadataProvider`, `HistoryRepository`, `DiskSpaceGuard`, `Notifier`, `NotificationEvent`, `PostProcessor`, `PostProcessContext`, `OcrProcessor`, `AcousticSupervisor`, `DriveBenchmarkService`, `StreamProber`, `ThumbnailExtractor`, `FileDialogService`, `RosettaStoneRegistry`.
-- **Application Use Cases**: `ProbeDiscUseCase`, `RipSingleTitleUseCase`, `RipTvBatchUseCase`, `DumpIsoUseCase`, `DualOutputRipUseCase`, `DrivePool` (plus `ExecuteRipPlanUseCase` in `dvd_ripper::application`).
-- **Infrastructure Adapters**: `FfmpegTranscoder`, `FfmpegMediaProber`, `NativeIfoTranscoder`, `HandBrakeTranscoder`, `MakeMkvTranscoder`, `MakeMkvFfmpegTranscoder`, `AutoFallbackTranscoder`, `PhysicalOpticalDrive`, `PostProcessingPipeline`, `JsonHistoryRepository`, `SystemDiskSpaceGuard`, `TempResource`.
-- **Composition Root**: `AppContainer`, `AppContainerBuilder`, `AppInitializer`, `PathResolver`, `DefaultPathResolver`.
-- **Test Doubles**: `VirtualOpticalDrive`, `InMemoryHistoryRepository`, `RecordingNotifier`, `FixedDiskSpaceGuard`, `RecordingProgressObserver`.
+- **Core Primitives & Typed Enums**: `CancellationToken`, `DvdResult<T>`, `SanitizedName`, `SecretString`, `sanitize_filename`, `VideoCodec`, `TranscodeProfile`, `HwAccel`, `TonemapCurve`, `DeinterlaceAlgorithm`, `AudioDownmix`, `SubtitleFormat`, `ContainerFormat`, `RipEngine`, `OpticalDiscFormat`.
+- **Domain Entities**: `AudioStreamInfo`, `BoxSetRecord`, `Chapter`, `DiscCopyProtectionReport`, `DiscInfo`, `DiscOptions`, `DriveBenchmarkReport`, `DriveStatusInfo`, `DvdError`, `DvdSource`, `DvdTitleInfo`, `FilmMetadata`, `JobItem`, `JobStatus`, `MediaType`, `ProgressEvent`, `RipProgress`, `RipRecord`, `SearchCandidate`, `SubtitleStreamInfo`, `TitleStreamDetails`, `TvEpisodeInfo`, `TvEpisodeMetadata`.
+- **Domain Ports**: `Transcoder`, `ProgressObserver`, `NoopProgressObserver`, `FnProgressObserver`, `TranscodeJob`, `TranscodeOptions`, `VideoCodecResolver`, `DefaultVideoCodecResolver`, `OpticalDrive`, `DriveIdentity`, `TitleProber`, `ProtectionInspector`, `TrayOperator`, `DriveDetector`, `DiscInspector`, `TrayController`, `MetadataProvider`, `TvSeriesMetadataProvider`, `DiscFingerprintRepository`, `HistoryRepository`, `DiskSpaceGuard`, `Notifier`, `NotificationEvent`, `PostProcessor`, `PostProcessContext`, `OcrProcessor`, `AcousticSupervisor`, `DriveBenchmarkService`, `StreamProber`, `ThumbnailExtractor`, `VideoAnalyzer`, `FileDialogService`, `JobQueueRepository`, `BoxSetRepository`, `RosettaStoneRegistry`.
+- **Application Use Cases**: `ExecuteRipPlanUseCase`, `ProbeDiscUseCase`, `SessionDiscCache`, `RipSingleTitleUseCase`, `RipTvBatchUseCase`, `DumpIsoUseCase`, `DualOutputRipUseCase`, `DrivePool`.
+- **Infrastructure Adapters**: `FfmpegTranscoder`, `FfmpegMediaProber`, `NativeIfoTranscoder`, `HandBrakeTranscoder`, `MakeMkvTranscoder`, `MakeMkvFfmpegTranscoder`, `AutoFallbackTranscoder`, `PhysicalOpticalDrive`, `PostProcessingPipeline`, `PipelineErrorPolicy`, `JsonHistoryRepository`, `SystemDiskSpaceGuard`, `TempResource`.
+- **Composition Root**: `AppContainer`, `AppContainerBuilder` (lazy 22-port builder), `AppInitializer` (`feature = "config"`), `PathResolver`, `DefaultPathResolver`.
+- **Test Doubles (`feature = "test-utils"`)**: `VirtualOpticalDrive`, `InMemoryHistoryRepository`, `InMemoryJobQueueRepository`, `InMemoryBoxSetRepository`, `InMemoryFingerprintRepository`, `InMemoryRosettaRegistry`, `RecordingNotifier`, `FixedDiskSpaceGuard`, `RecordingProgressObserver`, `RecordingPostProcessor`, `MockTranscoder`, `MockIsoArchiver`, `MockTrayController`, `MockDiscInspector`, `MockDriveDetector`, `MockAcousticSupervisor`, `MockDriveBenchmarkService`, `MockThumbnailExtractor`, `MockStreamProber`, `MockVideoAnalyzer`, `MockFileDialogService`, `MockMetadataProvider`, `MockTvMetadataProvider`, `MockVideoCodecResolver`, `TestTempDir`.
 
 ---
 

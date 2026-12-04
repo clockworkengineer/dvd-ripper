@@ -14,6 +14,7 @@ use crate::infrastructure::pipeline::stream_tee::tee_stream;
 use crate::infrastructure::storage::ensure_parent_dir;
 use anyhow::{Context, Result};
 use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -21,25 +22,36 @@ use std::sync::atomic::AtomicBool;
 /// Request parameter object for executing a single-pass dual-output rip.
 #[derive(Debug, Clone)]
 pub struct DualOutputRipRequest {
+    /// Source optical drive path, mounted `VIDEO_TS` directory, or media file.
     pub source_dvd: PathBuf,
+    /// 1-based DVD title index to extract.
     pub title_number: u32,
+    /// Destination path for the lossless archival remux output.
     pub remux_output_path: PathBuf,
+    /// Destination path for the streamable transcoded output.
     pub transcode_output_path: PathBuf,
+    /// Human-readable title displayed in logs, history records, and notifications.
     pub display_title: String,
+    /// Expected title runtime in seconds for progress estimation, if known.
     pub expected_duration_secs: Option<f64>,
+    /// Optional resolved film or series metadata used for NFO sidecar generation.
     pub metadata: Option<FilmMetadata>,
+    /// Encoding and filter options applied to the streamable transcode target.
     pub transcode_options: TranscodeOptions,
+    /// Minimum required free disk space in gigabytes on each output partition.
     pub min_free_gb: u64,
 }
 
 /// Use case that coordinates simultaneous single-pass dual output ripping.
 #[derive(Clone)]
 pub struct DualOutputRipUseCase {
+    /// Underlying transcoder port used to produce remux and transcoded outputs.
     pub transcoder: Arc<dyn Transcoder>,
     lifecycle: RipLifecycleExecutor,
 }
 
 impl DualOutputRipUseCase {
+    /// Creates a new [`DualOutputRipUseCase`] with the required domain port dependencies.
     pub fn new(
         transcoder: Arc<dyn Transcoder>,
         notifier: Arc<dyn Notifier>,
@@ -95,15 +107,30 @@ impl DualOutputRipUseCase {
                 if request.source_dvd.is_file() {
                     self.execute_file_tee(request, cancel_flag.as_ref())
                 } else {
-                    let job = TranscodeJob {
+                    // For optical drive or VIDEO_TS directory sources, first produce the archival
+                    // master output, then produce the streamable transcode output if distinct.
+                    let remux_job = TranscodeJob {
                         source_dvd: &request.source_dvd,
                         title_number: request.title_number,
-                        output_path: &request.transcode_output_path,
+                        output_path: &request.remux_output_path,
                         display_title: &request.display_title,
                         expected_duration_secs: request.expected_duration_secs,
                     };
                     self.transcoder
-                        .transcode(&job, observer, cancel_flag.clone())
+                        .transcode(&remux_job, observer, cancel_flag.clone())?;
+
+                    if request.transcode_output_path != request.remux_output_path {
+                        let transcode_job = TranscodeJob {
+                            source_dvd: &request.source_dvd,
+                            title_number: request.title_number,
+                            output_path: &request.transcode_output_path,
+                            display_title: &request.display_title,
+                            expected_duration_secs: request.expected_duration_secs,
+                        };
+                        self.transcoder
+                            .transcode(&transcode_job, observer, cancel_flag.clone())?;
+                    }
+                    Ok(())
                 }
             })
     }
@@ -113,26 +140,47 @@ impl DualOutputRipUseCase {
         request: &DualOutputRipRequest,
         cancel_flag: Option<&Arc<AtomicBool>>,
     ) -> Result<()> {
-        let src = File::open(&request.source_dvd).with_context(|| {
+        let src = BufReader::with_capacity(
+            256 * 1024,
+            File::open(&request.source_dvd).with_context(|| {
+                format!(
+                    "Failed to open source file {}",
+                    request.source_dvd.display()
+                )
+            })?,
+        );
+        let mut sink1 = BufWriter::with_capacity(
+            256 * 1024,
+            File::create(&request.remux_output_path).with_context(|| {
+                format!(
+                    "Failed to create archival sink {}",
+                    request.remux_output_path.display()
+                )
+            })?,
+        );
+        let mut sink2 = BufWriter::with_capacity(
+            256 * 1024,
+            File::create(&request.transcode_output_path).with_context(|| {
+                format!(
+                    "Failed to create transcode sink {}",
+                    request.transcode_output_path.display()
+                )
+            })?,
+        );
+
+        tee_stream(src, &mut sink1, &mut sink2, cancel_flag)?;
+        sink1.flush().with_context(|| {
             format!(
-                "Failed to open source file {}",
-                request.source_dvd.display()
-            )
-        })?;
-        let sink1 = File::create(&request.remux_output_path).with_context(|| {
-            format!(
-                "Failed to create archival sink {}",
+                "Failed to flush archival sink {}",
                 request.remux_output_path.display()
             )
         })?;
-        let sink2 = File::create(&request.transcode_output_path).with_context(|| {
+        sink2.flush().with_context(|| {
             format!(
-                "Failed to create transcode sink {}",
+                "Failed to flush transcode sink {}",
                 request.transcode_output_path.display()
             )
         })?;
-
-        tee_stream(src, sink1, sink2, cancel_flag)?;
         Ok(())
     }
 }

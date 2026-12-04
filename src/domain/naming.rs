@@ -291,7 +291,13 @@ pub fn resolve_tv_batch_destination_dir(
     season_number: u32,
     series_year: Option<u32>,
 ) -> PathBuf {
-    resolve_tv_batch_destination_dir_custom(output_dir, series_title, season_number, series_year, "TV")
+    resolve_tv_batch_destination_dir_custom(
+        output_dir,
+        series_title,
+        season_number,
+        series_year,
+        "TV",
+    )
 }
 
 /// Resolves a movie output path purely from [`OutputNamingSpec`], title, and optional release year.
@@ -307,8 +313,11 @@ pub fn resolve_movie_output_path(
     }
     let ext = resolve_container_extension(spec);
     let stem = format_media_stem(title, year, "DVD_Rip");
-    let films_root =
-        resolve_films_root_with_tv(&spec.out_dir, spec.effective_films_dir(), spec.effective_tv_dir());
+    let films_root = resolve_films_root_with_tv(
+        &spec.out_dir,
+        spec.effective_films_dir(),
+        spec.effective_tv_dir(),
+    );
     films_root.join(&stem).join(format!("{}.{}", stem, ext))
 }
 
@@ -326,8 +335,11 @@ pub fn resolve_tv_episode_output_path(
         return explicit;
     }
     let ext = resolve_container_extension(spec);
-    let tv_root =
-        resolve_tv_root_with_films(&spec.out_dir, spec.effective_tv_dir(), spec.effective_films_dir());
+    let tv_root = resolve_tv_root_with_films(
+        &spec.out_dir,
+        spec.effective_tv_dir(),
+        spec.effective_films_dir(),
+    );
     let show_stem = format_media_stem(Some(show_name), year, "TV_Show");
     let season_folder = format!("Season {:02}", season);
     let ep_file = format!(
@@ -341,8 +353,11 @@ pub fn resolve_tv_episode_output_path(
 /// Structured components parsed from an optical disc volume label.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedLabelInfo {
+    /// Normalized human-readable title extracted from the volume label.
     pub clean_title: String,
+    /// Optional season number parsed from the volume label.
     pub season: Option<u32>,
+    /// Optional disc number parsed from the volume label.
     pub disc: Option<u32>,
 }
 
@@ -505,9 +520,9 @@ pub fn format_disk_space_warning(free_gb: f64, min_gb: u64) -> String {
     )
 }
 
-/// Returns current local timestamp formatted as `"YYYY-MM-DD HH:MM:SS"`.
+/// Returns current UTC timestamp formatted as `"YYYY-MM-DD HH:MM:SS"`.
 pub fn now_timestamp_str() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    crate::domain::time::now_utc_timestamp_str()
 }
 
 /// Formats a log line with a timestamp and prefix tag.

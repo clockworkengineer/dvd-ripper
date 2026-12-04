@@ -26,12 +26,11 @@ pub fn normalize_dvd_path(input: &str) -> PathBuf {
         if resolved.len() == 2 && resolved.ends_with(':') {
             return PathBuf::from(format!("{}\\", resolved.to_ascii_uppercase()));
         }
+        if resolved.ends_with(':') {
+            return PathBuf::from(format!("{}\\", resolved));
+        }
     }
-    if resolved.ends_with(':') {
-        PathBuf::from(format!("{}\\", resolved))
-    } else {
-        PathBuf::from(resolved)
-    }
+    PathBuf::from(resolved)
 }
 
 /// Cleans and sanitizes a raw optical volume label string (e.g. `" _ALIENS_DISC_1_\0 "` -> `"ALIENS DISC 1"`).
@@ -64,6 +63,8 @@ pub fn auto_detect_dvd_drive() -> String {
 pub fn default_dvd_drive_path() -> &'static str {
     if cfg!(target_os = "windows") {
         "D:\\"
+    } else if cfg!(target_os = "macos") {
+        "/Volumes/DVD"
     } else {
         "/dev/sr0"
     }
@@ -78,12 +79,12 @@ pub fn detect_dvd_drives() -> Vec<String> {
     let mut drives = Vec::new();
     let mut buffer = [0u16; 512];
     unsafe {
-        let len = GetLogicalDriveStringsW(Some(&mut buffer));
+        let len = (GetLogicalDriveStringsW(Some(&mut buffer)) as usize).min(buffer.len());
         if len > 0 {
             let mut i = 0;
-            while i < len as usize && buffer[i] != 0 {
+            while i < len && buffer[i] != 0 {
                 let mut end = i;
-                while end < len as usize && buffer[end] != 0 {
+                while end < len && buffer[end] != 0 {
                     end += 1;
                 }
                 let drive_str = String::from_utf16_lossy(&buffer[i..end]);
@@ -132,13 +133,13 @@ pub fn detect_dvd_drives() -> Vec<String> {
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.join("VIDEO_TS").exists() || path.join("video_ts").exists() {
+            if path.join("VIDEO_TS").exists()
+                || path.join("video_ts").exists()
+                || path.join("BDMV").exists()
+            {
                 drives.push(path.to_string_lossy().to_string());
             }
         }
-    }
-    if drives.is_empty() && std::path::Path::new("/dev/disk2").exists() {
-        drives.push("/dev/disk2".to_string());
     }
     if drives.is_empty() {
         drives.push("/Volumes/DVD".to_string());
@@ -230,7 +231,18 @@ pub fn get_volume_label(root_path: &str) -> Option<String> {
     }
 
     let target_file = Path::new(&dev_path);
-    if (target_file.is_file() || target_file.exists())
+    if target_file.is_dir() {
+        // Mounted disc directory (e.g. macOS `/Volumes/MY_MOVIE` or Linux `/media/user/DISC`):
+        // reading a directory as a raw file fails with EISDIR, so use the mount folder name.
+        if let Some(name) = target_file.file_name().and_then(|n| n.to_str()) {
+            let cleaned = clean_volume_label(name);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+        return None;
+    }
+    if target_file.exists()
         && let Ok(mut f) = File::open(target_file)
     {
         let _ = f.seek(SeekFrom::Start(0x8000));
@@ -499,9 +511,13 @@ pub fn spindown_drive(root_path: &str) -> bool {
 /// Probed Blu-ray playlist (`BDMV/PLAYLIST/xxxxx.mpls`) metadata.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BluRayPlaylistInfo {
+    /// Numeric playlist identifier parsed from the `.mpls` filename stem.
     pub playlist_id: u32,
+    /// Original playlist filename (e.g., `"00800.mpls"`).
     pub filename: String,
+    /// Estimated playback duration in seconds derived from stream sizes.
     pub estimated_duration_secs: f64,
+    /// Combined size in bytes of discovered `BDMV/STREAM` transport stream files.
     pub total_stream_bytes: u64,
 }
 
@@ -565,8 +581,11 @@ pub fn probe_bluray_playlists(disc_path: &Path) -> Vec<BluRayPlaylistInfo> {
 /// Probed Audio CD track entry.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioCdTrackInfo {
+    /// 1-based Audio CD track number.
     pub track_number: u32,
+    /// Source `.cda` track filename on the disc.
     pub filename: String,
+    /// Suggested sanitized output `.flac` filename for this track.
     pub output_flac_name: String,
 }
 
@@ -577,20 +596,18 @@ pub fn probe_audio_cd_tracks(
     album_title: &str,
 ) -> Vec<AudioCdTrackInfo> {
     let mut tracks = Vec::new();
-    let clean_artist = crate::domain::value_objects::sanitize_filename(
-        if album_artist.trim().is_empty() {
+    let clean_artist =
+        crate::domain::value_objects::sanitize_filename(if album_artist.trim().is_empty() {
             "Unknown Artist"
         } else {
             album_artist.trim()
-        },
-    );
-    let clean_album = crate::domain::value_objects::sanitize_filename(
-        if album_title.trim().is_empty() {
+        });
+    let clean_album =
+        crate::domain::value_objects::sanitize_filename(if album_title.trim().is_empty() {
             "Audio CD"
         } else {
             album_title.trim()
-        },
-    );
+        });
 
     if let Ok(entries) = std::fs::read_dir(disc_path) {
         let mut cda_files: Vec<PathBuf> = entries

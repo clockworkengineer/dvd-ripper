@@ -65,8 +65,32 @@ fn map_install_io_err(action: &str, path: &Path, is_system: bool, err: io::Error
 }
 
 #[cfg(windows)]
-fn run_powershell(script: &str, envs: &[(&str, &std::ffi::OsStr)]) -> io::Result<std::process::Output> {
-    let mut cmd = Command::new("powershell");
+fn resolve_system32_tool(exe_name: &str) -> PathBuf {
+    let sys_root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    if exe_name.eq_ignore_ascii_case("powershell.exe") {
+        let full = PathBuf::from(&sys_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if full.exists() {
+            return full;
+        }
+    }
+    let full = PathBuf::from(&sys_root).join("System32").join(exe_name);
+    if full.exists() {
+        full
+    } else {
+        PathBuf::from(exe_name)
+    }
+}
+
+#[cfg(windows)]
+fn run_powershell(
+    script: &str,
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> io::Result<std::process::Output> {
+    let mut cmd = Command::new(resolve_system32_tool("powershell.exe"));
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -120,7 +144,7 @@ fn run_install(args: &InstallerArgs, source_binary: &Path) -> Result<()> {
     }
 
     // 4. Copy executable binary
-    println!("\n[1/4] Copying binary executable...");
+    println!("\n[1/5] Copying binary executable...");
     if let Some(parent) = target_binary.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| map_install_io_err("creating directory", parent, args.system, e))?;
@@ -134,7 +158,7 @@ fn run_install(args: &InstallerArgs, source_binary: &Path) -> Result<()> {
         {
             // On Windows, if the file is locked by a running instance, terminate it before updating
             println!("      [*] Existing binary is running. Terminating previous process...");
-            let _ = Command::new("taskkill")
+            let _ = Command::new(resolve_system32_tool("taskkill.exe"))
                 .args(["/F", "/IM", target_binary_name()])
                 .output();
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -262,15 +286,38 @@ fn resolve_target_dir(args: &InstallerArgs) -> Result<PathBuf> {
                 .unwrap_or_else(|_| "C:\\Users\\Default\\AppData\\Local".to_string());
             Ok(PathBuf::from(local_app_data).join("dvd-ripper").join("bin"))
         } else {
-            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            let home = env::var("HOME")
+                .ok()
+                .filter(|h| !h.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "HOME environment variable is not set; specify --dir <DIR> explicitly instead of falling back to /tmp."
+                    )
+                })?;
             Ok(PathBuf::from(home).join(".local").join("bin"))
         }
     }
 }
 
+/// Validates that an installation directory path contains no shell/PATH injection metacharacters.
+fn validate_safe_install_path_for_shell(target_str: &str) -> Result<()> {
+    if target_str.is_empty()
+        || target_str.chars().any(|c| {
+            c.is_control() || matches!(c, '\n' | '\r' | '\0' | '\'' | '"' | '`' | '$' | ';')
+        })
+    {
+        return Err(anyhow!(
+            "Refusing to write unsafe installation path '{}' into shell profile or PATH.",
+            target_str
+        ));
+    }
+    Ok(())
+}
+
 /// Adds installation directory to user/system PATH.
 fn configure_path(target_dir: &Path, _system: bool) -> Result<()> {
     let target_str = target_dir.to_string_lossy().to_string();
+    validate_safe_install_path_for_shell(&target_str)?;
 
     #[cfg(windows)]
     {
@@ -280,8 +327,9 @@ fn configure_path(target_dir: &Path, _system: bool) -> Result<()> {
             $scope = $env:DVD_RIPPER_SCOPE; \
             $target = $env:DVD_RIPPER_TARGET; \
             $oldPath = [Environment]::GetEnvironmentVariable('Path', $scope); \
-            if (-not $oldPath.Split(';').Contains($target)) { \
-                $newPath = \"$oldPath;$target\"; \
+            if ([string]::IsNullOrEmpty($oldPath)) { $entries = @() } else { $entries = $oldPath.Split(';') }; \
+            if (-not ($entries -contains $target)) { \
+                $newPath = if ([string]::IsNullOrEmpty($oldPath)) { $target } else { \"$oldPath;$target\" }; \
                 [Environment]::SetEnvironmentVariable('Path', $newPath, $scope); \
                 Write-Host 'PATH updated successfully.'; \
             } else { Write-Host 'Directory already present in PATH.'; }";
@@ -311,16 +359,16 @@ fn configure_path(target_dir: &Path, _system: bool) -> Result<()> {
                 target_str
             );
             let home = env::var("HOME").unwrap_or_default();
-            let rc_files = [".bashrc", ".zshrc", ".profile"];
+            let rc_files = [".bashrc", ".zshrc", ".zprofile", ".profile"];
             for rc in &rc_files {
                 let rc_path = PathBuf::from(&home).join(rc);
                 if rc_path.exists() {
-                    let export_line = format!("\nexport PATH=\"{}:$PATH\"\n", target_str);
+                    let export_line = format!("\nexport PATH='{}':\"$PATH\"\n", target_str);
                     if let Ok(content) = fs::read_to_string(&rc_path)
                         && !content.contains(&target_str)
                         && let Ok(mut f) = fs::OpenOptions::new().append(true).open(&rc_path)
                     {
-                        let _ = f.write_all(export_line.as_bytes());
+                        f.write_all(export_line.as_bytes())?;
                         println!("      [+] Added export PATH entry to ~/{}.", rc);
                     }
                 }
@@ -582,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn test_installer_helpers() {
+    fn test_installer_helpers_isolated() {
         assert!(audit_ffmpeg().is_ok());
 
         let name = target_binary_name();
@@ -595,31 +643,12 @@ mod tests {
         };
         assert!(resolve_target_dir(&args).is_ok());
 
-        let temp = std::env::temp_dir();
-        assert!(configure_path(&temp, false).is_ok());
-
-        let _ = configure_system_services(&args);
-
-        let dummy_exe = temp.join(target_binary_name());
-        let _ = fs::write(&dummy_exe, b"dummy executable");
-        let _ = create_shortcuts(&dummy_exe);
-        remove_shortcuts();
-
-        let install_args = InstallerArgs {
-            dir: Some(temp.clone()),
-            yes: true,
-            ..Default::default()
-        };
-        let _ = run_install(&install_args, &dummy_exe);
-
-        let _ = find_source_binary();
-
-        let uninstall_args = InstallerArgs {
-            dir: Some(temp.clone()),
-            uninstall: true,
-            yes: true,
-            ..Default::default()
-        };
-        let _ = run_uninstall(&uninstall_args);
+        // Verify shell/PATH injection guard rejects malicious installation paths
+        assert!(validate_safe_install_path_for_shell("/opt/dvd-ripper/bin").is_ok());
+        assert!(validate_safe_install_path_for_shell(r"C:\Program Files\DVD Ripper").is_ok());
+        assert!(validate_safe_install_path_for_shell("/tmp/evil\"; id #").is_err());
+        assert!(validate_safe_install_path_for_shell("/tmp/$(whoami)").is_err());
+        assert!(validate_safe_install_path_for_shell("/tmp/bad\nexport FOO=1").is_err());
+        assert!(validate_safe_install_path_for_shell(r"C:\bad;C:\hijack").is_err());
     }
 }

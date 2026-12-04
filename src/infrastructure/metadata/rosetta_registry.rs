@@ -5,6 +5,7 @@
 //! and television episode breakdowns.
 
 use crate::domain::ports::rosetta::{RosettaDiscEntry, RosettaEpisodeEntry, RosettaStoneRegistry};
+use crate::domain::sync::RwLockExt;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -49,7 +50,7 @@ impl LocalRosettaRegistry {
     }
 
     fn seed_known_reference_discs(&self) {
-        let mut map = self.entries.write().unwrap();
+        let mut map = self.entries.write_recovered();
 
         // Reference Seed 1: The Matrix (1999) - Iconic single-feature DVD
         map.insert(
@@ -135,19 +136,18 @@ impl LocalRosettaRegistry {
     }
 
     fn load_from_disk(&self, path: &Path) {
-        if let Some(saved) =
-            crate::infrastructure::storage::load_json_file::<HashMap<String, RosettaDiscEntry>>(
-                path,
-            )
+        if let Some(saved) = crate::infrastructure::storage::load_json_file::<
+            HashMap<String, RosettaDiscEntry>,
+        >(path)
         {
-            let mut map = self.entries.write().unwrap();
+            let mut map = self.entries.write_recovered();
             map.extend(saved);
         }
     }
 
     fn save_to_disk(&self) -> Result<()> {
         if let Some(ref path) = self.storage_path {
-            let map = self.entries.read().unwrap();
+            let map = self.entries.read_recovered();
             crate::infrastructure::storage::save_json_file(path, &*map)?;
         }
         Ok(())
@@ -156,20 +156,20 @@ impl LocalRosettaRegistry {
 
 impl RosettaStoneRegistry for LocalRosettaRegistry {
     fn lookup(&self, fingerprint: &str) -> Option<RosettaDiscEntry> {
-        let map = self.entries.read().unwrap();
+        let map = self.entries.read_recovered();
         map.get(fingerprint).cloned()
     }
 
     fn register(&self, entry: RosettaDiscEntry) -> Result<()> {
         {
-            let mut map = self.entries.write().unwrap();
+            let mut map = self.entries.write_recovered();
             map.insert(entry.fingerprint.clone(), entry);
         }
         self.save_to_disk()
     }
 
     fn entry_count(&self) -> usize {
-        let map = self.entries.read().unwrap();
+        let map = self.entries.read_recovered();
         map.len()
     }
 }

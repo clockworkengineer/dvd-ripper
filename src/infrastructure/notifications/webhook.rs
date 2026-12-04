@@ -2,8 +2,11 @@
 
 use crate::domain::ports::notification::{NotificationEvent, Notifier};
 use crate::infrastructure::notifications::rich_webhooks::build_discord_rich_embed;
-use crate::infrastructure::system::http::{shared_http_client, validate_safe_http_url};
-use anyhow::Result;
+#[cfg(feature = "http")]
+use crate::infrastructure::system::http::shared_no_redirect_http_client;
+use crate::infrastructure::system::http::{redact_url_for_log, validate_safe_http_url};
+use anyhow::{Result, anyhow};
+use std::fmt;
 
 /// Builds a unified JSON webhook payload compatible with Discord, Slack, Ntfy, Telegram, and Gotify.
 pub fn build_webhook_payload(disc_name: &str, status: &str, message: &str) -> String {
@@ -39,36 +42,66 @@ pub fn send_webhook_notification(
         build_webhook_payload(disc_name, status, message)
     };
 
-    let mut req = shared_http_client()
-        .post(safe_url)
-        .header("Content-Type", "application/json");
-
-    if let Some(secret) = webhook_secret
-        && !secret.trim().is_empty()
+    #[cfg(not(feature = "http"))]
     {
-        let clean = secret.trim();
-        req = req
-            .header("Authorization", format!("Bearer {}", clean))
-            .header("X-Webhook-Secret", clean);
+        let _ = (payload, webhook_secret);
+        Err(anyhow!(
+            "HTTP webhook dispatch requires the `http` Cargo feature (target: {})",
+            redact_url_for_log(safe_url)
+        ))
     }
+    #[cfg(feature = "http")]
+    {
+        // Use no-redirect client so secret headers never leak across cross-origin 30x redirects.
+        let mut req = shared_no_redirect_http_client()
+            .post(safe_url)
+            .header("Content-Type", "application/json");
 
-    let resp = req.body(payload).send()?;
-    println!(
-        "[Webhook Telemetry] Sent notification to {} (HTTP {})",
-        webhook_url,
-        resp.status()
-    );
-    Ok(())
+        if let Some(secret) = webhook_secret
+            && !secret.trim().is_empty()
+        {
+            let clean = secret.trim();
+            req = req
+                .header("Authorization", format!("Bearer {}", clean))
+                .header("X-Webhook-Secret", clean);
+        }
+
+        let resp = req.body(payload).send()?;
+        let status_code = resp.status();
+        if !status_code.is_success() {
+            return Err(anyhow!(
+                "Webhook endpoint {} returned HTTP {}",
+                redact_url_for_log(safe_url),
+                status_code
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Dispatches JSON notifications via HTTP webhook (Discord, Slack, Ntfy, generic POST).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebhookNotifier {
+    /// Destination HTTP/HTTPS webhook endpoint URL.
     pub webhook_url: String,
+    /// Optional shared HMAC-SHA256 signing secret for the `X-Hub-Signature-256` header.
     pub webhook_secret: Option<String>,
 }
 
+impl fmt::Debug for WebhookNotifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookNotifier")
+            .field("webhook_url", &redact_url_for_log(&self.webhook_url))
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 impl WebhookNotifier {
+    /// Creates a new `WebhookNotifier` for the specified URL and optional HMAC signing secret.
     pub fn new(webhook_url: impl Into<String>, webhook_secret: Option<String>) -> Self {
         Self {
             webhook_url: webhook_url.into(),
@@ -143,6 +176,7 @@ mod tests {
         assert!(payload.contains("\"disc\":\"ALIENS\""));
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn test_webhook_notifier_all_events() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -154,7 +188,7 @@ mod tests {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let mut buf = [0u8; 1024];
                     let _ = stream.read(&mut buf);
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
                 }
             }

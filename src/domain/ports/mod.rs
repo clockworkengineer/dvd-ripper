@@ -1,3 +1,5 @@
+//! Inverted domain port traits defining infrastructure boundaries for drives, transcoding, metadata, storage, and notifications.
+
 pub mod acoustic_supervisor;
 pub mod benchmark;
 pub mod dialogs;
@@ -11,6 +13,7 @@ pub mod post_processor;
 pub mod queue;
 pub mod rosetta;
 pub mod storage;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 pub mod transcoder;
 
@@ -30,6 +33,7 @@ pub use post_processor::{PostProcessContext, PostProcessor};
 pub use queue::{BoxSetRepository, JobQueueRepository};
 pub use rosetta::{RosettaDiscEntry, RosettaEpisodeEntry, RosettaStoneRegistry};
 pub use storage::{DiskSpaceGuard, HistoryRepository};
+#[cfg(any(test, feature = "test-utils"))]
 pub use testing::{
     FixedDiskSpaceGuard, InMemoryHistoryRepository, RecordedNotification, RecordingNotifier,
     RecordingProgressObserver,

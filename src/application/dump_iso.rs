@@ -14,10 +14,15 @@ use crate::domain::ports::transcoder::ProgressObserver;
 /// Request parameter object for executing a 1:1 ISO disc dump.
 #[derive(Debug, Clone)]
 pub struct DumpIsoRequest {
+    /// Path to the optical drive device or mounted DVD directory.
     pub source_dvd: PathBuf,
+    /// Destination path for the generated `.iso` image file.
     pub output_path: PathBuf,
+    /// Optional optical disc volume label recorded in history and metadata.
     pub volume_label: Option<String>,
+    /// Human-readable title displayed in logs, history records, and notifications.
     pub display_title: String,
+    /// Minimum required free disk space in gigabytes on the target partition.
     pub min_free_gb: u64,
 }
 
@@ -63,6 +68,7 @@ pub struct DumpIsoRequestBuilder {
 }
 
 impl DumpIsoRequestBuilder {
+    /// Creates a new [`DumpIsoRequestBuilder`] with the source disc path and target `.iso` path.
     pub fn new(source_dvd: impl Into<PathBuf>, output_path: impl Into<PathBuf>) -> Self {
         Self {
             source_dvd: source_dvd.into(),
@@ -73,21 +79,25 @@ impl DumpIsoRequestBuilder {
         }
     }
 
+    /// Sets the optical disc volume label for the ISO dump request.
     pub fn volume_label(mut self, label: impl Into<String>) -> Self {
         self.volume_label = Some(label.into());
         self
     }
 
+    /// Sets the human-readable display title for logs and history entries.
     pub fn display_title(mut self, title: impl Into<String>) -> Self {
         self.display_title = Some(title.into());
         self
     }
 
+    /// Sets the minimum required free disk space threshold in gigabytes.
     pub fn min_free_gb(mut self, gb: u64) -> Self {
         self.min_free_gb = gb;
         self
     }
 
+    /// Finalizes and returns the configured [`DumpIsoRequest`].
     pub fn build(self) -> Result<DumpIsoRequest> {
         let display_title = self.display_title.unwrap_or_else(|| {
             self.volume_label
@@ -117,6 +127,7 @@ pub struct DumpIsoUseCase {
 }
 
 impl DumpIsoUseCase {
+    /// Creates a [`DumpIsoUseCase`] using the default system ISO archiver adapter.
     pub fn new(
         notifier: Arc<dyn Notifier>,
         disk_guard: Arc<dyn DiskSpaceGuard>,

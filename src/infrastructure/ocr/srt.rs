@@ -13,13 +13,18 @@ use std::process::{Command, Stdio};
 /// Represents an individual subtitle cue entry formatted for SubRip (`.srt`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SrtEntry {
+    /// 1-based sequential cue index in the SubRip document.
     pub index: u32,
+    /// Cue display start timestamp in milliseconds.
     pub start_ms: u64,
+    /// Cue display end timestamp in milliseconds.
     pub end_ms: u64,
+    /// Trimmed subtitle cue text.
     pub text: String,
 }
 
 impl SrtEntry {
+    /// Creates a new [`SrtEntry`] with trimmed cue text.
     pub fn new(index: u32, start_ms: u64, end_ms: u64, text: &str) -> Self {
         Self {
             index,
@@ -50,13 +55,20 @@ impl SrtEntry {
         }
         let seconds: u64 = sec_parts[0].parse().ok()?;
         let millis: u64 = if sec_parts.len() > 1 {
-            let m_str = format!("{:0<3}", sec_parts[1]);
-            m_str[..3].parse().ok()?
+            let mut m_digits: String = sec_parts[1].chars().take(3).collect();
+            while m_digits.len() < 3 {
+                m_digits.push('0');
+            }
+            m_digits.parse().ok()?
         } else {
             0
         };
 
-        Some(hours * 3_600_000 + minutes * 60_000 + seconds * 1_000 + millis)
+        hours
+            .checked_mul(3_600_000)?
+            .checked_add(minutes.checked_mul(60_000)?)?
+            .checked_add(seconds.checked_mul(1_000)?)?
+            .checked_add(millis)
     }
 
     /// Renders the entry as a formatted SubRip (`.srt`) block.
@@ -74,14 +86,17 @@ impl SrtEntry {
 /// Collection of SubRip subtitle entries forming a complete `.srt` document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SrtDocument {
+    /// Ordered list of subtitle cues in this document.
     pub entries: Vec<SrtEntry>,
 }
 
 impl SrtDocument {
+    /// Creates an empty [`SrtDocument`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Appends a new subtitle cue with the next sequential 1-based index.
     pub fn add_entry(&mut self, start_ms: u64, end_ms: u64, text: &str) {
         let index = (self.entries.len() + 1) as u32;
         self.entries
@@ -141,7 +156,10 @@ pub fn resolve_external_srt_path(video_path: &Path, lang: Option<&str>) -> PathB
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
-    let filename = match lang.map(str::trim).filter(|c| !c.is_empty()) {
+    let filename = match lang
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && crate::infrastructure::storage::is_safe_filename(c))
+    {
         Some(code) => format!("{}.{}.srt", stem, code.to_lowercase()),
         None => format!("{}.srt", stem),
     };

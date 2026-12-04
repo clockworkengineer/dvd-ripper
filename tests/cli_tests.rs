@@ -44,7 +44,11 @@ fn test_cli_help_flag() {
         "--iso",
         "--tv",
     ] {
-        assert!(stdout.contains(expected), "Missing '{}' in --help", expected);
+        assert!(
+            stdout.contains(expected),
+            "Missing '{}' in --help",
+            expected
+        );
     }
 }
 

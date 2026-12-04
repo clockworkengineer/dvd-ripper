@@ -11,8 +11,17 @@ pub fn save_cover_artworks(output_file: &Path, poster_bytes: &[u8]) -> Result<()
         std::fs::create_dir_all(parent)?;
         for name in ["cover.jpg", "folder.jpg"] {
             let dest = parent.join(name);
-            if !dest.exists() {
-                std::fs::write(&dest, poster_bytes)?;
+            use std::io::Write;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+            {
+                Ok(mut f) => {
+                    f.write_all(poster_bytes)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -27,7 +36,7 @@ impl PostProcessor for ArtworkPostProcessor {
     fn process(&self, ctx: &PostProcessContext) -> Result<()> {
         if let (Some(bytes), Some(out_file)) = (ctx.poster_bytes.as_ref(), ctx.output_file.as_ref())
         {
-            let _ = save_cover_artworks(out_file, bytes);
+            save_cover_artworks(out_file, bytes)?;
         }
         Ok(())
     }

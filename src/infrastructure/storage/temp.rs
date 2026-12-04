@@ -66,6 +66,19 @@ impl TempResource {
         }
     }
 
+    /// Creates and exclusively opens the temporary file (`O_CREAT | O_EXCL` with `0o600` on Unix)
+    /// to prevent symlink-squatting races on shared temporary directories.
+    pub fn create_exclusive(&self) -> std::io::Result<fs::File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&self.path)
+    }
+
     /// Returns a reference to the temporary file path.
     pub fn path(&self) -> &Path {
         &self.path

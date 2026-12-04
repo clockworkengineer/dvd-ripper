@@ -9,11 +9,17 @@ use eframe::egui;
 /// Typed user action emitted by the Batch Job Queue tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueTabAction {
+    /// Enqueues the currently configured disc/title into the batch job queue.
     EnqueueCurrent,
+    /// Moves the job with the given ID one position higher in priority.
     MoveUp(String),
+    /// Moves the job with the given ID one position lower in priority.
     MoveDown(String),
+    /// Removes the job with the given ID from the queue.
     RemoveJob(String),
+    /// Removes all jobs currently stored in the queue.
     ClearQueue,
+    /// Starts processing the next ready queued or spooled job.
     ProcessNext,
 }
 

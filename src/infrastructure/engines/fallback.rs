@@ -25,7 +25,29 @@ impl AutoFallbackTranscoder {
 
 impl Transcoder for AutoFallbackTranscoder {
     fn capabilities(&self) -> crate::domain::ports::EngineCapabilities {
-        crate::domain::ports::EngineCapabilities::new("auto", true, true, true, true)
+        if self.engines.is_empty() {
+            return crate::domain::ports::EngineCapabilities::new(
+                "auto", false, false, false, false,
+            );
+        }
+        let mut supports_chapter_ranges = false;
+        let mut supports_live_progress = false;
+        let mut supports_hardware_accel = false;
+        let mut supports_lossless_passthrough = false;
+        for (_, engine) in &self.engines {
+            let cap = engine.capabilities();
+            supports_chapter_ranges |= cap.supports_chapter_ranges;
+            supports_live_progress |= cap.supports_live_progress;
+            supports_hardware_accel |= cap.supports_hardware_accel;
+            supports_lossless_passthrough |= cap.supports_lossless_passthrough;
+        }
+        crate::domain::ports::EngineCapabilities::new(
+            "auto",
+            supports_chapter_ranges,
+            supports_live_progress,
+            supports_hardware_accel,
+            supports_lossless_passthrough,
+        )
     }
 
     fn transcode(

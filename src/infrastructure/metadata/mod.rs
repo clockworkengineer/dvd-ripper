@@ -1,3 +1,5 @@
+//! Online metadata providers (OMDb, TVMaze) and local disc fingerprint caches.
+
 pub mod cache;
 pub mod omdb;
 pub mod rosetta_registry;

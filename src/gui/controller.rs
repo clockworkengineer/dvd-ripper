@@ -17,29 +17,53 @@ use crate::infrastructure::ffmpeg::detect_tv_episodes;
 /// Specification parameters required to start a background ripping process.
 #[derive(Debug, Clone)]
 pub struct RipTaskSpecification {
+    /// Optical drive path, mount point, or source ISO/directory path.
     pub drive: String,
+    /// Root destination directory for ripped media output.
     pub out_dir: String,
+    /// Subdirectory name under `out_dir` used for movie outputs.
     pub films_dir: String,
+    /// Subdirectory name under `out_dir` used for TV series outputs.
     pub tv_dir: String,
+    /// Whether to perform a 1:1 raw ISO disc dump instead of title extraction.
     pub is_iso: bool,
+    /// Whether the rip targets TV series episodes rather than a single movie.
     pub is_tv: bool,
+    /// Whether to batch-rip all detected episodes on a TV series disc.
     pub all_episodes: bool,
+    /// Whether to re-encode video streams rather than performing a stream copy.
     pub transcode: bool,
+    /// Optional user-provided or detected movie/show title.
     pub film_name: Option<String>,
+    /// Optional release year associated with the title.
     pub film_year: Option<u32>,
+    /// Season number used for TV episode naming and folder organization.
     pub season: u32,
+    /// Starting episode number assigned to the first detected TV episode on the disc.
     pub start_episode: u32,
+    /// Disc title number to extract (`0` lets the engine auto-select the main feature).
     pub title_number: u32,
+    /// Encoder speed preset name (e.g., `"fast"`, `"medium"`, `"slow"`).
     pub preset: String,
+    /// Selected ripping/transcoding engine identifier (e.g., `"auto"`, `"ffmpeg"`, `"handbrake"`, `"makemkv"`).
     pub engine: String,
+    /// Path or executable name for `HandBrakeCLI`.
     pub handbrake_path: String,
+    /// Path or executable name for `makemkvcon`.
     pub makemkv_path: String,
+    /// Path or executable name for `ffmpeg`.
     pub ffmpeg_path: String,
+    /// Optional expected title runtime in seconds, used for progress and ETA estimation.
     pub expected_runtime_secs: Option<f64>,
+    /// Pre-scanned list of TV episodes to rip in batch mode.
     pub detected_episodes: Vec<TvEpisodeInfo>,
+    /// Optional poster artwork image bytes to save alongside the ripped output.
     pub poster_bytes: Option<Vec<u8>>,
+    /// Detailed codec, filter, audio, subtitle, and chapter encoding options.
     pub encoding_options: EncodingOptions,
+    /// Whether to suppress automatic optical tray ejection after ripping completes.
     pub no_eject: bool,
+    /// Whether to generate a media-server `.nfo` metadata sidecar file.
     pub nfo: bool,
 }
 
@@ -52,8 +76,10 @@ fn extract_and_emit_thumbnail(
     prefix: &str,
     log_on_failure: bool,
 ) {
-    let temp_thumb =
-        crate::infrastructure::storage::TempResource::new(&format!("{}_{}", prefix, title_num), "jpg");
+    let temp_thumb = crate::infrastructure::storage::TempResource::new(
+        &format!("{}_{}", prefix, title_num),
+        "jpg",
+    );
     if container
         .thumbnail_extractor
         .extract_thumbnail(dvd_path, title_num, 120.0, temp_thumb.path())
@@ -79,9 +105,14 @@ fn probe_and_emit_disc_format(
     container: &AppContainer,
     dvd_path: &Path,
     read_label_when_absent: bool,
-) -> (crate::domain::entities::disc::OpticalDiscFormat, bool, Option<String>) {
+) -> (
+    crate::domain::entities::disc::OpticalDiscFormat,
+    bool,
+    Option<String>,
+) {
     let format = crate::infrastructure::optical::detect_optical_disc_format(dvd_path);
-    let is_encrypted = format.is_bluray() && crate::infrastructure::optical::detect_bluray_aacs(dvd_path);
+    let is_encrypted =
+        format.is_bluray() && crate::infrastructure::optical::detect_bluray_aacs(dvd_path);
     let volume_label = if read_label_when_absent || format.is_present() {
         container.disc_inspector.read_volume_label(dvd_path)
     } else {
@@ -239,7 +270,8 @@ impl GuiApplicationController {
                 )));
             }
 
-            let (best_title, best_dur) = crate::infrastructure::ffmpeg::detect_best_title_info("", &dvd_path, None);
+            let (best_title, best_dur) =
+                crate::infrastructure::ffmpeg::detect_best_title_info("", &dvd_path, None);
             if best_title > 0 {
                 let _ = tx.send(ProgressEvent::DetectedTitle {
                     title_num: best_title,
@@ -276,7 +308,9 @@ impl GuiApplicationController {
 
             let search_term = query_override.or_else(|| {
                 volume_label.as_ref().map(|l| {
-                    crate::domain::naming::normalize_volume_label_title(&crate::infrastructure::optical::clean_volume_label(l))
+                    crate::domain::naming::normalize_volume_label_title(
+                        &crate::infrastructure::optical::clean_volume_label(l),
+                    )
                 })
             });
 
@@ -288,7 +322,8 @@ impl GuiApplicationController {
                 let candidates = crate::infrastructure::metadata::fetch_search_candidates(&term);
                 if candidates.len() > 1 {
                     let _ = tx.send(ProgressEvent::SearchResults(candidates));
-                } else if let Ok(meta) = crate::infrastructure::metadata::lookup_film_details(&term) {
+                } else if let Ok(meta) = crate::infrastructure::metadata::lookup_film_details(&term)
+                {
                     let fp = container.disc_inspector.compute_fingerprint(&dvd_path);
                     let cache = crate::infrastructure::metadata::DiskFingerprintCache::new();
                     let detected_season = volume_label
@@ -305,7 +340,7 @@ impl GuiApplicationController {
                         },
                         is_tv: meta.is_series,
                         season: detected_season,
-                        cached_at: chrono::Local::now().to_rfc3339(),
+                        cached_at: crate::domain::time::now_utc_rfc3339_str(),
                     };
                     let _ = cache.save_entry(&entry);
                     let _ = tx.send(ProgressEvent::Metadata(meta));
@@ -612,8 +647,8 @@ impl GuiApplicationController {
                 run_ocr_sidecar: true,
             };
 
-            let plan_uc = ExecuteRipPlanUseCase::new(container)
-                .with_transcoder_override(task_transcoder);
+            let plan_uc =
+                ExecuteRipPlanUseCase::new(container).with_transcoder_override(task_transcoder);
 
             match plan_uc.execute(&plan_request, Some(&observer), Some(cancel_flag.clone())) {
                 Ok(outcome) => {
@@ -796,7 +831,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (fmt, encrypted, _) =
             probe_and_emit_disc_format(&tx, &container, dvd_dir.path(), false);
-        assert_eq!(fmt, crate::domain::entities::disc::OpticalDiscFormat::DvdVideo);
+        assert_eq!(
+            fmt,
+            crate::domain::entities::disc::OpticalDiscFormat::DvdVideo
+        );
         assert!(!encrypted);
         match rx.try_recv().unwrap() {
             ProgressEvent::DiscFormatDetected {
@@ -804,7 +842,10 @@ mod tests {
                 is_encrypted,
                 ..
             } => {
-                assert_eq!(format, crate::domain::entities::disc::OpticalDiscFormat::DvdVideo);
+                assert_eq!(
+                    format,
+                    crate::domain::entities::disc::OpticalDiscFormat::DvdVideo
+                );
                 assert!(!is_encrypted);
             }
             other => panic!("Unexpected event: {:?}", other),
@@ -817,7 +858,10 @@ mod tests {
         let (tx2, rx2) = std::sync::mpsc::channel();
         let (fmt2, encrypted2, _) =
             probe_and_emit_disc_format(&tx2, &container, bd_dir.path(), false);
-        assert_eq!(fmt2, crate::domain::entities::disc::OpticalDiscFormat::BluRay);
+        assert_eq!(
+            fmt2,
+            crate::domain::entities::disc::OpticalDiscFormat::BluRay
+        );
         assert!(encrypted2);
         match rx2.try_recv().unwrap() {
             ProgressEvent::DiscFormatDetected {
@@ -825,7 +869,10 @@ mod tests {
                 is_encrypted,
                 ..
             } => {
-                assert_eq!(format, crate::domain::entities::disc::OpticalDiscFormat::BluRay);
+                assert_eq!(
+                    format,
+                    crate::domain::entities::disc::OpticalDiscFormat::BluRay
+                );
                 assert!(is_encrypted);
             }
             other => panic!("Unexpected event: {:?}", other),

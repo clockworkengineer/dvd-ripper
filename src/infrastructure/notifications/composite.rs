@@ -1,3 +1,5 @@
+//! Composite notifier that broadcasts events to multiple registered [`Notifier`] implementations.
+
 use crate::domain::ports::notification::{NotificationEvent, Notifier};
 use anyhow::Result;
 
@@ -7,10 +9,12 @@ pub struct CompositeNotifier {
 }
 
 impl CompositeNotifier {
+    /// Creates a new `CompositeNotifier` wrapping the supplied list of child notifiers.
     pub fn new(notifiers: Vec<Box<dyn Notifier>>) -> Self {
         Self { notifiers }
     }
 
+    /// Registers an additional child notifier to receive future dispatched events.
     pub fn add(&mut self, notifier: Box<dyn Notifier>) {
         self.notifiers.push(notifier);
     }

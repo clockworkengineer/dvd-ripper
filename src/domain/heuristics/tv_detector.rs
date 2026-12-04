@@ -18,8 +18,11 @@ pub const BONUS_FEATURE_THRESHOLD_MULTIPLIER: f64 = 0.65;
 /// Represents a virtual TV episode segmented from a chapter range within a monolithic DVD title.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChapterEpisodeSpan {
+    /// Episode metadata and formatted naming details for this segment.
     pub episode: TvEpisodeInfo,
+    /// Inclusive 1-based starting chapter number for this episode.
     pub start_chapter: u32,
+    /// Inclusive 1-based ending chapter number for this episode.
     pub end_chapter: u32,
 }
 
@@ -78,7 +81,8 @@ pub fn detect_tv_episodes_from_titles(
     let mut episodes = Vec::with_capacity(filtered_titles.len());
 
     for (current_ep, title) in (start_ep..).zip(filtered_titles) {
-        let formatted_name = crate::domain::naming::format_episode_name(show_name, season, current_ep);
+        let formatted_name =
+            crate::domain::naming::format_episode_name(show_name, season, current_ep);
         episodes.push(TvEpisodeInfo {
             title_num: title.title_num,
             episode_num: current_ep,

@@ -20,14 +20,20 @@ pub use status_banner::*;
 /// passed uniformly across GUI tabs to avoid repeating format/encryption/notice parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct DiscViewContext<'a> {
+    /// Detected optical media format (e.g., DVD-Video, Blu-ray, Audio CD, or unknown).
     pub format: crate::domain::entities::disc::OpticalDiscFormat,
+    /// Optional disc volume label read from the optical drive.
     pub volume_label: Option<&'a str>,
+    /// Normalized path of the optical drive or disc source being inspected.
     pub drive_path: &'a str,
+    /// Whether the inserted disc is detected as encrypted (such as AACS on Blu-ray).
     pub is_encrypted: bool,
+    /// Optional status notice explaining an automatic engine switch for the current disc.
     pub engine_switch_notice: Option<&'a str>,
 }
 
 impl<'a> DiscViewContext<'a> {
+    /// Creates a new immutable [`DiscViewContext`] snapshot for rendering GUI tabs.
     pub const fn new(
         format: crate::domain::entities::disc::OpticalDiscFormat,
         volume_label: Option<&'a str>,

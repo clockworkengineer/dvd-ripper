@@ -82,8 +82,8 @@ impl<'a> ExternalBinarySpec<'a> {
             .find(|candidate| Path::new(candidate).is_file())
     }
 
-    /// Resolves a user-configured binary path, auto-discovering standard install locations for default aliases.
-    pub fn resolve_path(&self, configured_path: &str) -> String {
+    /// Resolves a user-configured binary path and reports whether it was already verified executable.
+    fn resolve_with_verified(&self, configured_path: &str) -> (String, bool) {
         let trimmed = configured_path.trim();
         let is_default_alias = trimmed.is_empty()
             || self
@@ -93,26 +93,37 @@ impl<'a> ExternalBinarySpec<'a> {
 
         if is_default_alias {
             if !trimmed.is_empty() && self.check_binary(trimmed) {
-                return trimmed.to_string();
+                return (trimmed.to_string(), true);
             }
             if let Some(found) = self.find_installed() {
-                return found;
+                return (found, false);
             }
-            return trimmed.to_string();
+            return (trimmed.to_string(), false);
         }
 
         let p = Path::new(trimmed);
-        if p.is_file() || self.check_binary(trimmed) {
-            return trimmed.to_string();
+        if p.is_file() {
+            return (trimmed.to_string(), false);
+        }
+        if self.check_binary(trimmed) {
+            return (trimmed.to_string(), true);
         }
 
-        trimmed.to_string()
+        (trimmed.to_string(), false)
+    }
+
+    /// Resolves a user-configured binary path, auto-discovering standard install locations for default aliases.
+    pub fn resolve_path(&self, configured_path: &str) -> String {
+        self.resolve_with_verified(configured_path).0
     }
 
     /// Returns true if the resolved executable is installed and responds to the probe command.
     pub fn is_available(&self, configured_path: &str) -> bool {
-        let resolved = self.resolve_path(configured_path);
-        self.check_binary(&resolved)
+        let (resolved, already_verified) = self.resolve_with_verified(configured_path);
+        if already_verified {
+            return true;
+        }
+        !resolved.is_empty() && self.check_binary(&resolved)
     }
 }
 

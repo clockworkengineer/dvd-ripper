@@ -1,3 +1,5 @@
+//! PAL 25fps speedup runtime conversion and comparison helpers.
+
 /// Factor representing standard PAL 25fps speedup compared to 24fps film (24/25 = 0.96)
 pub const PAL_SPEEDUP_FACTOR: f64 = 24.0 / 25.0;
 

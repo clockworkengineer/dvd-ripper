@@ -7,10 +7,7 @@ use std::ffi::OsStr;
 #[cfg(target_os = "windows")]
 pub fn to_wide_null(s: impl AsRef<OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    s.as_ref()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Extracts the uppercase ASCII drive letter from a Windows path (e.g. `"D:\\"`, `"d:"`, `"\\\\.\\E:"`),

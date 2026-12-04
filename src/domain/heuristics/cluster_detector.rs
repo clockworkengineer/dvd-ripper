@@ -1,3 +1,5 @@
+//! Feature-title clustering, structural playlist deobfuscation, forced subtitle detection, and bonus extras classification.
+
 use super::speedup::calculate_runtime_diff;
 use crate::domain::entities::disc::DvdTitleInfo;
 
@@ -75,10 +77,13 @@ pub fn rank_best_title_from_slice(
 /// (Lionsgate ScreenPass, Sony ARccOS, Disney X-Project).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TitleCellTopology {
+    /// 1-based DVD title number.
     pub title_num: u32,
+    /// Probed duration of the title in seconds.
     pub duration_secs: f64,
     /// Ordered list of `(first_sector, last_sector)` extents from the PGC Cell Playback Table (`C_PBIT`).
     pub cell_sectors: Vec<(u32, u32)>,
+    /// Number of camera angles defined for this title.
     pub angle_count: u8,
 }
 
@@ -176,11 +181,17 @@ pub fn select_authentic_main_title(
 /// Candidate subtitle stream metrics for "Foreign Audio Search" (detecting sparse alien/foreign dialogue tracks).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCandidateMetrics {
+    /// 0-based subtitle stream index within the title.
     pub stream_index: u32,
+    /// ISO-639 language code reported for the subtitle stream.
     pub language: String,
+    /// Whether the subtitle stream is explicitly flagged as forced.
     pub forced_flag: bool,
+    /// Total number of subtitle cue entries observed in the stream.
     pub cue_count: usize,
+    /// Cumulative active on-screen duration of all cues in seconds.
     pub total_active_secs: f64,
+    /// Total duration of the parent title in seconds.
     pub title_duration_secs: f64,
 }
 
@@ -239,10 +250,15 @@ pub fn detect_foreign_audio_forced_subtitle(
 /// Plex / Jellyfin compliant local media extras category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExtraCategory {
+    /// Theatrical trailer or teaser clip.
     Trailer,
+    /// Deleted or extended scene clip.
     DeletedScene,
+    /// Behind-the-scenes or making-of segment.
     BehindTheScenes,
+    /// Longer documentary or bonus featurette.
     Featurette,
+    /// Standalone short film extra.
     Short,
 }
 
@@ -262,9 +278,13 @@ impl ExtraCategory {
 /// Classified bonus/extra title track discovered on a movie DVD/Blu-ray.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassifiedExtraTitle {
+    /// 1-based disc title number of the bonus extra.
     pub title_num: u32,
+    /// Probed duration of the bonus extra in seconds.
     pub duration_secs: f64,
+    /// Assigned Plex/Jellyfin extras category.
     pub category: ExtraCategory,
+    /// Suggested base filename stem without container extension.
     pub suggested_filename: String,
 }
 

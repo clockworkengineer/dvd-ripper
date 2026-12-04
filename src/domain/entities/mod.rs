@@ -1,3 +1,5 @@
+//! Core domain entities representing optical discs, titles, media metadata, rip jobs, and encoding options.
+
 pub mod disc;
 pub mod error;
 pub mod job;

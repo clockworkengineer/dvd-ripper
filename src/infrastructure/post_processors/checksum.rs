@@ -46,7 +46,7 @@ impl PostProcessor for ChecksumPostProcessor {
         if ctx.checksum_enabled
             && let Some(ref out_file) = ctx.output_file
         {
-            let _ = generate_checksum_file(out_file);
+            generate_checksum_file(out_file)?;
         }
         Ok(())
     }

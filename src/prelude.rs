@@ -12,12 +12,22 @@
 //! let probe_uc = container.probe_disc_use_case();
 //! ```
 
+// Domain Core Primitives & Value Objects
+pub use crate::domain::cancellation::CancellationToken;
+pub use crate::domain::entities::error::DvdResult;
+pub use crate::domain::entities::options::{
+    AudioDownmix, AudioEncodingSpec, ContainerFormat, DeinterlaceAlgorithm, DiscSelectionSpec,
+    HwAccel, OutputNamingSpec, RipEngine, SubtitleFormat, SubtitleSpec, TonemapCurve,
+    TranscodeProfile, VideoCodec, VideoEncodingSpec, VideoFilterSpec,
+};
+pub use crate::domain::value_objects::{SanitizedName, SecretString, sanitize_filename};
+
 // Domain Entities
 pub use crate::domain::entities::{
-    BoxSetRecord, Chapter, DiscCopyProtectionReport, DiscInfo, DiscOptions, DriveBenchmarkReport,
-    DriveStatusInfo, DvdError, DvdSource, DvdTitleInfo, FilmMetadata, JobItem, JobStatus,
-    MediaType, ProgressEvent, RipProgress, RipRecord, SearchCandidate, TvEpisodeInfo,
-    TvEpisodeMetadata,
+    AudioStreamInfo, BoxSetRecord, Chapter, DiscCopyProtectionReport, DiscInfo, DiscOptions,
+    DriveBenchmarkReport, DriveStatusInfo, DvdError, DvdSource, DvdTitleInfo, FilmMetadata,
+    JobItem, JobStatus, MediaType, OpticalDiscFormat, ProgressEvent, RipProgress, RipRecord,
+    SearchCandidate, SubtitleStreamInfo, TitleStreamDetails, TvEpisodeInfo, TvEpisodeMetadata,
 };
 
 // Domain Ports
@@ -25,8 +35,9 @@ pub use crate::domain::ports::{
     acoustic_supervisor::{AcousticSupervisor, DriveAcousticProfile},
     benchmark::DriveBenchmarkService,
     dialogs::FileDialogService,
-    media_probe::{StreamProber, ThumbnailExtractor},
-    metadata::{MetadataProvider, TvSeriesMetadataProvider},
+    iso_archiver::IsoArchiver,
+    media_probe::{StreamProber, ThumbnailExtractor, VideoAnalyzer},
+    metadata::{DiscFingerprintRepository, MetadataProvider, TvSeriesMetadataProvider},
     notification::{NotificationEvent, Notifier},
     ocr::OcrProcessor,
     optical_drive::{
@@ -34,16 +45,25 @@ pub use crate::domain::ports::{
         TitleProber, TrayController, TrayOperator,
     },
     post_processor::{PostProcessContext, PostProcessor},
+    queue::{BoxSetRepository, JobQueueRepository},
     rosetta::{RosettaDiscEntry, RosettaEpisodeEntry, RosettaStoneRegistry},
     storage::{DiskSpaceGuard, HistoryRepository},
-    testing::{
-        FixedDiskSpaceGuard, InMemoryHistoryRepository, RecordedNotification, RecordingNotifier,
-        RecordingProgressObserver, VirtualOpticalDrive,
-    },
     transcoder::{
-        DefaultVideoCodecResolver, ProgressObserver, TranscodeJob, TranscodeOptions, Transcoder,
-        VideoCodecResolver,
+        DefaultVideoCodecResolver, EngineCapabilities, FnProgressObserver, NoopProgressObserver,
+        ProgressObserver, TranscodeJob, TranscodeOptions, Transcoder, VideoCodecResolver,
     },
+};
+
+#[cfg(any(test, feature = "test-utils"))]
+pub use crate::domain::ports::testing::{
+    FixedDiskSpaceGuard, InMemoryBoxSetRepository, InMemoryFingerprintRepository,
+    InMemoryHistoryRepository, InMemoryJobQueueRepository, InMemoryRosettaRegistry,
+    MockAcousticSupervisor, MockDiscInspector, MockDriveBenchmarkService, MockDriveDetector,
+    MockFileDialogService, MockIsoArchiver, MockMetadataProvider, MockStreamProber,
+    MockThumbnailExtractor, MockTranscoder, MockTrayController, MockTvMetadataProvider,
+    MockTvSeriesMetadataProvider, MockVideoAnalyzer, MockVideoCodecResolver, RecordedNotification,
+    RecordingNotifier, RecordingPostProcessor, RecordingProgressObserver, TestTempDir,
+    VirtualOpticalDrive,
 };
 
 // Heuristics Strategies (OCP)
@@ -58,9 +78,9 @@ pub use crate::domain::heuristics::{
 // Application Use Cases & DTOs
 pub use crate::application::{
     DiscProbeResult, DrivePool, DualOutputRipRequest, DualOutputRipUseCase, DumpIsoRequest,
-    DumpIsoRequestBuilder, DumpIsoUseCase, ProbeDiscUseCase, RipSingleTitleRequest,
-    RipSingleTitleRequestBuilder, RipSingleTitleUseCase, RipTvBatchRequest,
-    RipTvBatchRequestBuilder, RipTvBatchUseCase,
+    DumpIsoRequestBuilder, DumpIsoUseCase, ExecuteRipPlanUseCase, ProbeDiscUseCase, RipPlanOutcome,
+    RipPlanRequest, RipSingleTitleRequest, RipSingleTitleRequestBuilder, RipSingleTitleUseCase,
+    RipTvBatchRequest, RipTvBatchRequestBuilder, RipTvBatchUseCase, SessionDiscCache,
 };
 
 // Infrastructure Adapters (DIP)
@@ -75,15 +95,15 @@ pub use crate::infrastructure::{
         FfmpegDriveBenchmarkService, PhysicalOpticalDrive, SystemDiscInspector,
         SystemDriveDetector, SystemTrayController,
     },
-    post_processors::PostProcessingPipeline,
+    post_processors::{PipelineErrorPolicy, PostProcessingPipeline},
     storage::{JsonHistoryRepository, SystemDiskSpaceGuard, TempResource},
     system::NativeFileDialogService,
 };
 
 // Application Container & Lifecycle
-pub use crate::{
-    AppContainer, AppContainerBuilder, AppInitializer, DefaultPathResolver, PathResolver,
-};
+#[cfg(feature = "config")]
+pub use crate::AppInitializer;
+pub use crate::{AppContainer, AppContainerBuilder, DefaultPathResolver, PathResolver};
 
 #[cfg(test)]
 mod tests {

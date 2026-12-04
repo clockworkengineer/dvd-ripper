@@ -125,12 +125,19 @@ fn test_lsp_tray_controller_substitutability() {
     assert_eq!(mock_tray.ejected_drives(), vec![drive_path.to_path_buf()]);
     assert_eq!(mock_tray.closed_drives(), vec![drive_path.to_path_buf()]);
 
-    // SystemTrayController gracefully handles invalid/test drive identifiers without crashing
+    // SystemTrayController gracefully handles non-drive paths without crashing or touching host hardware
     let system_tray = SystemTrayController::new();
-    let test_drive = Path::new("NON_EXISTENT_DRIVE_X:\\");
-    let _ = system_tray.eject_tray(test_drive);
-    let _ = system_tray.close_tray(test_drive);
-    let _ = system_tray.spindown(test_drive);
+    let non_drive = Path::new("/nonexistent/not-a-drive");
+    #[cfg(target_os = "windows")]
+    {
+        assert!(system_tray.eject_tray(non_drive).is_err());
+        assert!(system_tray.close_tray(non_drive).is_err());
+        assert!(system_tray.spindown(non_drive).is_ok());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = system_tray.spindown(non_drive);
+    }
 }
 
 #[test]
@@ -235,11 +242,8 @@ fn test_lsp_post_processing_pipeline_composition() {
     let temp_out = temp.file("post_test.mp4");
     std::fs::write(&temp_out, b"mock video stream content").unwrap();
 
-    let mut context = PostProcessContext::new(
-        Some(temp_out),
-        "LSP Test Title",
-        PathBuf::from("D:\\"),
-    );
+    let mut context =
+        PostProcessContext::new(Some(temp_out), "LSP Test Title", PathBuf::from("D:\\"));
     context.no_eject = true;
 
     assert!(pipeline.process(&context).is_ok());

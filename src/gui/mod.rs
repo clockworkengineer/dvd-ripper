@@ -24,11 +24,14 @@ impl eframe::App for DvdRipperApp {
 }
 
 impl DvdRipperApp {
+    /// Renders the complete desktop GUI frame, polls background events, handles keyboard shortcuts, and displays active tabs and modals.
     pub fn render_ui(&mut self, ctx: &egui::Context) {
         self.poll_events(ctx);
 
         if self.is_busy() {
-            ctx.request_repaint();
+            // Throttle active progress repaints to ~10 Hz (FFmpeg stats emit ~2 Hz)
+            // instead of spinning 100% GPU/CPU at unthrottled display refresh rate.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         // --- Keyboard Shortcuts (Accelerators) - Nielsen Heuristic #7 ---
@@ -338,7 +341,9 @@ impl DvdRipperApp {
                         use tabs::history_tab::HistoryTabAction;
                         match act {
                             HistoryTabAction::RequestClear => self.show_confirm_clear = true,
-                            HistoryTabAction::OpenFolder(path) => self.controller.open_folder(&path),
+                            HistoryTabAction::OpenFolder(path) => {
+                                self.controller.open_folder(&path)
+                            }
                         }
                     }
                 }

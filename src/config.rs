@@ -1,118 +1,230 @@
+//! Persistent TOML configuration file loader and merger for `dvd-ripper` user defaults.
+
 use crate::cli::Args;
 use serde::{Deserialize, Serialize};
-/**
- * @file config.rs
- * @brief Persistent TOML configuration file loader for dvd-ripper user defaults.
- */
 use std::fs;
 use std::path::Path;
 
-/// Application configuration structure stored in dvd-ripper.toml or ~/.dvd-ripper/config.toml
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// Application configuration structure stored in `~/.dvd-ripper/config.toml` or explicit `--config` path.
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
+    /// Default destination root directory for ripped media.
     pub out_dir: Option<String>,
+    /// Subfolder name for movie rips within `out_dir`.
     pub films_dir: Option<String>,
+    /// Subfolder name for TV series rips within `out_dir`.
     pub tv_dir: Option<String>,
+    /// Default video codec identifier (e.g. `h264`, `hevc`, `av1`, `copy`).
     pub codec: Option<String>,
+    /// Default transcoding preset profile (e.g. `standard`, `archival`, `plex`, `mobile`).
     pub profile: Option<String>,
+    /// Default FFmpeg encoder speed preset (e.g. `veryfast`, `fast`, `medium`).
     pub preset: Option<String>,
+    /// Default optical ripping engine (e.g. `auto`, `ffmpeg`, `handbrake`, `makemkv`).
     pub engine: Option<String>,
+    /// Custom path or command name for the `HandBrakeCLI` executable.
     #[serde(default, alias = "handbrake_path")]
     pub handbrake: Option<String>,
+    /// Custom path or command name for the MakeMKV CLI (`makemkvcon`) executable.
     #[serde(default, alias = "makemkv_path")]
     pub makemkv: Option<String>,
+    /// Optional MQTT broker address (`host:port`) for smart-home telemetry.
     pub mqtt_broker: Option<String>,
+    /// Optional HTTP webhook URL for rip lifecycle notifications.
     pub webhook_url: Option<String>,
+    /// Optional Bearer API key securing the embedded REST API endpoints.
     pub api_key: Option<String>,
+    /// Optional Plex server base URL for post-rip library scans.
     pub plex_url: Option<String>,
+    /// Optional Plex authentication token (`X-Plex-Token`).
     pub plex_token: Option<String>,
+    /// Optional Jellyfin server base URL for post-rip library scans.
     pub jellyfin_url: Option<String>,
+    /// Optional Jellyfin API key.
     pub jellyfin_key: Option<String>,
+    /// Optional Emby server base URL for post-rip library scans.
     pub emby_url: Option<String>,
+    /// Optional Emby API key.
     pub emby_key: Option<String>,
+    /// Optional external post-processing script path executed after rip completion.
     pub post_script: Option<String>,
+    /// Whether to automatically track cumulative TV episode numbers across multi-disc box sets.
     pub auto_boxset: Option<bool>,
+    /// Whether to enable motion-adaptive video deinterlacing.
     pub deinterlace: Option<bool>,
+    /// Preferred deinterlacing filter algorithm (`bwdif`, `yadif`, or `w3fdif`).
     pub deinterlace_algo: Option<String>,
+    /// Whether to apply 3D spatial/temporal video denoising (`hqdn3d`).
     pub denoise: Option<bool>,
+    /// Minimum free disk space threshold in gigabytes required before starting a rip.
     pub min_free_gb: Option<u64>,
+    /// Whether to suppress automatic optical tray ejection after a rip finishes.
     pub no_eject: Option<bool>,
+    /// Whether to extract only forced subtitle tracks.
     pub sub_forced_only: Option<bool>,
+    /// Whether to save extracted subtitles as external `.srt` sidecar files.
     pub sub_external_srt: Option<bool>,
+    /// Optional 1-based audio stream track index to select.
     pub audio_track: Option<u32>,
+    /// Optional file path for structured JSON-Lines rip audit logs.
     pub audit_log: Option<String>,
+    /// Whether to issue an optical drive motor spindown command upon completion.
     pub spindown: Option<bool>,
+    /// Whether to mark the extracted subtitle stream as default in the container.
     pub sub_default: Option<bool>,
+    /// Comma-separated custom metadata tags written into generated `.nfo` sidecar files.
     pub tags: Option<String>,
+    /// Whether to generate a `.sha256` integrity checksum sidecar file.
     pub checksum: Option<bool>,
+    /// Fallback output directory used when `out_dir` has insufficient free disk space.
     pub fallback_out_dir: Option<String>,
+    /// Whether to hard-burn subtitles directly into the video frames.
     pub sub_burnin: Option<bool>,
+    /// Target integrated loudness in LUFS for audio normalization (e.g. `-16`, `-23`).
     pub norm_target: Option<i32>,
+    /// Optional delay in seconds before automatically closing an ejected optical tray.
     pub eject_autoclose: Option<u64>,
+    /// Optional `PATTERN:REPLACEMENT` regex rule applied when cleaning disc volume labels.
     pub label_regex_replace: Option<String>,
+    /// Optional audio channel downmix matrix (e.g. `stereo`, `mono`, `headphone`).
     pub audio_downmix: Option<String>,
+    /// Optional retention window in days for pruning old rip history entries and artifacts.
     pub auto_cleanup_days: Option<u64>,
+    /// Comma-separated list of optical drive paths monitored by multi-drive daemon mode.
     pub drive_pool: Option<String>,
+    /// Whether daemon mode automatically identifies and rips newly inserted discs.
     pub auto_rip: Option<bool>,
+    /// Optional SDR tonemapping algorithm curve (`mobius`, `hable`, `reinhard`).
     pub tonemap: Option<String>,
+    /// Whether to run subtitle OCR to convert DVD bitmap subtitles into `.srt` text.
     pub ocr: Option<bool>,
+    /// Target Tesseract language code for subtitle OCR (e.g. `eng`, `fra`).
     pub ocr_lang: Option<String>,
+    /// Custom path or command name for the Tesseract OCR executable.
     pub tesseract: Option<String>,
+    /// Whether to ignore read errors and discard corrupt packets on scratched discs.
     pub ignore_errors: Option<bool>,
+    /// Whether to dump a 1:1 archival `.iso` disc image by default.
     pub iso: Option<bool>,
+    /// Whether to automatically detect and crop black letterbox or pillarbox bars.
     #[serde(default)]
     pub auto_crop: Option<bool>,
+    /// Whether to apply Inverse Telecine (IVTC) filtering to NTSC telecined content.
     #[serde(default)]
     pub detelecine: Option<bool>,
+    /// Optional custom Constant Rate Factor (`0..=51`) overriding profile quality defaults.
     #[serde(default)]
     pub crf: Option<u8>,
+    /// Whether to spool optical discs to local storage before background transcoding.
     #[serde(default)]
     pub spool: Option<bool>,
+    /// Number of sector-level read retries attempted during scratched-disc ISO rescue.
     #[serde(default)]
     pub sector_retries: Option<u32>,
+    /// Optical drive rotational speed and acoustic noise profile (`silent`, `balanced`, `turbo`).
     #[serde(default)]
     pub acoustic_profile: Option<String>,
+    /// Whether to produce both lossless archival and compressed outputs in a single pass.
     #[serde(default)]
     pub dual_output: Option<bool>,
+    /// Persisted horizontal screen position of the desktop GUI window.
     #[serde(default)]
     pub window_pos_x: Option<f32>,
+    /// Persisted vertical screen position of the desktop GUI window.
     #[serde(default)]
     pub window_pos_y: Option<f32>,
+    /// Persisted width of the desktop GUI window in logical pixels.
     #[serde(default)]
     pub window_width: Option<f32>,
+    /// Persisted height of the desktop GUI window in logical pixels.
     #[serde(default)]
     pub window_height: Option<f32>,
+    /// Whether the desktop GUI window was maximized when last closed.
     #[serde(default)]
     pub window_maximized: Option<bool>,
+    /// Persisted `[x, y, width, height]` rectangles for floating GUI subwindows keyed by ID.
     #[serde(default)]
     pub subwindow_rects: Option<std::collections::BTreeMap<String, [f32; 4]>>,
+    /// Optional path to the application file log.
     #[serde(default)]
     pub log_file: Option<String>,
+    /// Whether persistent file logging is enabled.
     #[serde(default)]
     pub file_log_enabled: Option<bool>,
+    /// Bind address (`host:port`) for the embedded daemon HTTP REST API server.
+    #[serde(default)]
+    pub api_bind_addr: Option<String>,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("out_dir", &self.out_dir)
+            .field("films_dir", &self.films_dir)
+            .field("tv_dir", &self.tv_dir)
+            .field("codec", &self.codec)
+            .field("profile", &self.profile)
+            .field("preset", &self.preset)
+            .field("engine", &self.engine)
+            .field("api_bind_addr", &self.api_bind_addr)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("plex_url", &self.plex_url)
+            .field(
+                "plex_token",
+                &self.plex_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("jellyfin_url", &self.jellyfin_url)
+            .field(
+                "jellyfin_key",
+                &self.jellyfin_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("emby_url", &self.emby_url)
+            .field("emby_key", &self.emby_key.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
 }
 
 fn try_load_config_file(path: &Path) -> Option<AppConfig> {
-    if path.exists()
-        && let Ok(content) = fs::read_to_string(path)
-        && let Ok(cfg) = parse_config_toml(&content)
-    {
-        println!("[Config] Loaded configuration from '{}'", path.display());
-        return Some(cfg);
+    if !path.exists() {
+        return None;
     }
-    None
+    match fs::read_to_string(path) {
+        Ok(content) => match parse_config_toml(&content) {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                eprintln!(
+                    "[Config Warning] Failed to parse TOML configuration '{}': {}",
+                    path.display(),
+                    e
+                );
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!(
+                "[Config Warning] Failed to read configuration '{}': {}",
+                path.display(),
+                e
+            );
+            None
+        }
+    }
 }
 
-/// Loads configuration from custom path, ./dvd-ripper.toml, or ~/.dvd-ripper/config.toml
+/// Loads configuration strictly from an explicit `--config` path or `~/.dvd-ripper/config.toml`.
+///
+/// Does **not** auto-load untrusted `./dvd-ripper.toml` from the current working directory
+/// unless explicitly requested via `custom_path`.
 pub fn load_config(custom_path: Option<&str>) -> AppConfig {
-    if let Some(path_str) = custom_path
-        && let Some(cfg) = try_load_config_file(Path::new(path_str))
-    {
-        return cfg;
-    }
-
-    if let Some(cfg) = try_load_config_file(Path::new("dvd-ripper.toml")) {
-        return cfg;
+    if let Some(path_str) = custom_path {
+        if let Some(cfg) = try_load_config_file(Path::new(path_str)) {
+            return cfg;
+        }
+        eprintln!(
+            "[Config Warning] Explicit config path '{}' could not be loaded; falling back to defaults.",
+            path_str
+        );
+        return AppConfig::default();
     }
 
     let home_config = crate::infrastructure::storage::get_app_data_dir().join("config.toml");
@@ -134,10 +246,10 @@ pub fn save_default_config(config: &AppConfig) -> anyhow::Result<()> {
     save_config(config, &target)
 }
 
-/// Saves an AppConfig struct to TOML file using atomic file write.
+/// Saves an AppConfig struct to TOML file using atomic write with owner-only (`0o600` Unix) permissions.
 pub fn save_config(config: &AppConfig, target_path: &Path) -> anyhow::Result<()> {
     let toml_str = toml::to_string_pretty(config)?;
-    crate::infrastructure::storage::atomic_write_file(target_path, toml_str)?;
+    crate::infrastructure::storage::fs_util::atomic_write_private_file(target_path, toml_str)?;
     Ok(())
 }
 
@@ -198,6 +310,37 @@ pub fn apply_config_defaults(args: &mut Args, config: &AppConfig) {
     merge_str_default!(args, config, films_dir, DEFAULT_FILMS_DIR);
     merge_str_default!(args, config, tv_dir, DEFAULT_TV_DIR);
     merge_str_default!(args, config, codec, DEFAULT_CODEC);
+    if let Some(ref addr) = config.api_bind_addr
+        && args.api_bind == crate::domain::defaults::DEFAULT_API_BIND_ADDR
+    {
+        args.api_bind = addr.clone();
+    }
+    // Allow environment variables to supply secrets without exposing them in process command lines.
+    if args.api_key.is_none() {
+        args.api_key = std::env::var("DVD_RIPPER_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
+    if args.webhook_secret.is_none() {
+        args.webhook_secret = std::env::var("DVD_RIPPER_WEBHOOK_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
+    if args.plex_token.is_none() {
+        args.plex_token = std::env::var("DVD_RIPPER_PLEX_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
+    if args.jellyfin_key.is_none() {
+        args.jellyfin_key = std::env::var("DVD_RIPPER_JELLYFIN_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
+    if args.emby_key.is_none() {
+        args.emby_key = std::env::var("DVD_RIPPER_EMBY_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+    }
     merge_str_default!(args, config, profile, DEFAULT_PROFILE);
     merge_str_default!(args, config, preset, DEFAULT_PRESET);
     merge_str_default!(args, config, engine, DEFAULT_ENGINE);

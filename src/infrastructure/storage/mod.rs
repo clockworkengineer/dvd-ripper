@@ -1,3 +1,5 @@
+//! Local storage adapters for disk space checks, hashing, rip history, NFO generation, and output paths.
+
 pub mod boxset;
 pub mod disk_guard;
 pub mod fs_util;

@@ -1,3 +1,5 @@
+//! Pure domain heuristics for title ranking, structural deobfuscation, PAL speedup, telecine analysis, and TV episode detection.
+
 pub mod cluster_detector;
 pub mod speedup;
 pub mod telecine;
@@ -65,14 +67,19 @@ impl TitleRankingStrategy for LongestTrackStrategy {
 /// Configuration for TV series episodic title filtering and naming.
 #[derive(Debug, Clone)]
 pub struct TvDetectionConfig {
+    /// Television series display name used when formatting episode labels.
     pub show_name: String,
+    /// 1-based season number assigned to detected episodes.
     pub season: u32,
+    /// Starting 1-based episode number for sequential numbering on this disc.
     pub start_episode: u32,
+    /// Optional minimum duration threshold in seconds for candidate episode titles.
     pub min_duration_secs: Option<f64>,
 }
 
 /// Open/Closed Principle (OCP/SOLID): Strategy trait for discovering episodic TV titles on disc.
 pub trait EpisodeDetectionStrategy: Send + Sync {
+    /// Detects and labels episodic TV titles from the probed disc titles using the provided configuration.
     fn detect_episodes(
         &self,
         titles: &[DvdTitleInfo],

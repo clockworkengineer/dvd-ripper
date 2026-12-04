@@ -5,10 +5,15 @@ use crate::domain::entities::SearchCandidate;
 use eframe::egui;
 use std::collections::BTreeMap;
 
+/// Window title for the rip cancellation confirmation modal.
 pub const TITLE_CONFIRM_CANCEL: &str = "⚠️ Confirm Operation Cancellation";
+/// Window title for the clear-history confirmation modal.
 pub const TITLE_CONFIRM_CLEAR: &str = "🗑 Confirm Clear History";
+/// Window title for the interactive help and keyboard shortcuts modal.
 pub const TITLE_HELP: &str = "❓ Help & Keyboard Shortcuts Guide";
+/// Window title for the About dialog modal.
 pub const TITLE_ABOUT: &str = "ℹ️ About DVD Ripper";
+/// Window title for the OMDb/IMDb metadata candidate selection modal.
 pub const TITLE_SEARCH_MATCH: &str = "🔍 Select Movie / TV Show Match";
 
 /// Known modal/subwindow titles tracked for position & size persistence.
@@ -177,54 +182,60 @@ pub fn render_search_modal(
     }
 
     let mut selected_id = None;
-    render_tracked_window(ctx, TITLE_SEARCH_MATCH, [550.0, 380.0], subwindow_rects, |ui| {
-        ui.label("Multiple matches were found on OMDb/IMDb. Select the correct title:");
-        ui.separator();
+    render_tracked_window(
+        ctx,
+        TITLE_SEARCH_MATCH,
+        [550.0, 380.0],
+        subwindow_rects,
+        |ui| {
+            ui.label("Multiple matches were found on OMDb/IMDb. Select the correct title:");
+            ui.separator();
 
-        egui::ScrollArea::vertical()
-            .max_height(280.0)
-            .show(ui, |ui| {
-                for cand in candidates {
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                let year_str =
-                                    cand.year.map(|y| format!(" ({})", y)).unwrap_or_default();
-                                let type_str = format!("[{}]", cand.type_field.to_uppercase());
-                                ui.label(
-                                    egui::RichText::new(format!("{} {}", cand.title, year_str))
-                                        .strong(),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Type: {}  |  IMDb ID: {}",
-                                        type_str, cand.imdb_id
-                                    ))
-                                    .small()
-                                    .weak(),
+            egui::ScrollArea::vertical()
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    for cand in candidates {
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    let year_str =
+                                        cand.year.map(|y| format!(" ({})", y)).unwrap_or_default();
+                                    let type_str = format!("[{}]", cand.type_field.to_uppercase());
+                                    ui.label(
+                                        egui::RichText::new(format!("{} {}", cand.title, year_str))
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Type: {}  |  IMDb ID: {}",
+                                            type_str, cand.imdb_id
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Select ▶").clicked() {
+                                            selected_id = Some(cand.imdb_id.clone());
+                                        }
+                                    },
                                 );
                             });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Select ▶").clicked() {
-                                        selected_id = Some(cand.imdb_id.clone());
-                                    }
-                                },
-                            );
                         });
-                    });
-                    ui.add_space(4.0);
+                        ui.add_space(4.0);
+                    }
+                });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    *is_open = false;
                 }
             });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                *is_open = false;
-            }
-        });
-    });
+        },
+    );
 
     if selected_id.is_some() {
         *is_open = false;

@@ -25,12 +25,19 @@ use crate::infrastructure::storage::output_paths::{
 /// Parameter object describing a complete rip plan to execute across any presentation surface.
 #[derive(Debug, Clone)]
 pub struct RipPlanRequest {
+    /// Effective rip, encoding, naming, and post-processing arguments.
     pub args: Args,
+    /// Normalized path to the source optical drive or DVD directory.
     pub dvd_path: PathBuf,
+    /// Resolved movie or TV series title, if identified.
     pub title_name: Option<String>,
+    /// Resolved release year for the movie or TV series, if known.
     pub title_year: Option<u32>,
+    /// Raw optical disc volume label, if readable.
     pub volume_label: Option<String>,
+    /// Expected primary feature runtime in seconds, if known.
     pub expected_runtime_secs: Option<f64>,
+    /// Optional poster artwork bytes forwarded to the post-processing pipeline.
     pub poster_bytes: Option<Vec<u8>>,
     /// Pre-detected TV episodes (e.g. from GUI discovery); if empty in `all_episodes` mode,
     /// episodes are probed automatically using `container.stream_prober`.
@@ -46,7 +53,9 @@ pub struct RipPlanRequest {
 /// Result returned by [`ExecuteRipPlanUseCase::execute`].
 #[derive(Debug, Clone)]
 pub struct RipPlanOutcome {
+    /// Path to the final media or ISO file produced by the rip plan, if any.
     pub last_output_file: Option<PathBuf>,
+    /// Number of TV episodes successfully ripped (zero for movies and ISO dumps).
     pub ripped_episodes: usize,
 }
 
@@ -57,6 +66,7 @@ pub struct ExecuteRipPlanUseCase {
 }
 
 impl ExecuteRipPlanUseCase {
+    /// Creates a new [`ExecuteRipPlanUseCase`] bound to the given [`AppContainer`].
     pub fn new(container: Arc<AppContainer>) -> Self {
         Self {
             container,
@@ -117,15 +127,45 @@ impl ExecuteRipPlanUseCase {
     ) -> Result<RipPlanOutcome> {
         let mut args = request.args.clone();
 
-        // Check disk space threshold guard with optional fallback directory
-        let fb_dir = args.fallback_out_dir.as_deref().map(Path::new);
-        let resolved_out_dir =
-            crate::infrastructure::storage::disk_guard::check_disk_space_guard_with_fallback(
-                Path::new(&args.out_dir),
-                fb_dir,
-                args.min_free_gb,
-            )?;
+        // Check disk space threshold guard via injected `DiskSpaceGuard` port with optional fallback directory
+        let primary_out = PathBuf::from(&args.out_dir);
+        let resolved_out_dir = match self
+            .container
+            .disk_guard
+            .check_free_space(&primary_out, args.min_free_gb)
+        {
+            Ok(()) => primary_out,
+            Err(primary_err) => {
+                if let Some(fb) = args.fallback_out_dir.as_deref().map(Path::new)
+                    && self
+                        .container
+                        .disk_guard
+                        .check_free_space(fb, args.min_free_gb)
+                        .is_ok()
+                {
+                    fb.to_path_buf()
+                } else {
+                    return Err(primary_err);
+                }
+            }
+        };
         args.out_dir = resolved_out_dir.to_string_lossy().to_string();
+
+        // Apply configured optical drive acoustic profile via injected `AcousticSupervisor` port
+        if !args.acoustic_profile.trim().is_empty()
+            && !args
+                .acoustic_profile
+                .eq_ignore_ascii_case(crate::domain::defaults::DEFAULT_ACOUSTIC_PROFILE)
+        {
+            let profile =
+                crate::domain::ports::acoustic_supervisor::DriveAcousticProfile::parse_lossy(
+                    &args.acoustic_profile,
+                );
+            let _ = self
+                .container
+                .acoustic_supervisor
+                .apply_profile(&request.dvd_path, profile);
+        }
 
         let naming_spec = OutputNamingSpec::from(&args);
         let mut last_output_file: Option<PathBuf> = None;
@@ -153,7 +193,10 @@ impl ExecuteRipPlanUseCase {
             self.container
                 .dump_iso_use_case()
                 .execute(&iso_req, observer, cancel_flag)?;
-            Self::emit_log(observer, "Successfully completed archival 1:1 ISO dump of disc!");
+            Self::emit_log(
+                observer,
+                "Successfully completed archival 1:1 ISO dump of disc!",
+            );
             last_output_file = Some(absolute_output);
         } else if args.tv {
             let show_name = request.title_name.as_deref().unwrap_or("TV Show");
@@ -179,10 +222,7 @@ impl ExecuteRipPlanUseCase {
                 let episodes = if !request.detected_episodes.is_empty() {
                     request.detected_episodes.clone()
                 } else {
-                    let all_titles = self
-                        .container
-                        .stream_prober
-                        .probe_titles(&request.dvd_path);
+                    let all_titles = self.container.stream_prober.probe_titles(&request.dvd_path);
                     crate::domain::heuristics::detect_tv_episodes_from_titles(
                         &all_titles,
                         show_name,
@@ -317,10 +357,7 @@ impl ExecuteRipPlanUseCase {
                 ),
             );
 
-            let display_title = request
-                .title_name
-                .as_deref()
-                .unwrap_or("Unknown DVD Title");
+            let display_title = request.title_name.as_deref().unwrap_or("Unknown DVD Title");
             let mut req_builder =
                 RipSingleTitleRequest::builder(&request.dvd_path, args.title, &absolute_output)
                     .display_title(display_title)
@@ -360,5 +397,179 @@ impl ExecuteRipPlanUseCase {
             last_output_file,
             ripped_episodes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::entities::disc::DvdTitleInfo;
+    use crate::domain::ports::acoustic_supervisor::DriveAcousticProfile;
+    use crate::domain::ports::testing::{
+        FixedDiskSpaceGuard, InMemoryBoxSetRepository, InMemoryFingerprintRepository,
+        InMemoryHistoryRepository, InMemoryJobQueueRepository, InMemoryRosettaRegistry,
+        MockAcousticSupervisor, MockDiscInspector, MockDriveBenchmarkService, MockDriveDetector,
+        MockFileDialogService, MockIsoArchiver, MockMetadataProvider, MockStreamProber,
+        MockThumbnailExtractor, MockTranscoder, MockTrayController, MockTvMetadataProvider,
+        MockVideoAnalyzer, RecordingNotifier, RecordingPostProcessor, TestTempDir,
+    };
+
+    #[allow(clippy::type_complexity)]
+    fn build_mock_container(
+        free_gb: u64,
+    ) -> (
+        Arc<AppContainer>,
+        Arc<MockTranscoder>,
+        Arc<MockIsoArchiver>,
+        Arc<MockAcousticSupervisor>,
+        Arc<RecordingPostProcessor>,
+    ) {
+        let transcoder = Arc::new(MockTranscoder::new());
+        let iso = Arc::new(MockIsoArchiver::new());
+        let acoustic = Arc::new(MockAcousticSupervisor::new());
+        let post = Arc::new(RecordingPostProcessor::new());
+        let container = Arc::new(
+            AppContainer::builder("ffmpeg")
+                .with_transcoder(transcoder.clone())
+                .with_metadata_provider(Arc::new(MockMetadataProvider::new()))
+                .with_tv_metadata_provider(Arc::new(MockTvMetadataProvider::default()))
+                .with_fingerprint_repo(Arc::new(InMemoryFingerprintRepository::new()))
+                .with_drive_detector(Arc::new(MockDriveDetector::default()))
+                .with_disc_inspector(Arc::new(MockDiscInspector::default()))
+                .with_tray_controller(Arc::new(MockTrayController::new()))
+                .with_acoustic_supervisor(acoustic.clone())
+                .with_drive_benchmark(Arc::new(MockDriveBenchmarkService::new()))
+                .with_thumbnail_extractor(Arc::new(MockThumbnailExtractor::new()))
+                .with_stream_prober(Arc::new(MockStreamProber::new().with_titles(vec![
+                    DvdTitleInfo {
+                        title_num: 1,
+                        duration_secs: 2600.0,
+                    },
+                    DvdTitleInfo {
+                        title_num: 2,
+                        duration_secs: 2650.0,
+                    },
+                ])))
+                .with_video_analyzer(Arc::new(MockVideoAnalyzer::new()))
+                .with_iso_archiver(iso.clone())
+                .with_notifier(Arc::new(RecordingNotifier::new()))
+                .with_post_processor(post.clone())
+                .with_history_repo(Arc::new(InMemoryHistoryRepository::new()))
+                .with_job_queue_repo(Arc::new(InMemoryJobQueueRepository::new()))
+                .with_boxset_repo(Arc::new(InMemoryBoxSetRepository::new()))
+                .with_disk_guard(Arc::new(FixedDiskSpaceGuard::new(free_gb)))
+                .with_dialog_service(Arc::new(MockFileDialogService::new()))
+                .with_rosetta_registry(Arc::new(InMemoryRosettaRegistry::new()))
+                .build(),
+        );
+        (container, transcoder, iso, acoustic, post)
+    }
+
+    #[test]
+    fn test_execute_rip_plan_movie_with_acoustic_and_post_processor() {
+        let tmp = TestTempDir::new("rip_plan_movie");
+        let (container, transcoder, _, acoustic, post) = build_mock_container(100);
+        let uc = container.execute_rip_plan_use_case();
+
+        let mut args = Args::default();
+        args.out_dir = tmp.path().to_string_lossy().to_string();
+        args.min_free_gb = 10;
+        args.acoustic_profile = "silent".to_string();
+
+        let req = RipPlanRequest {
+            args,
+            dvd_path: PathBuf::from("D:\\"),
+            title_name: Some("Blade Runner".to_string()),
+            title_year: Some(1982),
+            volume_label: Some("BLADE_RUNNER".to_string()),
+            expected_runtime_secs: Some(7020.0),
+            poster_bytes: None,
+            detected_episodes: vec![],
+            tv_batch_extension_override: None,
+            run_post_processor: true,
+            run_ocr_sidecar: false,
+        };
+
+        let outcome = uc.execute(&req, None, None).unwrap();
+        assert!(outcome.last_output_file.is_some());
+        assert_eq!(transcoder.calls().len(), 1);
+        assert_eq!(
+            acoustic.applied_profiles(),
+            vec![(PathBuf::from("D:\\"), DriveAcousticProfile::Silent)]
+        );
+        assert_eq!(post.recorded_titles(), vec!["Blade Runner".to_string()]);
+    }
+
+    #[test]
+    fn test_execute_rip_plan_iso_and_tv_batch_and_disk_guard_error() {
+        let tmp = TestTempDir::new("rip_plan_modes");
+        let (container, transcoder, iso, _, _) = build_mock_container(100);
+        let uc = container.execute_rip_plan_use_case();
+
+        // 1. ISO mode
+        let mut iso_args = Args::default();
+        iso_args.out_dir = tmp.path().to_string_lossy().to_string();
+        iso_args.iso = true;
+        iso_args.min_free_gb = 5;
+        let iso_req = RipPlanRequest {
+            args: iso_args,
+            dvd_path: PathBuf::from("D:\\"),
+            title_name: Some("Archival Disc".to_string()),
+            title_year: Some(2000),
+            volume_label: Some("ARCHIVAL".to_string()),
+            expected_runtime_secs: None,
+            poster_bytes: None,
+            detected_episodes: vec![],
+            tv_batch_extension_override: None,
+            run_post_processor: false,
+            run_ocr_sidecar: false,
+        };
+        let iso_out = uc.execute(&iso_req, None, None).unwrap();
+        assert!(iso_out.last_output_file.is_some());
+        assert_eq!(iso.calls().len(), 1);
+
+        // 2. TV batch mode
+        let mut tv_args = Args::default();
+        tv_args.out_dir = tmp.path().to_string_lossy().to_string();
+        tv_args.tv = true;
+        tv_args.all_episodes = true;
+        tv_args.min_free_gb = 5;
+        let tv_req = RipPlanRequest {
+            args: tv_args,
+            dvd_path: PathBuf::from("D:\\"),
+            title_name: Some("Lost".to_string()),
+            title_year: None,
+            volume_label: None,
+            expected_runtime_secs: None,
+            poster_bytes: None,
+            detected_episodes: vec![],
+            tv_batch_extension_override: None,
+            run_post_processor: false,
+            run_ocr_sidecar: false,
+        };
+        let tv_out = uc.execute(&tv_req, None, None).unwrap();
+        assert_eq!(tv_out.ripped_episodes, 2);
+        assert_eq!(transcoder.calls().len(), 2);
+
+        // 3. Disk space guard rejection
+        let (low_container, _, _, _, _) = build_mock_container(1);
+        let low_uc = low_container.execute_rip_plan_use_case();
+        let mut low_args = Args::default();
+        low_args.out_dir = tmp.path().to_string_lossy().to_string();
+        low_args.min_free_gb = 50;
+        let low_req = RipPlanRequest {
+            args: low_args,
+            dvd_path: PathBuf::from("D:\\"),
+            title_name: Some("Too Big".to_string()),
+            title_year: None,
+            volume_label: None,
+            expected_runtime_secs: None,
+            poster_bytes: None,
+            detected_episodes: vec![],
+            tv_batch_extension_override: None,
+            run_post_processor: false,
+            run_ocr_sidecar: false,
+        };
+        assert!(low_uc.execute(&low_req, None, None).is_err());
     }
 }

@@ -4,9 +4,21 @@ use eframe::egui;
 
 /// Canonical `(value, compact_label, detailed_label)` definitions for quality profiles.
 pub const PROFILE_OPTIONS: &[(&str, &str, &str)] = &[
-    ("standard", "Standard", "Standard (Recommended - balanced MP4)"),
-    ("archival", "Archival Lossless MKV", "Archival Lossless (Remuxed MKV)"),
-    ("plex", "Plex Direct Play", "Plex Direct Play (Universal compatibility)"),
+    (
+        "standard",
+        "Standard",
+        "Standard (Recommended - balanced MP4)",
+    ),
+    (
+        "archival",
+        "Archival Lossless MKV",
+        "Archival Lossless (Remuxed MKV)",
+    ),
+    (
+        "plex",
+        "Plex Direct Play",
+        "Plex Direct Play (Universal compatibility)",
+    ),
     ("mobile", "Mobile 720p", "Mobile 720p (Compact file size)"),
 ];
 

@@ -1,29 +1,119 @@
 use crate::domain::ports::optical_drive::TrayController;
 use crate::domain::ports::post_processor::{PostProcessContext, PostProcessor};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use std::sync::Arc;
 
+/// Controls how [`PostProcessingPipeline`] handles errors returned by individual stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PipelineErrorPolicy {
+    /// Logs stage errors to stderr and continues executing remaining stages, returning `Ok(())`.
+    #[default]
+    BestEffortLog,
+    /// Executes all stages, collects every stage error, and returns a combined `Err` if any failed.
+    CollectErrors,
+    /// Stops immediately on the first stage error and returns it to the caller.
+    FailFast,
+}
+
 /// Open/Closed Principle (OCP/SOLID): Composite post-processing pipeline executing registered processors.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::PathBuf;
+/// use std::sync::{
+///     Arc,
+///     atomic::{AtomicUsize, Ordering},
+/// };
+/// use anyhow::{Result, anyhow};
+/// use dvd_ripper::domain::ports::post_processor::{PostProcessContext, PostProcessor};
+/// use dvd_ripper::infrastructure::post_processors::{
+///     PipelineErrorPolicy, PostProcessingPipeline,
+/// };
+///
+/// struct FailingStage;
+/// impl PostProcessor for FailingStage {
+///     fn process(&self, _ctx: &PostProcessContext) -> Result<()> {
+///         Err(anyhow!("stage failure"))
+///     }
+/// }
+///
+/// struct CountingStage(Arc<AtomicUsize>);
+/// impl PostProcessor for CountingStage {
+///     fn process(&self, _ctx: &PostProcessContext) -> Result<()> {
+///         self.0.fetch_add(1, Ordering::SeqCst);
+///         Ok(())
+///     }
+/// }
+///
+/// let ran = Arc::new(AtomicUsize::new(0));
+/// let pipeline = PostProcessingPipeline::new(vec![
+///     Box::new(FailingStage),
+///     Box::new(CountingStage(Arc::clone(&ran))),
+/// ])
+/// .with_error_policy(PipelineErrorPolicy::FailFast);
+///
+/// let ctx = PostProcessContext::new(Some(PathBuf::from("movie.mp4")), "Example", "D:\\");
+/// assert!(pipeline.process(&ctx).is_err());
+/// assert_eq!(ran.load(Ordering::SeqCst), 0);
+/// ```
 pub struct PostProcessingPipeline {
     processors: Vec<Box<dyn PostProcessor>>,
+    error_policy: PipelineErrorPolicy,
 }
 
 impl PostProcessingPipeline {
+    /// Creates a pipeline with the given processors and the default [`PipelineErrorPolicy::BestEffortLog`] policy.
+    #[must_use]
     pub fn new(processors: Vec<Box<dyn PostProcessor>>) -> Self {
-        Self { processors }
-    }
-
-    pub fn empty() -> Self {
         Self {
-            processors: Vec::new(),
+            processors,
+            error_policy: PipelineErrorPolicy::BestEffortLog,
         }
     }
 
+    /// Creates an empty pipeline with no registered post-processors.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            processors: Vec::new(),
+            error_policy: PipelineErrorPolicy::BestEffortLog,
+        }
+    }
+
+    /// Configures the [`PipelineErrorPolicy`] governing error propagation across stages.
+    #[must_use]
+    pub fn with_error_policy(mut self, policy: PipelineErrorPolicy) -> Self {
+        self.error_policy = policy;
+        self
+    }
+
+    /// Returns the active [`PipelineErrorPolicy`].
+    #[must_use]
+    pub fn error_policy(&self) -> PipelineErrorPolicy {
+        self.error_policy
+    }
+
+    /// Appends a [`PostProcessor`] to the end of the pipeline.
     pub fn add_processor(&mut self, processor: Box<dyn PostProcessor>) {
         self.processors.push(processor);
     }
 
+    /// Inserts a [`PostProcessor`] before stage index `index` (clamped to [`stage_count`](Self::stage_count)).
+    pub fn insert_before(&mut self, index: usize, processor: Box<dyn PostProcessor>) {
+        let clamped = index.min(self.processors.len());
+        self.processors.insert(clamped, processor);
+    }
+
+    /// Returns the number of registered post-processing stages.
+    #[must_use]
+    pub fn stage_count(&self) -> usize {
+        self.processors.len()
+    }
+
     /// Builds the standard production post-processing pipeline.
+    #[must_use]
     pub fn build_production(tray_controller: Option<Arc<dyn TrayController>>) -> Self {
         let processors: Vec<Box<dyn PostProcessor>> = vec![
             Box::new(super::artwork::ArtworkPostProcessor),
@@ -43,10 +133,28 @@ impl PostProcessingPipeline {
 
 impl PostProcessor for PostProcessingPipeline {
     fn process(&self, ctx: &PostProcessContext) -> Result<()> {
-        for processor in &self.processors {
+        let mut collected: Vec<String> = Vec::new();
+        for (idx, processor) in self.processors.iter().enumerate() {
             if let Err(e) = processor.process(ctx) {
-                eprintln!("Warning: Post-processor execution error: {}", e);
+                match self.error_policy {
+                    PipelineErrorPolicy::BestEffortLog => {
+                        eprintln!("Warning: Post-processor #{} execution error: {}", idx, e);
+                    }
+                    PipelineErrorPolicy::CollectErrors => {
+                        collected.push(format!("stage #{}: {}", idx, e));
+                    }
+                    PipelineErrorPolicy::FailFast => {
+                        return Err(e);
+                    }
+                }
             }
+        }
+        if !collected.is_empty() {
+            return Err(anyhow!(
+                "Post-processing pipeline encountered {} error(s): {}",
+                collected.len(),
+                collected.join("; ")
+            ));
         }
         Ok(())
     }

@@ -290,16 +290,25 @@ impl Transcoder for MakeMkvTranscoder {
         let out_dir = job.output_path.parent().unwrap_or(Path::new("."));
         ensure_parent_dir(job.output_path)?;
 
-        // Snapshot existing .mkv files in out_dir before running MakeMKV
-        let existing_mkvs: std::collections::HashSet<std::path::PathBuf> =
-            std::fs::read_dir(out_dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && has_extension_ci(p, "mkv"))
-                .collect();
+        // Isolate MakeMKV writes in a unique per-job staging directory so concurrent rips
+        // targeting the same destination folder can never steal or overwrite each other's MKV files.
+        struct StagingDirGuard(std::path::PathBuf);
+        impl Drop for StagingDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let stage_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging_dir = out_dir.join(format!(
+            ".makemkv_stage_{}_{}",
+            std::process::id(),
+            stage_nanos
+        ));
+        std::fs::create_dir_all(&staging_dir)?;
+        let _staging_guard = StagingDirGuard(staging_dir.clone());
 
         // makemkvcon mkv disc:<id> or dev:<dev> or file:<path> <title_index> <dest_dir>
         let mut cmd = Command::new(&self.makemkv_path);
@@ -310,8 +319,6 @@ impl Transcoder for MakeMkvTranscoder {
             .arg("--progress=-stdout")
             .arg("mkv");
 
-        let rip_start_time = std::time::SystemTime::now();
-
         cmd.arg(Self::format_source_arg(job.source_dvd));
 
         // Title index in makemkv is 0-based for specific title or "all"
@@ -321,7 +328,7 @@ impl Transcoder for MakeMkvTranscoder {
             "all".to_string()
         };
         cmd.arg(title_arg);
-        cmd.arg(out_dir);
+        cmd.arg(&staging_dir);
 
         if let Some(obs) = observer {
             obs.on_log(&format!(
@@ -388,89 +395,50 @@ impl Transcoder for MakeMkvTranscoder {
             },
         )?;
 
-        // MakeMKV outputs title00.mkv, title_t00.mkv, or <DISCLABEL>_t00.mkv into out_dir.
-        // Identify newly created .mkv and rename to match job.output_path if specified.
+        // Locate the MKV produced inside our isolated staging directory and move it to `dest`.
         let dest = if has_extension_ci(job.output_path, "mkv") {
             job.output_path.to_path_buf()
         } else {
             job.output_path.with_extension("mkv")
         };
 
-        if let Ok(entries) = std::fs::read_dir(out_dir) {
-            let mut candidates: Vec<std::path::PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && has_extension_ci(p, "mkv")
-                        && p != &dest
-                        && p != job.output_path
-                        && (!existing_mkvs.contains(p)
-                            || p.metadata()
-                                .and_then(|m| m.modified())
-                                .map(|t| t >= rip_start_time)
-                                .unwrap_or(false))
-                })
-                .collect();
+        let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(&staging_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && has_extension_ci(p, "mkv"))
+            .collect();
+        candidates.sort_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(0));
 
-            // Sort candidates by modification time descending to pick the freshest file
-            candidates.sort_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+        let target = candidates.pop().ok_or_else(|| {
+            anyhow::anyhow!(
+                "MakeMKV exited successfully but produced no .mkv file in staging directory '{}'",
+                staging_dir.display()
+            )
+        })?;
 
-            let chosen = candidates.pop().or_else(|| {
-                // Secondary fallback scan by typical MakeMKV title prefixes
-                if let Ok(fallback_entries) = std::fs::read_dir(out_dir) {
-                    for entry in fallback_entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file()
-                            && has_extension_ci(&path, "mkv")
-                            && path != dest
-                            && path != job.output_path
-                            && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
-                            && (file_name.starts_with("title")
-                                || file_name.starts_with("t0")
-                                || file_name.contains("_t"))
-                        {
-                            return Some(path);
-                        }
-                    }
-                }
-                None
-            });
+        if dest.exists() {
+            let _ = std::fs::remove_file(&dest);
+        }
+        if job.output_path.exists() && job.output_path != dest {
+            let _ = std::fs::remove_file(job.output_path);
+        }
 
-            if let Some(target) = chosen {
-                // Remove pre-existing dest if present to avoid Windows ERROR_ALREADY_EXISTS
-                if dest.exists() {
-                    let _ = std::fs::remove_file(&dest);
-                }
-                // Clean up any stale partial mp4 / temporary file from previous failed attempts
-                if job.output_path.exists() && job.output_path != dest {
-                    let _ = std::fs::remove_file(job.output_path);
-                }
-
-                if let Err(e) = std::fs::rename(&target, &dest) {
-                    // Fallback to copy + remove for cross-filesystem moves
-                    if let Err(copy_err) =
-                        std::fs::copy(&target, &dest).and_then(|_| std::fs::remove_file(&target))
-                    {
-                        if let Some(obs) = observer {
-                            obs.on_log(&format!(
-                                "[MakeMKV] Warning: could not move '{}' to '{}': {} / {}",
-                                target.display(),
-                                dest.display(),
-                                e,
-                                copy_err
-                            ));
-                        }
-                    } else if let Some(obs) = observer {
-                        obs.on_log(&format!("[MakeMKV] Output saved as '{}'", dest.display()));
-                    }
-                } else if let Some(obs) = observer {
-                    obs.on_log(&format!("[MakeMKV] Output saved as '{}'", dest.display()));
-                }
-            }
+        if let Err(rename_err) = std::fs::rename(&target, &dest) {
+            std::fs::copy(&target, &dest)
+                .and_then(|_| std::fs::remove_file(&target))
+                .map_err(|copy_err| {
+                    anyhow::anyhow!(
+                        "Failed to move MakeMKV output '{}' to '{}': rename={} / copy={}",
+                        target.display(),
+                        dest.display(),
+                        rename_err,
+                        copy_err
+                    )
+                })?;
         }
 
         if let Some(obs) = observer {
+            obs.on_log(&format!("[MakeMKV] Output saved as '{}'", dest.display()));
             obs.on_progress(100.0, "N/A", "Done");
         }
 

@@ -29,9 +29,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Result of a perceptual video quality sample probe (`SSIM` / `PSNR`) for automatic CRF selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QualityProbeResult {
+    /// Constant Rate Factor (CRF) value evaluated during the sample encode.
     pub tested_crf: u8,
+    /// Mean Structural Similarity Index (`0.0..=1.0`) measured against the source clip.
     pub mean_ssim: f64,
+    /// Optional Peak Signal-to-Noise Ratio in decibels (`dB`), when reported by FFmpeg.
     pub psnr_db: Option<f64>,
+    /// Encoded sample file size in bytes.
     pub sample_size_bytes: u64,
 }
 
@@ -422,7 +426,15 @@ pub fn detect_crop_dimensions(
             .arg(title_num.max(1).to_string())
             .arg("-i")
             .arg(dvd_path)
-            .args(["-vframes", "15", "-vf", "cropdetect=24:16:0", "-f", "null", "-"])
+            .args([
+                "-vframes",
+                "15",
+                "-vf",
+                "cropdetect=24:16:0",
+                "-f",
+                "null",
+                "-",
+            ])
             .output()
         {
             combined_stderr.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -490,18 +502,14 @@ pub fn predict_optimal_crf(
         let encode_ok = encode_cmd
             .stdin(Stdio::null())
             .args([
-                "-nostdin",
-                "-y",
-                "-ss",
-                "00:05:00",
-                "-f",
-                "dvdvideo",
-                "-title",
+                "-nostdin", "-y", "-ss", "00:05:00", "-f", "dvdvideo", "-title",
             ])
             .arg(title_num.max(1).to_string())
             .arg("-i")
             .arg(dvd_path)
-            .args(["-t", "3", "-an", "-sn", "-c:v", encoder, "-preset", "veryfast", "-crf"])
+            .args([
+                "-t", "3", "-an", "-sn", "-c:v", encoder, "-preset", "veryfast", "-crf",
+            ])
             .arg(mid.to_string())
             .arg(sample_file)
             .status()
@@ -536,7 +544,15 @@ pub fn predict_optimal_crf(
             .arg(title_num.max(1).to_string())
             .arg("-i")
             .arg(dvd_path)
-            .args(["-t", "3", "-lavfi", "ssim;[0:v][1:v]psnr", "-f", "null", "-"])
+            .args([
+                "-t",
+                "3",
+                "-lavfi",
+                "ssim;[0:v][1:v]psnr",
+                "-f",
+                "null",
+                "-",
+            ])
             .output();
 
         if let Ok(out) = ssim_out {
@@ -600,8 +616,13 @@ pub fn generate_title_thumbnail(
     output_thumb: &Path,
 ) -> Result<PathBuf> {
     ensure_parent_dir(output_thumb)?;
-    let mut cmd =
-        build_thumbnail_command(ffmpeg_path, dvd_path, title_num, timestamp_secs, output_thumb);
+    let mut cmd = build_thumbnail_command(
+        ffmpeg_path,
+        dvd_path,
+        title_num,
+        timestamp_secs,
+        output_thumb,
+    );
     let status = cmd
         .status()
         .context("Failed to spawn FFmpeg thumbnail snapshot command")?;
@@ -626,7 +647,9 @@ pub fn build_preview_clip_command(
     let mut cmd = Command::new(&args.ffmpeg);
     configure_silent_command(&mut cmd);
     let seek_str = format_duration_hhmmss(start_offset_secs.max(30.0));
-    cmd.args(["-nostdin", "-y", "-ss", &seek_str, "-f", "dvdvideo", "-trim", "0"]);
+    cmd.args([
+        "-nostdin", "-y", "-ss", &seek_str, "-f", "dvdvideo", "-trim", "0",
+    ]);
     if title_num > 0 {
         cmd.args(["-title", &title_num.to_string()]);
     }
@@ -635,9 +658,14 @@ pub fn build_preview_clip_command(
     {
         cmd.args(["-angle", &angle.to_string()]);
     }
-    cmd.arg("-i")
-        .arg(dvd_path)
-        .args(["-t", &duration_secs.max(5).to_string(), "-map", "0:v:0?", "-map", "0:a:0?"]);
+    cmd.arg("-i").arg(dvd_path).args([
+        "-t",
+        &duration_secs.max(5).to_string(),
+        "-map",
+        "0:v:0?",
+        "-map",
+        "0:a:0?",
+    ]);
 
     let profile = args.profile.to_lowercase();
     let detected_crop = if args.auto_crop {
@@ -710,7 +738,8 @@ mod tests {
         assert_eq!(details.subtitle_streams[0].language, "spa");
         assert!(details.subtitle_streams[0].forced);
 
-        let crop_out = "[Parsed_cropdetect] x1:0 crop=720:360:0:60\n[Parsed_cropdetect] crop=720:360:0:60\n";
+        let crop_out =
+            "[Parsed_cropdetect] x1:0 crop=720:360:0:60\n[Parsed_cropdetect] crop=720:360:0:60\n";
         assert_eq!(
             parse_cropdetect_output(crop_out).as_deref(),
             Some("crop=720:360:0:60")

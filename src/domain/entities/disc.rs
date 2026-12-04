@@ -1,14 +1,27 @@
+//! Optical disc, drive status, stream topology, and source path domain entities.
+
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Classification of the physical or mounted optical media format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum OpticalDiscFormat {
+    /// Standard DVD-Video disc containing a `VIDEO_TS` structure.
     DvdVideo,
+    /// Blu-ray Disc containing a `BDMV` structure.
     BluRay,
+    /// Compact Disc Digital Audio (`CDDA`) disc.
     AudioCd,
+    /// Unrecognized, empty, or generic data disc.
     #[default]
     Unknown,
+}
+
+impl std::fmt::Display for OpticalDiscFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.display_name())
+    }
 }
 
 impl OpticalDiscFormat {
@@ -51,25 +64,35 @@ impl OpticalDiscFormat {
 /// Basic probed duration and title index for a DVD title track.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DvdTitleInfo {
+    /// 1-based DVD title number on the disc.
     pub title_num: u32,
+    /// Probed duration of the title in seconds.
     pub duration_secs: f64,
 }
 
 /// Probed TV episode title candidate on disc.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TvEpisodeInfo {
+    /// 1-based DVD title number corresponding to this episode.
     pub title_num: u32,
+    /// Sequential episode number assigned within the season.
     pub episode_num: u32,
+    /// Probed runtime of the episode in seconds.
     pub duration_secs: f64,
+    /// Formatted display or output filename label for the episode.
     pub formatted_name: String,
 }
 
 /// Chapter marker metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Chapter {
+    /// 1-based chapter index within the title.
     pub index: u32,
+    /// Chapter start timestamp in seconds.
     pub start_secs: f64,
+    /// Chapter end timestamp in seconds.
     pub end_secs: f64,
+    /// Display title for the chapter marker.
     pub title: String,
 }
 
@@ -83,11 +106,17 @@ impl Chapter {
 /// Detailed audio track metadata probed from IFO or FFmpeg stream analysis.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct AudioStreamInfo {
+    /// 0-based audio stream index within the title.
     pub stream_index: u32,
+    /// Audio codec identifier (for example, `"ac3"`, `"dts"`, or `"aac"`).
     pub codec: String,
+    /// ISO-639 language code for the audio track (for example, `"eng"`).
     pub language: String,
+    /// Number of discrete audio channels.
     pub channels: u32,
+    /// Human-readable channel layout label (for example, `"5.1"` or `"stereo"`).
     pub channel_layout: String,
+    /// Optional descriptive track title (such as commentary or descriptive audio).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
@@ -142,9 +171,13 @@ impl AudioStreamInfo {
 /// Detailed subtitle stream metadata probed from IFO or FFmpeg stream analysis.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct SubtitleStreamInfo {
+    /// 0-based subtitle stream index within the title.
     pub stream_index: u32,
+    /// ISO-639 language code for the subtitle track.
     pub language: String,
+    /// Subtitle stream format or codec name (for example, `"dvdsub"` or `"pgs"`).
     pub format: String,
+    /// Whether the subtitle stream contains only forced subtitles.
     pub forced: bool,
 }
 
@@ -166,16 +199,25 @@ impl SubtitleStreamInfo {
 /// Deep stream, chapter, and video signal topology for a single optical disc title.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct TitleStreamDetails {
+    /// 1-based title number on the optical disc.
     pub title_num: u32,
+    /// Total duration of the title in seconds.
     pub duration_secs: f64,
+    /// Ordered list of chapter markers probed for this title.
     pub chapters: Vec<Chapter>,
+    /// Available audio tracks probed for this title.
     pub audio_streams: Vec<AudioStreamInfo>,
+    /// Available subtitle tracks probed for this title.
     pub subtitle_streams: Vec<SubtitleStreamInfo>,
+    /// Number of camera angles available on this title.
     pub angles: u8,
+    /// Optional video frame dimensions as `(width, height)` in pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<(u32, u32)>,
+    /// Optional display aspect ratio string (for example, `"16:9"` or `"4:3"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
+    /// Optional nominal video frame rate string (for example, `"29.97"` or `"25"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_rate: Option<String>,
 }
@@ -183,20 +225,30 @@ pub struct TitleStreamDetails {
 /// Comprehensive copy protection diagnostic report.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct DiscCopyProtectionReport {
+    /// Whether CSS encryption or structural copy-protection indicators were detected.
     pub has_css_indicators: bool,
+    /// Number of `.VOB` video object files discovered on the disc.
     pub vob_count: usize,
+    /// Number of `.IFO` navigation files discovered on the disc.
     pub ifo_count: usize,
+    /// Total byte size of inspected `VIDEO_TS` files.
     pub total_bytes: u64,
+    /// Human-readable diagnostic notes collected during copy-protection inspection.
     pub diagnostic_notes: Vec<String>,
 }
 
 /// Full disc inspection entity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiscInfo {
+    /// System path to the optical device, mount point, directory, or disc image.
     pub device_path: PathBuf,
+    /// Optional disc volume label reported by the filesystem.
     pub volume_label: Option<String>,
+    /// Deterministic structural fingerprint hash identifying the disc.
     pub fingerprint: String,
+    /// All DVD title tracks discovered on the disc.
     pub titles: Vec<DvdTitleInfo>,
+    /// Copy protection diagnostic report for the disc.
     pub protection: DiscCopyProtectionReport,
 }
 
@@ -213,19 +265,30 @@ pub struct DiscInfo {
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DriveStatusInfo {
+    /// Optical drive path or identifier (for example, `"D:\\"` or `"/dev/sr0"`).
     pub drive: String,
+    /// Volume label of the currently inserted disc, if any.
     pub disc: String,
+    /// Human-readable status string (for example, `"Idle"` or `"Ripping"`).
     pub status: String,
+    /// Currently selected movie or series title associated with this drive.
     pub current_title: String,
+    /// Current ripping or transcoding progress percentage in `0.0..=100.0`.
     pub progress: f64,
+    /// Formatted instantaneous encoding frame rate string.
     pub fps: String,
+    /// Formatted realtime encoding speed multiplier string (for example, `"2.4x"`).
     pub speed: String,
+    /// Whether metadata for the inserted disc has been confirmed by the user.
     pub has_selected_movie: bool,
+    /// Whether the selected metadata represents a television series.
     pub is_series: bool,
+    /// Optional release year of the selected title.
     pub year: Option<u32>,
 }
 
 impl DriveStatusInfo {
+    /// Creates a new idle [`DriveStatusInfo`] entry for the specified drive identifier.
     pub fn new(drive: &str) -> Self {
         Self {
             drive: drive.to_string(),
@@ -320,9 +383,13 @@ impl DriveStatusInfo {
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscOptions {
+    /// Minimum free disk space in gigabytes required before starting a rip.
     pub min_free_gb: u64,
+    /// Whether to skip automatically ejecting the optical tray after ripping completes.
     pub no_eject: bool,
+    /// Optional delay in seconds before automatically closing an ejected drive tray.
     pub eject_autoclose: Option<u64>,
+    /// Whether to spin down the optical drive motor after ripping completes.
     pub spindown: bool,
 }
 
@@ -340,17 +407,25 @@ impl Default for DiscOptions {
 /// Optical drive throughput diagnostic benchmark measuring read speed (MB/s) and demuxer FPS.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DriveBenchmarkReport {
+    /// Optical drive path that was benchmarked.
     pub drive_path: String,
+    /// Elapsed benchmark duration in seconds.
     pub test_duration_secs: u64,
+    /// Total number of bytes read from the disc during the benchmark.
     pub read_bytes: u64,
+    /// Measured sequential read throughput in megabytes per second.
     pub read_speed_mbps: f64,
+    /// Measured demuxing throughput in megabytes per second.
     pub demux_speed_mbps: f64,
+    /// Formatted demuxer frame rate measured during the benchmark.
     pub fps: String,
+    /// Human-readable summary rating of drive performance.
     pub rating_summary: String,
 }
 
 /// Type-safe DVD optical source abstraction supporting physical devices, drive letters, directories, and ISO files.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum DvdSource {
     /// Optical device path (e.g. `/dev/sr0`, `\\.\D:`).
     Device(PathBuf),
@@ -364,14 +439,27 @@ pub enum DvdSource {
 
 impl DvdSource {
     /// Parses an optical source string into a strongly-typed [`DvdSource`].
+    #[must_use]
     pub fn parse(input: &str) -> Self {
         let trimmed = input.trim();
         let path = std::path::Path::new(trimmed);
-        if trimmed.ends_with(".iso") || trimmed.ends_with(".ISO") {
+        let is_disc_image = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("img"));
+
+        let bytes = trimmed.as_bytes();
+        let is_drive_spec =
+            (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+                || (bytes.len() == 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && (bytes[2] == b'\\' || bytes[2] == b'/'))
+                || (cfg!(windows) && bytes.len() == 1 && bytes[0].is_ascii_alphabetic());
+
+        if is_disc_image {
             Self::IsoImage(path.to_path_buf())
-        } else if (trimmed.len() <= 3 && trimmed.contains(':'))
-            || (trimmed.len() == 1 && trimmed.chars().next().unwrap_or(' ').is_ascii_alphabetic())
-        {
+        } else if is_drive_spec {
             let ch = trimmed.chars().next().unwrap_or('D').to_ascii_uppercase();
             Self::DriveLetter(ch)
         } else if trimmed.starts_with("/dev/") || trimmed.starts_with(r"\\.\") {
@@ -382,6 +470,7 @@ impl DvdSource {
     }
 
     /// Normalizes the source to a standard system path for playback or ripping engines.
+    #[must_use]
     pub fn to_normalized_path(&self) -> PathBuf {
         match self {
             Self::DriveLetter(c) => {
@@ -391,11 +480,24 @@ impl DvdSource {
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
-                    PathBuf::from(format!("/media/{}:", c.to_ascii_uppercase()))
+                    PathBuf::from(format!("/media/{}", c.to_ascii_uppercase()))
                 }
             }
             Self::Device(p) | Self::Directory(p) | Self::IsoImage(p) => p.clone(),
         }
+    }
+}
+
+impl std::fmt::Display for DvdSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.to_normalized_path().display())
+    }
+}
+
+impl std::str::FromStr for DvdSource {
+    type Err = std::convert::Infallible;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::parse(s))
     }
 }
 

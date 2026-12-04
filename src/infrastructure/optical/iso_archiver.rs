@@ -128,9 +128,13 @@ pub fn copy_sectors_with_progress<R: Read, W: Write, F: FnMut(f64, f64, u64)>(
 /// Persistent sector recovery telemetry and bad-sector map (`ddrescue`-style).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RescueMap {
+    /// Total byte length of the optical source volume being imaged.
     pub total_bytes: u64,
+    /// Cumulative number of bytes successfully read from the disc.
     pub recovered_bytes: u64,
+    /// Unreadable sector spans stored as `(start_sector_lba, sector_count)` pairs.
     pub bad_sector_ranges: Vec<(u64, u64)>,
+    /// Total number of sector read retries attempted during recovery.
     pub retries_performed: u32,
 }
 
@@ -161,6 +165,10 @@ impl RescueMap {
 }
 
 /// `ddrescue`-style 2-pass optical sector recovery engine.
+///
+/// Pass 1 reads sequentially in large multi-sector chunks (256 KiB) without unnecessary seeks,
+/// automatically stepping down to single 2048-byte sector reads only when an I/O error occurs.
+/// Pass 2 retries each bad sector up to `max_retries` times and patches salvaged sectors in-place.
 pub fn rescue_sectors_with_progress<R: Read + Seek, W: Write + Seek, F: FnMut(f64, f64, u64)>(
     mut reader: R,
     mut writer: W,
@@ -169,6 +177,10 @@ pub fn rescue_sectors_with_progress<R: Read + Seek, W: Write + Seek, F: FnMut(f6
     cancel_flag: Option<&Arc<AtomicBool>>,
     mut progress_cb: F,
 ) -> Result<RescueMap> {
+    const CHUNK_SECTORS: usize = 128; // 256 KiB sequential reads
+    const CHUNK_BYTES: usize = OPTICAL_SECTOR_SIZE * CHUNK_SECTORS;
+
+    let mut chunk_buf = vec![0u8; CHUNK_BYTES];
     let mut sector_buf = [0u8; OPTICAL_SECTOR_SIZE];
     let zero_sector = [0u8; OPTICAL_SECTOR_SIZE];
     let mut current_offset = 0u64;
@@ -176,29 +188,62 @@ pub fn rescue_sectors_with_progress<R: Read + Seek, W: Write + Seek, F: FnMut(f6
     let mut bad_sectors: Vec<u64> = Vec::new();
     let mut tracker = SectorProgressTracker::new(total_bytes_hint);
 
+    // Ensure reader starts at offset 0 once; avoid per-sector seeks on the healthy fast path.
+    let _ = reader.seek(SeekFrom::Start(0));
+
     loop {
         check_cancelled(cancel_flag, "ISO rescue process")?;
 
-        if let Some(limit) = total_bytes_hint
-            && current_offset >= limit
-        {
+        let remaining = total_bytes_hint.map(|limit| limit.saturating_sub(current_offset));
+        if remaining == Some(0) {
             break;
         }
-        if reader.seek(SeekFrom::Start(current_offset)).is_err() {
+        let to_read = remaining
+            .map(|r| (r as usize).min(CHUNK_BYTES))
+            .unwrap_or(CHUNK_BYTES);
+        if to_read == 0 {
             break;
         }
 
-        match reader.read(&mut sector_buf) {
+        match reader.read(&mut chunk_buf[..to_read]) {
             Ok(0) => break,
             Ok(n) => {
-                writer.write_all(&sector_buf[..n])?;
+                writer.write_all(&chunk_buf[..n])?;
                 current_offset += n as u64;
                 recovered_bytes += n as u64;
             }
             Err(_) => {
-                bad_sectors.push(current_offset / (OPTICAL_SECTOR_SIZE as u64));
-                writer.write_all(&zero_sector)?;
-                current_offset += OPTICAL_SECTOR_SIZE as u64;
+                // Step down to single-sector recovery across the failing window so one bad
+                // sector does not discard the surrounding healthy sectors.
+                let window_end = match total_bytes_hint {
+                    Some(limit) => (current_offset + to_read as u64).min(limit),
+                    None => current_offset + to_read as u64,
+                };
+                while current_offset < window_end {
+                    check_cancelled(cancel_flag, "ISO rescue process")?;
+                    let step = ((window_end - current_offset) as usize).min(OPTICAL_SECTOR_SIZE);
+                    if reader.seek(SeekFrom::Start(current_offset)).is_err() {
+                        bad_sectors.push(current_offset / (OPTICAL_SECTOR_SIZE as u64));
+                        writer.write_all(&zero_sector[..step])?;
+                        current_offset += step as u64;
+                        continue;
+                    }
+                    match reader.read(&mut sector_buf[..step]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            writer.write_all(&sector_buf[..n])?;
+                            current_offset += n as u64;
+                            recovered_bytes += n as u64;
+                        }
+                        Err(_) => {
+                            bad_sectors.push(current_offset / (OPTICAL_SECTOR_SIZE as u64));
+                            writer.write_all(&zero_sector[..step])?;
+                            current_offset += step as u64;
+                        }
+                    }
+                }
+                // Re-align reader to current_offset for the next fast-path chunk.
+                let _ = reader.seek(SeekFrom::Start(current_offset));
             }
         }
 
@@ -333,7 +378,10 @@ pub fn dump_directory_to_iso(
             .arg(dir_path)
             .status()?;
         if !status.success() {
-            return Err(anyhow!("hdiutil ISO creation failed with status {:?}", status));
+            return Err(anyhow!(
+                "hdiutil ISO creation failed with status {:?}",
+                status
+            ));
         }
     }
 
@@ -471,13 +519,20 @@ pub fn dump_disc_to_iso(
             )?;
 
             if !rescue_map.bad_sector_ranges.is_empty() {
-                let _ = rescue_map.save_mapfile(&mapfile_path);
+                let save_note = match rescue_map.save_mapfile(&mapfile_path) {
+                    Ok(()) => format!("rescue map saved to '{}'", mapfile_path.display()),
+                    Err(e) => format!(
+                        "failed to save rescue map '{}': {}",
+                        mapfile_path.display(),
+                        e
+                    ),
+                };
                 if let Some(tx) = progress_tx {
                     let _ = tx.send(ProgressEvent::Log(format!(
-                        "ddrescue Sector Recovery: {:.2}% clean ({} bad sector ranges zero-filled; rescue map saved to '{}').",
+                        "ddrescue Sector Recovery: {:.2}% clean ({} bad sector ranges zero-filled; {}).",
                         rescue_map.recovery_rate_percent(),
                         rescue_map.bad_sector_ranges.len(),
-                        mapfile_path.display()
+                        save_note
                     )));
                 }
             }
@@ -516,6 +571,7 @@ pub fn dump_disc_to_iso(
 pub struct SystemIsoArchiver;
 
 impl SystemIsoArchiver {
+    /// Creates a new `SystemIsoArchiver` instance.
     pub fn new() -> Self {
         Self
     }

@@ -4,35 +4,91 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 /// Contextual metadata and configuration passed to post-processors upon rip completion.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct PostProcessContext {
+    /// Path to the completed output media file, if one was written.
     pub output_file: Option<PathBuf>,
+    /// Display title of the ripped movie or TV series.
     pub title: String,
+    /// Optional release year of the title.
     pub year: Option<u32>,
+    /// Optional season number for television episodes.
     pub season: Option<u32>,
+    /// Optional episode number for television episodes.
     pub episode: Option<u32>,
+    /// Media category label (for example, `"Movie"` or `"TV Series"`).
     pub media_type: String,
+    /// Optional raw JPEG/PNG poster artwork bytes for sidecar image writing.
     pub poster_bytes: Option<Vec<u8>>,
+    /// Source optical drive or disc path that was ripped.
     pub dvd_path: PathBuf,
+    /// Whether to write Kodi/Jellyfin `.nfo` sidecar metadata files.
     pub nfo_enabled: bool,
+    /// Optional custom comma-separated tags to embed in generated `.nfo` metadata.
     pub nfo_tags: Option<String>,
+    /// Whether to generate a checksum sidecar file for the output media.
     pub checksum_enabled: bool,
+    /// Optional filesystem path to append a structured audit log entry.
     pub audit_log_path: Option<PathBuf>,
+    /// Optional retention threshold in days for automatic cleanup of old temporary artifacts.
     pub auto_cleanup_days: Option<u64>,
+    /// Optional user-configured shell command or script to execute after ripping.
     pub post_script: Option<String>,
+    /// Whether library refresh triggers for external media servers are enabled.
     pub media_servers_enabled: bool,
+    /// Optional Jellyfin server base URL.
     pub jellyfin_url: Option<String>,
+    /// Optional Jellyfin API key used to authenticate library refresh requests.
     pub jellyfin_key: Option<String>,
+    /// Optional Plex Media Server base URL.
     pub plex_url: Option<String>,
+    /// Optional Plex authentication token.
     pub plex_token: Option<String>,
+    /// Optional Emby server base URL.
     pub emby_url: Option<String>,
+    /// Optional Emby API key.
     pub emby_key: Option<String>,
+    /// Whether to skip automatically ejecting the optical tray after post-processing.
     pub no_eject: bool,
+    /// Optional delay in seconds before automatically closing an ejected drive tray.
     pub eject_autoclose_secs: Option<u64>,
+    /// Whether to spin down the optical drive motor after post-processing.
     pub spindown: bool,
 }
 
+impl std::fmt::Debug for PostProcessContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostProcessContext")
+            .field("output_file", &self.output_file)
+            .field("title", &self.title)
+            .field("year", &self.year)
+            .field("season", &self.season)
+            .field("episode", &self.episode)
+            .field("media_type", &self.media_type)
+            .field("dvd_path", &self.dvd_path)
+            .field("nfo_enabled", &self.nfo_enabled)
+            .field("checksum_enabled", &self.checksum_enabled)
+            .field("media_servers_enabled", &self.media_servers_enabled)
+            .field("jellyfin_url", &self.jellyfin_url)
+            .field(
+                "jellyfin_key",
+                &self.jellyfin_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("plex_url", &self.plex_url)
+            .field(
+                "plex_token",
+                &self.plex_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("emby_url", &self.emby_url)
+            .field("emby_key", &self.emby_key.as_ref().map(|_| "[REDACTED]"))
+            .field("no_eject", &self.no_eject)
+            .field("spindown", &self.spindown)
+            .finish()
+    }
+}
+
 impl PostProcessContext {
+    /// Creates a new [`PostProcessContext`] with default movie settings for the given output file, title, and disc path.
     pub fn new(
         output_file: Option<PathBuf>,
         title: impl Into<String>,
@@ -47,6 +103,7 @@ impl PostProcessContext {
         }
     }
 
+    /// Creates a [`PostProcessContext`] pre-populated with release year, media type, and optional poster artwork bytes.
     pub fn new_with_details(
         output_file: Option<PathBuf>,
         title: &str,
@@ -62,11 +119,13 @@ impl PostProcessContext {
         ctx
     }
 
+    /// Sets the optional release year for this post-processing context.
     pub fn with_year(mut self, year: Option<u32>) -> Self {
         self.year = year;
         self
     }
 
+    /// Marks the context as a television episode with the specified season and episode numbers.
     pub fn with_tv_season_episode(mut self, season: u32, episode: u32) -> Self {
         self.season = Some(season);
         self.episode = Some(episode);
@@ -74,27 +133,32 @@ impl PostProcessContext {
         self
     }
 
+    /// Configures `.nfo` sidecar metadata generation and optional custom tags.
     pub fn with_nfo(mut self, enabled: bool, tags: Option<String>) -> Self {
         self.nfo_enabled = enabled;
         self.nfo_tags = tags;
         self
     }
 
+    /// Enables or disables checksum sidecar file generation.
     pub fn with_checksum(mut self, enabled: bool) -> Self {
         self.checksum_enabled = enabled;
         self
     }
 
+    /// Sets the optional audit log file path.
     pub fn with_audit_log(mut self, path: Option<PathBuf>) -> Self {
         self.audit_log_path = path;
         self
     }
 
+    /// Attaches optional raw poster artwork bytes for sidecar artwork output.
     pub fn with_poster_bytes(mut self, poster_bytes: Option<Vec<u8>>) -> Self {
         self.poster_bytes = poster_bytes;
         self
     }
 
+    /// Configures post-rip optical drive eject, spindown, and tray auto-close behavior.
     pub fn with_eject_options(
         mut self,
         no_eject: bool,

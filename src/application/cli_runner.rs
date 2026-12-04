@@ -15,6 +15,7 @@ pub struct CliMetadataResolver<'a> {
 }
 
 impl<'a> CliMetadataResolver<'a> {
+    /// Creates a new [`CliMetadataResolver`] backed by the given [`AppContainer`].
     pub fn new(container: &'a AppContainer) -> Self {
         Self { container }
     }
@@ -81,7 +82,10 @@ impl<'a> CliMetadataResolver<'a> {
                 args,
                 cached_meta,
                 None,
-                &format!("[Fingerprint Auto-Match] Found cached disc ID '{}'", fp_hash),
+                &format!(
+                    "[Fingerprint Auto-Match] Found cached disc ID '{}'",
+                    fp_hash
+                ),
             );
         }
 
@@ -209,6 +213,7 @@ pub struct CliApplicationRunner {
 }
 
 impl CliApplicationRunner {
+    /// Creates a new [`CliApplicationRunner`] backed by the shared [`AppContainer`].
     pub fn new(container: Arc<AppContainer>) -> Self {
         Self { container }
     }
@@ -418,26 +423,67 @@ mod tests {
 
     #[test]
     fn test_cli_runner_iso_execution() {
-        let temp_dvd = std::env::temp_dir().join(format!(
-            "test_cli_dvd_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let temp_out = std::env::temp_dir().join(format!(
-            "test_cli_out_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let video_ts = temp_dvd.join("VIDEO_TS");
-        let _ = std::fs::create_dir_all(&video_ts);
-        let _ = std::fs::create_dir_all(&temp_out);
-        let _ = std::fs::write(video_ts.join("VIDEO_TS.IFO"), b"DUMMY_IFO");
+        use crate::domain::entities::media::{FilmMetadata, SearchCandidate};
+        use crate::domain::ports::testing::{
+            FixedDiskSpaceGuard, InMemoryBoxSetRepository, InMemoryFingerprintRepository,
+            InMemoryHistoryRepository, InMemoryJobQueueRepository, InMemoryRosettaRegistry,
+            MockAcousticSupervisor, MockDiscInspector, MockDriveBenchmarkService,
+            MockDriveDetector, MockFileDialogService, MockIsoArchiver, MockMetadataProvider,
+            MockStreamProber, MockThumbnailExtractor, MockTranscoder, MockTrayController,
+            MockTvMetadataProvider, MockVideoAnalyzer, RecordingNotifier, RecordingPostProcessor,
+            TestTempDir,
+        };
 
-        let container = Arc::new(AppContainer::build_production("ffmpeg"));
+        let tmp = TestTempDir::new("cli_iso");
+        let temp_dvd = tmp.path().join("dvd");
+        let temp_out = tmp.path().join("out");
+        let video_ts = temp_dvd.join("VIDEO_TS");
+        std::fs::create_dir_all(&video_ts).unwrap();
+        std::fs::create_dir_all(&temp_out).unwrap();
+        std::fs::write(video_ts.join("VIDEO_TS.IFO"), b"DUMMY_IFO").unwrap();
+
+        let iso_archiver = Arc::new(MockIsoArchiver::new());
+        let meta = Arc::new(
+            MockMetadataProvider::new()
+                .with_candidates(vec![SearchCandidate {
+                    title: "Aliens".to_string(),
+                    year: Some(1986),
+                    imdb_id: "tt0090605".to_string(),
+                    type_field: "movie".to_string(),
+                    poster_url: None,
+                }])
+                .with_details(FilmMetadata {
+                    title: "Aliens".to_string(),
+                    year: Some(1986),
+                    ..Default::default()
+                }),
+        );
+
+        let container = Arc::new(
+            AppContainer::builder("ffmpeg")
+                .with_transcoder(Arc::new(MockTranscoder::new()))
+                .with_metadata_provider(meta)
+                .with_tv_metadata_provider(Arc::new(MockTvMetadataProvider::default()))
+                .with_fingerprint_repo(Arc::new(InMemoryFingerprintRepository::new()))
+                .with_drive_detector(Arc::new(MockDriveDetector::default()))
+                .with_disc_inspector(Arc::new(MockDiscInspector::with_label("ALIENS")))
+                .with_tray_controller(Arc::new(MockTrayController::new()))
+                .with_acoustic_supervisor(Arc::new(MockAcousticSupervisor::new()))
+                .with_drive_benchmark(Arc::new(MockDriveBenchmarkService::new()))
+                .with_thumbnail_extractor(Arc::new(MockThumbnailExtractor::new()))
+                .with_stream_prober(Arc::new(MockStreamProber::new()))
+                .with_video_analyzer(Arc::new(MockVideoAnalyzer::new()))
+                .with_iso_archiver(iso_archiver.clone())
+                .with_notifier(Arc::new(RecordingNotifier::new()))
+                .with_post_processor(Arc::new(RecordingPostProcessor::new()))
+                .with_history_repo(Arc::new(InMemoryHistoryRepository::new()))
+                .with_job_queue_repo(Arc::new(InMemoryJobQueueRepository::new()))
+                .with_boxset_repo(Arc::new(InMemoryBoxSetRepository::new()))
+                .with_disk_guard(Arc::new(FixedDiskSpaceGuard::new(500)))
+                .with_dialog_service(Arc::new(MockFileDialogService::new()))
+                .with_rosetta_registry(Arc::new(InMemoryRosettaRegistry::new()))
+                .build(),
+        );
         let runner = CliApplicationRunner::new(container);
 
         let mut args = Args::default();
@@ -448,33 +494,72 @@ mod tests {
         args.iso = true;
         args.min_free_gb = 0;
 
-        // Will attempt archival ISO dump on dummy directory and exercise pipeline
-        let _ = runner.run(args);
-
-        let _ = std::fs::remove_dir_all(&temp_dvd);
-        let _ = std::fs::remove_dir_all(&temp_out);
+        runner.run(args).unwrap();
+        assert_eq!(iso_archiver.calls().len(), 1);
     }
 
     #[test]
     fn test_cli_runner_tv_execution() {
-        let temp_dvd = std::env::temp_dir().join(format!(
-            "test_cli_tv_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let temp_out = std::env::temp_dir().join(format!(
-            "test_cli_tv_out_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&temp_dvd);
-        let _ = std::fs::create_dir_all(&temp_out);
+        use crate::domain::entities::media::{FilmMetadata, SearchCandidate};
+        use crate::domain::ports::testing::{
+            FixedDiskSpaceGuard, InMemoryBoxSetRepository, InMemoryFingerprintRepository,
+            InMemoryHistoryRepository, InMemoryJobQueueRepository, InMemoryRosettaRegistry,
+            MockAcousticSupervisor, MockDiscInspector, MockDriveBenchmarkService,
+            MockDriveDetector, MockFileDialogService, MockIsoArchiver, MockMetadataProvider,
+            MockStreamProber, MockThumbnailExtractor, MockTranscoder, MockTrayController,
+            MockTvMetadataProvider, MockVideoAnalyzer, RecordingNotifier, RecordingPostProcessor,
+            TestTempDir,
+        };
 
-        let container = Arc::new(AppContainer::build_production("ffmpeg"));
+        let tmp = TestTempDir::new("cli_tv");
+        let temp_dvd = tmp.path().join("dvd");
+        let temp_out = tmp.path().join("out");
+        std::fs::create_dir_all(&temp_dvd).unwrap();
+        std::fs::create_dir_all(&temp_out).unwrap();
+
+        let transcoder = Arc::new(MockTranscoder::new());
+        let meta = Arc::new(
+            MockMetadataProvider::new()
+                .with_candidates(vec![SearchCandidate {
+                    title: "Firefly".to_string(),
+                    year: Some(2002),
+                    imdb_id: "tt0303461".to_string(),
+                    type_field: "series".to_string(),
+                    poster_url: None,
+                }])
+                .with_details(FilmMetadata {
+                    title: "Firefly".to_string(),
+                    year: Some(2002),
+                    is_series: true,
+                    ..Default::default()
+                }),
+        );
+
+        let container = Arc::new(
+            AppContainer::builder("ffmpeg")
+                .with_transcoder(transcoder.clone())
+                .with_metadata_provider(meta)
+                .with_tv_metadata_provider(Arc::new(MockTvMetadataProvider::default()))
+                .with_fingerprint_repo(Arc::new(InMemoryFingerprintRepository::new()))
+                .with_drive_detector(Arc::new(MockDriveDetector::default()))
+                .with_disc_inspector(Arc::new(MockDiscInspector::with_label("FIREFLY_S1")))
+                .with_tray_controller(Arc::new(MockTrayController::new()))
+                .with_acoustic_supervisor(Arc::new(MockAcousticSupervisor::new()))
+                .with_drive_benchmark(Arc::new(MockDriveBenchmarkService::new()))
+                .with_thumbnail_extractor(Arc::new(MockThumbnailExtractor::new()))
+                .with_stream_prober(Arc::new(MockStreamProber::new()))
+                .with_video_analyzer(Arc::new(MockVideoAnalyzer::new()))
+                .with_iso_archiver(Arc::new(MockIsoArchiver::new()))
+                .with_notifier(Arc::new(RecordingNotifier::new()))
+                .with_post_processor(Arc::new(RecordingPostProcessor::new()))
+                .with_history_repo(Arc::new(InMemoryHistoryRepository::new()))
+                .with_job_queue_repo(Arc::new(InMemoryJobQueueRepository::new()))
+                .with_boxset_repo(Arc::new(InMemoryBoxSetRepository::new()))
+                .with_disk_guard(Arc::new(FixedDiskSpaceGuard::new(500)))
+                .with_dialog_service(Arc::new(MockFileDialogService::new()))
+                .with_rosetta_registry(Arc::new(InMemoryRosettaRegistry::new()))
+                .build(),
+        );
         let runner = CliApplicationRunner::new(container);
 
         let mut args = Args::default();
@@ -489,10 +574,7 @@ mod tests {
         args.min_free_gb = 0;
         args.auto_boxset = true;
 
-        // Will attempt to transcode single episode on dummy drive and gracefully return error
-        let _ = runner.run(args);
-
-        let _ = std::fs::remove_dir_all(&temp_dvd);
-        let _ = std::fs::remove_dir_all(&temp_out);
+        runner.run(args).unwrap();
+        assert_eq!(transcoder.calls().len(), 1);
     }
 }

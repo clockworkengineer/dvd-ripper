@@ -1,406 +1,419 @@
-/**
- * @file cli.rs
- * @brief Command line argument parsing definitions.
- */
+//! Command-line argument parsing definitions and encoding option conversions.
+
+#[cfg(feature = "cli")]
+use crate::domain::defaults::DEFAULT_CLI_INPUT;
 use crate::domain::defaults::{
-    DEFAULT_ACOUSTIC_PROFILE, DEFAULT_ARGS_INPUT, DEFAULT_CLI_INPUT, DEFAULT_CODEC, DEFAULT_ENGINE,
-    DEFAULT_FFMPEG_BIN, DEFAULT_FILMS_DIR, DEFAULT_HANDBRAKE_BIN, DEFAULT_HWACCEL,
+    DEFAULT_ACOUSTIC_PROFILE, DEFAULT_API_BIND_ADDR, DEFAULT_ARGS_INPUT, DEFAULT_CODEC,
+    DEFAULT_ENGINE, DEFAULT_FFMPEG_BIN, DEFAULT_FILMS_DIR, DEFAULT_HANDBRAKE_BIN, DEFAULT_HWACCEL,
     DEFAULT_MAKEMKV_BIN, DEFAULT_MIN_FREE_GB, DEFAULT_OCR_LANG, DEFAULT_OUT_DIR, DEFAULT_PRESET,
     DEFAULT_PROFILE, DEFAULT_SEASON, DEFAULT_SECTOR_RETRIES, DEFAULT_START_EPISODE,
     DEFAULT_TESSERACT_BIN, DEFAULT_TV_DIR,
 };
+#[cfg(feature = "cli")]
 use clap::Parser;
 
 /// Command line arguments parsed by clap.
-#[derive(Parser, Debug, Clone)]
-#[command(
-    name = "dvd-ripper",
-    version,
-    about = "Rips a DVD title using FFmpeg's dvdvideo demuxer and creates an MPEG/MPEG-4 file"
+#[cfg_attr(feature = "cli", derive(Parser))]
+#[derive(Clone)]
+#[cfg_attr(
+    feature = "cli",
+    command(
+        name = "dvd-ripper",
+        version,
+        about = "Rips a DVD title using FFmpeg's dvdvideo demuxer and creates an MPEG/MPEG-4 file"
+    )
 )]
 pub struct Args {
     /// DVD drive letter, device path, or 'auto' for automatic cross-platform optical drive detection (e.g., auto, D:, /dev/sr0)
-    #[arg(default_value = DEFAULT_CLI_INPUT)]
+    #[cfg_attr(feature = "cli", arg(default_value = DEFAULT_CLI_INPUT))]
     pub input: String,
 
     /// Output file path. Defaults to output.mp4 (or output.mpg for copy). Overridden if film details are auto-detected.
-    #[arg(short, long)]
+    #[cfg_attr(feature = "cli", arg(short, long))]
     pub output: Option<String>,
 
     /// Destination directory for ripped output. Defaults to "Films".
-    #[arg(short = 'd', long = "out-dir", default_value = DEFAULT_OUT_DIR)]
+    #[cfg_attr(feature = "cli", arg(short = 'd', long = "out-dir", default_value = DEFAULT_OUT_DIR))]
     pub out_dir: String,
 
     /// Subfolder name for Movie / Film rips within destination directory (default: "Films")
-    #[arg(long = "films-dir", default_value = DEFAULT_FILMS_DIR)]
+    #[cfg_attr(feature = "cli", arg(long = "films-dir", default_value = DEFAULT_FILMS_DIR))]
     pub films_dir: String,
 
     /// Subfolder name for TV Series rips within destination directory (default: "TV")
-    #[arg(long = "tv-dir", default_value = DEFAULT_TV_DIR)]
+    #[cfg_attr(feature = "cli", arg(long = "tv-dir", default_value = DEFAULT_TV_DIR))]
     pub tv_dir: String,
 
     /// Specific DVD title number to rip (e.g. 1, 2). 0 auto-detects the title with the longest duration.
-    #[arg(short, long, default_value_t = 0)]
+    #[cfg_attr(feature = "cli", arg(short, long, default_value_t = 0))]
     pub title: u32,
 
     /// Re-encode the video/audio instead of doing a fast lossless stream copy
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub transcode: bool,
 
     /// Output container in Matroska (.mkv) format to preserve raw DVD bitmap subtitles losslessly
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub mkv: bool,
 
     /// Create an exact archival 1:1 byte-for-byte ISO disc image without re-encoding
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub iso: bool,
 
     /// Video codec for transcoding (e.g. h264, hevc, av1, copy)
-    #[arg(long, default_value = DEFAULT_CODEC)]
+    #[cfg_attr(feature = "cli", arg(long, default_value = DEFAULT_CODEC))]
     pub codec: String,
 
     /// Transcoding preset profile (e.g. standard, archival, plex, mobile)
-    #[arg(long, default_value = DEFAULT_PROFILE)]
+    #[cfg_attr(feature = "cli", arg(long, default_value = DEFAULT_PROFILE))]
     pub profile: String,
 
     /// FFmpeg preset for H.264 encoding (e.g. veryfast, superfast, ultrafast, fast, medium)
-    #[arg(long, default_value = DEFAULT_PRESET)]
+    #[cfg_attr(feature = "cli", arg(long, default_value = DEFAULT_PRESET))]
     pub preset: String,
 
     /// Optical ripping engine: auto (smart fallback), ffmpeg, handbrake, makemkv, makemkv+ffmpeg, native
-    #[arg(long = "engine", default_value = DEFAULT_ENGINE)]
+    #[cfg_attr(feature = "cli", arg(long = "engine", default_value = DEFAULT_ENGINE))]
     pub engine: String,
 
     /// Custom path to FFmpeg executable
-    #[arg(long, default_value = DEFAULT_FFMPEG_BIN)]
+    #[cfg_attr(feature = "cli", arg(long, default_value = DEFAULT_FFMPEG_BIN))]
     pub ffmpeg: String,
 
     /// Custom path to HandBrakeCLI executable (default: HandBrakeCLI)
-    #[arg(
+    #[cfg_attr(feature = "cli", arg(
         long = "handbrake",
         alias = "handbrake-path",
         default_value = DEFAULT_HANDBRAKE_BIN
-    )]
+    ))]
     pub handbrake: String,
 
     /// Custom path to MakeMKV CLI executable (default: makemkvcon)
-    #[arg(long = "makemkv", alias = "makemkv-path", default_value = DEFAULT_MAKEMKV_BIN)]
+    #[cfg_attr(feature = "cli", arg(long = "makemkv", alias = "makemkv-path", default_value = DEFAULT_MAKEMKV_BIN))]
     pub makemkv: String,
 
     /// Hardware acceleration mode for embedded transcoding (e.g. copy, v4l2m2m, vaapi, nvenc, qsv)
-    #[arg(long = "hwaccel", default_value = DEFAULT_HWACCEL)]
+    #[cfg_attr(feature = "cli", arg(long = "hwaccel", default_value = DEFAULT_HWACCEL))]
     pub hwaccel: String,
 
     /// Force command-line interface mode instead of GUI
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub cli: bool,
 
     /// Run as a headless embedded appliance daemon watching for optical disc insertion
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub daemon: bool,
 
     /// Optional MQTT broker address (e.g. 192.168.1.50:1883) for Home Assistant smart home telemetry
-    #[arg(long = "mqtt-broker")]
+    #[cfg_attr(feature = "cli", arg(long = "mqtt-broker"))]
     pub mqtt_broker: Option<String>,
 
     /// Enable TV series disc ripping mode
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub tv: bool,
 
     /// Season number for TV series mode (e.g. 1 for Season 01)
-    #[arg(long, default_value_t = DEFAULT_SEASON)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = DEFAULT_SEASON))]
     pub season: u32,
 
     /// Starting episode number for the first detected episode title on disc (default: 1)
-    #[arg(long = "start-episode", default_value_t = DEFAULT_START_EPISODE)]
+    #[cfg_attr(feature = "cli", arg(long = "start-episode", default_value_t = DEFAULT_START_EPISODE))]
     pub start_episode: u32,
 
     /// Ending episode number to restrict episode extraction range (e.g. --end-episode 4)
-    #[arg(long = "end-episode")]
+    #[cfg_attr(feature = "cli", arg(long = "end-episode"))]
     pub end_episode: Option<u32>,
 
     /// Automatically calculate cumulative episode numbering across multi-disc TV season box sets
-    #[arg(long = "auto-boxset")]
+    #[cfg_attr(feature = "cli", arg(long = "auto-boxset"))]
     pub auto_boxset: bool,
 
     /// Automatically rip all detected TV episode titles on the disc sequentially
-    #[arg(long = "all-episodes")]
+    #[cfg_attr(feature = "cli", arg(long = "all-episodes"))]
     pub all_episodes: bool,
 
     /// Include all audio tracks from DVD title in output
-    #[arg(long = "all-audio")]
+    #[cfg_attr(feature = "cli", arg(long = "all-audio"))]
     pub all_audio: bool,
 
     /// Normalize audio loudness across streams using EBU R128 (-filter:a loudnorm)
-    #[arg(long = "normalize-audio")]
+    #[cfg_attr(feature = "cli", arg(long = "normalize-audio"))]
     pub normalize_audio: bool,
 
     /// Apply motion-adaptive video deinterlacing filter to remove comb artifacts (-vf bwdif/yadif)
-    #[arg(long = "deinterlace")]
+    #[cfg_attr(feature = "cli", arg(long = "deinterlace"))]
     pub deinterlace: bool,
 
     /// Deinterlacing algorithm selection: bwdif (default), yadif, or w3fdif
-    #[arg(long = "deinterlace-algo")]
+    #[cfg_attr(feature = "cli", arg(long = "deinterlace-algo"))]
     pub deinterlace_algo: Option<String>,
 
     /// Apply high-quality 3D spatial/temporal denoising filter (-vf hqdn3d)
-    #[arg(long = "denoise")]
+    #[cfg_attr(feature = "cli", arg(long = "denoise"))]
     pub denoise: bool,
 
     /// Minimum required free disk space (GB) on output target partition before ripping (default: 10)
-    #[arg(long = "min-free-gb", default_value_t = DEFAULT_MIN_FREE_GB)]
+    #[cfg_attr(feature = "cli", arg(long = "min-free-gb", default_value_t = DEFAULT_MIN_FREE_GB))]
     pub min_free_gb: u64,
 
     /// Generate dual audio streams (Track 1: Stereo AAC normalized, Track 2: 5.1 Surround Passthrough)
-    #[arg(long = "dual-audio")]
+    #[cfg_attr(feature = "cli", arg(long = "dual-audio"))]
     pub dual_audio: bool,
 
     /// Preferred audio track language code (e.g. eng, fre, spa)
-    #[arg(long = "audio-lang")]
+    #[cfg_attr(feature = "cli", arg(long = "audio-lang"))]
     pub audio_lang: Option<String>,
 
     /// Comma-separated ranked audio language preference list (e.g. eng,fre,spa)
-    #[arg(long = "auto-audio-pref")]
+    #[cfg_attr(feature = "cli", arg(long = "auto-audio-pref"))]
     pub auto_audio_pref: Option<String>,
 
     /// Extract subtitle tracks from DVD title into output container
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub subtitles: bool,
 
     /// Preferred subtitle track language code (e.g. eng, fre, spa)
-    #[arg(long = "sub-lang")]
+    #[cfg_attr(feature = "cli", arg(long = "sub-lang"))]
     pub sub_lang: Option<String>,
 
     /// Subtitle codec format (dvdsub for raw bitmap, subrip/srt for plain text)
-    #[arg(long = "sub-format")]
+    #[cfg_attr(feature = "cli", arg(long = "sub-format"))]
     pub sub_format: Option<String>,
 
     /// Generate Kodi / Plex / Jellyfin standard .nfo XML metadata sidecar files
-    #[arg(long = "nfo")]
+    #[cfg_attr(feature = "cli", arg(long = "nfo"))]
     pub nfo: bool,
 
     /// Extract and preserve DVD chapter timestamp markers into output container metadata
-    #[arg(long = "chapters", default_value_t = true)]
+    #[cfg_attr(feature = "cli", arg(long = "chapters", default_value_t = true))]
     pub chapters: bool,
 
     /// Perform structural copy protection (CSS/CPPM) and bad-sector diagnostic analysis on DVD drive
-    #[arg(long = "check-protection")]
+    #[cfg_attr(feature = "cli", arg(long = "check-protection"))]
     pub check_protection: bool,
 
     /// Execute optical drive read throughput diagnostic benchmark (MB/s) and exit
-    #[arg(long = "benchmark")]
+    #[cfg_attr(feature = "cli", arg(long = "benchmark"))]
     pub benchmark: bool,
 
     /// Webhook URL (e.g. Discord, Slack, Ntfy, Telegram) for HTTP status POST notifications
-    #[arg(long = "webhook-url")]
+    #[cfg_attr(feature = "cli", arg(long = "webhook-url"))]
     pub webhook_url: Option<String>,
 
     /// Secret authorization token included in outbound HTTP POST webhook headers
-    #[arg(long = "webhook-secret")]
+    #[cfg_attr(feature = "cli", arg(long = "webhook-secret"))]
     pub webhook_secret: Option<String>,
 
     /// Do not overwrite existing destination files (auto-append incremental numeric suffix)
-    #[arg(long = "no-overwrite")]
+    #[cfg_attr(feature = "cli", arg(long = "no-overwrite"))]
     pub no_overwrite: bool,
 
     /// Optional post-processing script executable path to run upon rip completion
-    #[arg(long = "post-script")]
+    #[cfg_attr(feature = "cli", arg(long = "post-script"))]
     pub post_script: Option<String>,
 
     /// Optional API key parameter to secure REST API endpoints with Bearer token authentication
-    #[arg(long = "api-key")]
+    #[cfg_attr(feature = "cli", arg(long = "api-key"))]
     pub api_key: Option<String>,
 
+    /// Bind address for the embedded daemon REST API server (default: 127.0.0.1:8080)
+    #[cfg_attr(feature = "cli", arg(long = "api-bind", default_value = DEFAULT_API_BIND_ADDR))]
+    pub api_bind: String,
+
+    /// Explicitly allow binding the daemon API server to a non-loopback address without an API key
+    #[cfg_attr(feature = "cli", arg(long = "allow-unauthenticated-lan"))]
+    pub allow_unauthenticated_lan: bool,
+
     /// Optional path to custom TOML configuration file (e.g. dvd-ripper.toml)
-    #[arg(short = 'c', long = "config")]
+    #[cfg_attr(feature = "cli", arg(short = 'c', long = "config"))]
     pub config: Option<String>,
 
-    /// Optional Plex server base URL (e.g. http://192.168.1.100:32400) for library scan triggers
-    #[arg(long = "plex-url")]
+    /// Optional Plex server base URL (e.g. `http://192.168.1.100:32400`) for library scan triggers
+    #[cfg_attr(feature = "cli", arg(long = "plex-url"))]
     pub plex_url: Option<String>,
 
     /// Optional Plex authentication token (X-Plex-Token)
-    #[arg(long = "plex-token")]
+    #[cfg_attr(feature = "cli", arg(long = "plex-token"))]
     pub plex_token: Option<String>,
 
-    /// Optional Jellyfin server base URL (e.g. http://192.168.1.100:8096) for library scan triggers
-    #[arg(long = "jellyfin-url")]
+    /// Optional Jellyfin server base URL (e.g. `http://192.168.1.100:8096`) for library scan triggers
+    #[cfg_attr(feature = "cli", arg(long = "jellyfin-url"))]
     pub jellyfin_url: Option<String>,
 
     /// Optional Jellyfin API key
-    #[arg(long = "jellyfin-key")]
+    #[cfg_attr(feature = "cli", arg(long = "jellyfin-key"))]
     pub jellyfin_key: Option<String>,
 
-    /// Optional Emby server base URL (e.g. http://192.168.1.100:8096) for library scan triggers
-    #[arg(long = "emby-url")]
+    /// Optional Emby server base URL (e.g. `http://192.168.1.100:8096`) for library scan triggers
+    #[cfg_attr(feature = "cli", arg(long = "emby-url"))]
     pub emby_url: Option<String>,
 
     /// Optional Emby API key
-    #[arg(long = "emby-key")]
+    #[cfg_attr(feature = "cli", arg(long = "emby-key"))]
     pub emby_key: Option<String>,
 
     /// Search query term to query IMDb/OMDb metadata candidates
-    #[arg(short = 's', long = "search")]
+    #[cfg_attr(feature = "cli", arg(short = 's', long = "search"))]
     pub search: Option<String>,
 
     /// Select specific IMDb ID directly (e.g. tt0090605)
-    #[arg(long = "imdb-id")]
+    #[cfg_attr(feature = "cli", arg(long = "imdb-id"))]
     pub imdb_id: Option<String>,
 
     /// Select 1-based index candidate directly from search results
-    #[arg(long = "select-index")]
+    #[cfg_attr(feature = "cli", arg(long = "select-index"))]
     pub select_index: Option<usize>,
 
     /// Do not eject optical disc tray upon successful rip completion
-    #[arg(long = "no-eject")]
+    #[cfg_attr(feature = "cli", arg(long = "no-eject"))]
     pub no_eject: bool,
 
     /// Extract forced-only subtitle streams (foreign dialogue markers)
-    #[arg(long = "sub-forced-only")]
+    #[cfg_attr(feature = "cli", arg(long = "sub-forced-only"))]
     pub sub_forced_only: bool,
 
     /// Save extracted subtitle stream as a standalone external .srt sidecar file
-    #[arg(long = "sub-external-srt")]
+    #[cfg_attr(feature = "cli", arg(long = "sub-external-srt"))]
     pub sub_external_srt: bool,
 
     /// Enable on-the-fly Optical Character Recognition (OCR) to convert DVD bitmap subtitles into clean text .srt subtitles
-    #[arg(long = "ocr")]
+    #[cfg_attr(feature = "cli", arg(long = "ocr"))]
     pub ocr: bool,
 
     /// Target language code for subtitle OCR extraction (e.g. eng, fra, deu, spa)
-    #[arg(long = "ocr-lang", default_value = DEFAULT_OCR_LANG)]
+    #[cfg_attr(feature = "cli", arg(long = "ocr-lang", default_value = DEFAULT_OCR_LANG))]
     pub ocr_lang: String,
 
     /// Custom path to Tesseract OCR executable
-    #[arg(long = "tesseract", default_value = DEFAULT_TESSERACT_BIN)]
+    #[cfg_attr(feature = "cli", arg(long = "tesseract", default_value = DEFAULT_TESSERACT_BIN))]
     pub tesseract: String,
 
     /// Select specific audio stream track by 1-based index (e.g. 1 for Director's Commentary, 2 for 5.1 Surround)
-    #[arg(long = "audio-track")]
+    #[cfg_attr(feature = "cli", arg(long = "audio-track"))]
     pub audio_track: Option<u32>,
 
     /// Automatically fallback to software CPU encoding if hardware acceleration fails
-    #[arg(long = "hwaccel-fallback")]
+    #[cfg_attr(feature = "cli", arg(long = "hwaccel-fallback"))]
     pub hwaccel_fallback: bool,
 
     /// Custom metadata title tag for output audio stream (e.g. "Director's Commentary")
-    #[arg(long = "audio-title")]
+    #[cfg_attr(feature = "cli", arg(long = "audio-title"))]
     pub audio_title: Option<String>,
 
     /// Ignore read errors and discard corrupt packets for scratched discs or copy-protection traps (-err_detect ignore_err -fflags +genpts+discardcorrupt)
-    #[arg(long = "ignore-errors", default_value_t = true)]
+    #[cfg_attr(feature = "cli", arg(long = "ignore-errors", default_value_t = true))]
     pub ignore_errors: bool,
 
     /// Path to JSON-Lines structured audit log file (e.g. audit.jsonl)
-    #[arg(long = "audit-log")]
+    #[cfg_attr(feature = "cli", arg(long = "audit-log"))]
     pub audit_log: Option<String>,
 
     /// Issue optical drive motor spindown signal upon rip completion
-    #[arg(long = "spindown")]
+    #[cfg_attr(feature = "cli", arg(long = "spindown"))]
     pub spindown: bool,
 
     /// Flag extracted subtitle stream as default in output media container
-    #[arg(long = "sub-default")]
+    #[cfg_attr(feature = "cli", arg(long = "sub-default"))]
     pub sub_default: bool,
 
     /// Comma-separated list of custom metadata tags to include in NFO XML sidecar file
-    #[arg(long = "tags")]
+    #[cfg_attr(feature = "cli", arg(long = "tags"))]
     pub tags: Option<String>,
 
     /// Generate SHA-256 integrity checksum sidecar file (.sha256) alongside converted media
-    #[arg(long = "checksum")]
+    #[cfg_attr(feature = "cli", arg(long = "checksum"))]
     pub checksum: bool,
 
     /// Secondary storage fallback directory path if primary storage lacks free space
-    #[arg(long = "fallback-out-dir")]
+    #[cfg_attr(feature = "cli", arg(long = "fallback-out-dir"))]
     pub fallback_out_dir: Option<String>,
 
     /// Hard-burn subtitle text overlay directly onto video frames (-vf subtitles=...)
-    #[arg(long = "sub-burnin")]
+    #[cfg_attr(feature = "cli", arg(long = "sub-burnin"))]
     pub sub_burnin: bool,
 
     /// Audio loudness normalization target LUFS value (e.g. -16, -14, -23)
-    #[arg(long = "norm-target")]
+    #[cfg_attr(feature = "cli", arg(long = "norm-target"))]
     pub norm_target: Option<i32>,
 
     /// Delay in seconds before automatically closing optical disc tray after ejection
-    #[arg(long = "eject-autoclose")]
+    #[cfg_attr(feature = "cli", arg(long = "eject-autoclose"))]
     pub eject_autoclose: Option<u64>,
 
     /// Custom regex replacement pattern for automated volume label cleaning (e.g. "PATTERN:REPLACEMENT")
-    #[arg(long = "label-regex-replace")]
+    #[cfg_attr(feature = "cli", arg(long = "label-regex-replace"))]
     pub label_regex_replace: Option<String>,
 
     /// Audio downmix channel matrix selection (stereo, dolphylogic, headphone, mono)
-    #[arg(long = "audio-downmix")]
+    #[cfg_attr(feature = "cli", arg(long = "audio-downmix"))]
     pub audio_downmix: Option<String>,
 
     /// Number of retention days after which old rip history records and artifacts are automatically purged
-    #[arg(long = "auto-cleanup-days")]
+    #[cfg_attr(feature = "cli", arg(long = "auto-cleanup-days"))]
     pub auto_cleanup_days: Option<u64>,
 
     /// Comma-separated list of optical drive paths for multi-drive appliance pool monitoring
-    #[arg(long = "drive-pool", alias = "drives")]
+    #[cfg_attr(feature = "cli", arg(long = "drive-pool", alias = "drives"))]
     pub drive_pool: Option<String>,
 
     /// Automatically identify disc metadata and immediately start ripping without manual web/CLI confirmation
-    #[arg(long = "auto-rip")]
+    #[cfg_attr(feature = "cli", arg(long = "auto-rip"))]
     pub auto_rip: bool,
 
     /// Video SDR tonemapping algorithm curve (mobius, hable, reinhard)
-    #[arg(long = "tonemap")]
+    #[cfg_attr(feature = "cli", arg(long = "tonemap"))]
     pub tonemap: Option<String>,
 
     /// Starting 1-based chapter index to extract from the selected DVD title (e.g. --start-chapter 2)
-    #[arg(long = "start-chapter")]
+    #[cfg_attr(feature = "cli", arg(long = "start-chapter"))]
     pub start_chapter: Option<u32>,
 
     /// Ending 1-based chapter index to extract from the selected DVD title (e.g. --end-chapter 5)
-    #[arg(long = "end-chapter")]
+    #[cfg_attr(feature = "cli", arg(long = "end-chapter"))]
     pub end_chapter: Option<u32>,
 
     /// Split chapters into individual output files (or auto-segment monolithic Play-All TV titles by chapter groups)
-    #[arg(long = "split-chapters")]
+    #[cfg_attr(feature = "cli", arg(long = "split-chapters"))]
     pub split_chapters: bool,
 
     /// Select specific DVD camera angle (1-based, e.g. --angle 1 for English crawl)
-    #[arg(long = "angle")]
+    #[cfg_attr(feature = "cli", arg(long = "angle"))]
     pub angle: Option<u32>,
 
     /// Automatically detect and crop black letterbox/pillarbox borders (-vf cropdetect)
-    #[arg(long = "auto-crop")]
+    #[cfg_attr(feature = "cli", arg(long = "auto-crop"))]
     pub auto_crop: bool,
 
     /// Apply Inverse Telecine (IVTC) filter (-vf fieldmatch,yadif,decimate) to restore 29.97fps NTSC telecine to 23.976fps progressive
-    #[arg(long = "detelecine", alias = "ivtc")]
+    #[cfg_attr(feature = "cli", arg(long = "detelecine", alias = "ivtc"))]
     pub detelecine: bool,
 
     /// Custom Constant Rate Factor (CRF 0..51) quality target overriding profile defaults
-    #[arg(long = "crf")]
+    #[cfg_attr(feature = "cli", arg(long = "crf"))]
     pub crf: Option<u8>,
 
     /// Fast spool optical disc to local disk first, eject immediately, and transcode in background queue
-    #[arg(long = "spool")]
+    #[cfg_attr(feature = "cli", arg(long = "spool"))]
     pub spool: bool,
 
     /// Number of sector-level read retries on damaged/scratched optical sectors during ISO rescue
-    #[arg(long = "sector-retries", default_value_t = DEFAULT_SECTOR_RETRIES)]
+    #[cfg_attr(feature = "cli", arg(long = "sector-retries", default_value_t = DEFAULT_SECTOR_RETRIES))]
     pub sector_retries: u32,
 
     /// Target output file size in Megabytes (e.g. --target-size-mb 1400) for automatic bitrate calculation
-    #[arg(long = "target-size-mb")]
+    #[cfg_attr(feature = "cli", arg(long = "target-size-mb"))]
     pub target_size_mb: Option<u32>,
 
     /// Automatically classify and extract DVD bonus features & extras into Plex/Jellyfin subfolders (Trailers, Deleted Scenes, Featurettes)
-    #[arg(long = "rip-extras")]
+    #[cfg_attr(feature = "cli", arg(long = "rip-extras"))]
     pub rip_extras: bool,
 
     /// Optical drive acoustic noise and speed profile: silent (4x, homelab/living-room quiet), balanced (8x), turbo (max)
-    #[arg(long = "acoustic-profile", default_value = DEFAULT_ACOUSTIC_PROFILE)]
+    #[cfg_attr(feature = "cli", arg(long = "acoustic-profile", default_value = DEFAULT_ACOUSTIC_PROFILE))]
     pub acoustic_profile: String,
 
     /// Simultaneously write 1:1 bit-for-bit lossless archival master and streamable compressed video in a single disc read pass
-    #[arg(long = "dual-output")]
+    #[cfg_attr(feature = "cli", arg(long = "dual-output"))]
     pub dual_output: bool,
 }
 
@@ -454,6 +467,8 @@ impl Default for Args {
             no_overwrite: false,
             post_script: None,
             api_key: None,
+            api_bind: DEFAULT_API_BIND_ADDR.to_string(),
+            allow_unauthenticated_lan: false,
             config: None,
             plex_url: None,
             plex_token: None,
@@ -506,78 +521,180 @@ impl Default for Args {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("input", &self.input)
+            .field("out_dir", &self.out_dir)
+            .field("engine", &self.engine)
+            .field("codec", &self.codec)
+            .field("profile", &self.profile)
+            .field("daemon", &self.daemon)
+            .field("api_bind", &self.api_bind)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "plex_token",
+                &self.plex_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "jellyfin_key",
+                &self.jellyfin_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("emby_key", &self.emby_key.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Serializable bundle of encoding, subtitle, audio, filter, and post-rip options synchronized with [`Args`].
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EncodingOptions {
+    /// Include all audio streams from the selected DVD title.
     pub all_audio: bool,
+    /// Enable EBU R128 loudness normalization across audio streams.
     pub normalize_audio: bool,
+    /// Generate dual audio tracks (normalized stereo AAC plus surround passthrough).
     pub dual_audio: bool,
+    /// Output to a Matroska (`.mkv`) container instead of MP4.
     pub mkv: bool,
+    /// Produce a 1:1 archival `.iso` disc image instead of transcoding.
     pub iso: bool,
+    /// Target video codec identifier (e.g. `h264`, `hevc`, `av1`, `copy`).
     pub codec: String,
+    /// Transcoding preset profile name (e.g. `standard`, `archival`, `plex`, `mobile`).
     pub profile: String,
+    /// Preferred ISO-639 audio track language code (e.g. `eng`, `fre`).
     pub audio_lang: Option<String>,
+    /// Extract subtitle streams into the output container.
     pub subtitles: bool,
+    /// Preferred ISO-639 subtitle language code (e.g. `eng`, `spa`).
     pub sub_lang: Option<String>,
+    /// Subtitle format/codec (`dvdsub`, `subrip`, `srt`).
     pub sub_format: Option<String>,
+    /// Optional HTTP webhook URL for rip status notifications.
     pub webhook_url: Option<String>,
+    /// Optional authorization secret sent with outbound webhook requests.
     pub webhook_secret: Option<String>,
+    /// Avoid overwriting existing output files by appending a numeric suffix.
     pub no_overwrite: bool,
+    /// Automatically track cumulative episode numbers across multi-disc TV box sets.
     pub auto_boxset: bool,
+    /// Apply motion-adaptive video deinterlacing.
     pub deinterlace: bool,
+    /// Deinterlacing algorithm name (`bwdif`, `yadif`, or `w3fdif`).
     pub deinterlace_algo: Option<String>,
+    /// Apply 3D spatial/temporal video denoising (`hqdn3d`).
     pub denoise: bool,
+    /// Minimum required free disk space in gigabytes before ripping starts.
     pub min_free_gb: u64,
+    /// Suppress automatic optical disc tray ejection upon completion.
     pub no_eject: bool,
+    /// Extract only forced subtitle streams.
     pub sub_forced_only: bool,
+    /// Write extracted subtitles to a standalone external `.srt` sidecar file.
     pub sub_external_srt: bool,
+    /// Convert DVD bitmap subtitles to `.srt` text using Tesseract OCR.
     pub ocr: bool,
+    /// Target Tesseract language code for subtitle OCR.
     pub ocr_lang: String,
+    /// Path or command name for the Tesseract OCR executable.
     pub tesseract: String,
+    /// Optional 1-based audio track index override.
     pub audio_track: Option<u32>,
+    /// Automatically fall back to software CPU encoding if hardware acceleration fails.
     pub hwaccel_fallback: bool,
+    /// Custom metadata title tag applied to the output audio stream.
     pub audio_title: Option<String>,
+    /// Optional path to a structured JSON-Lines audit log file.
     pub audit_log: Option<String>,
+    /// Issue an optical drive motor spindown command after completion.
     pub spindown: bool,
+    /// Mark the extracted subtitle track as the default stream in the container.
     pub sub_default: bool,
+    /// Comma-separated custom tags included in generated `.nfo` metadata sidecars.
     pub tags: Option<String>,
+    /// Generate a `.sha256` integrity checksum sidecar file alongside the output.
     pub checksum: bool,
+    /// Fallback output directory used when primary storage has insufficient free space.
     pub fallback_out_dir: Option<String>,
+    /// Hard-burn subtitle overlays directly onto video frames.
     pub sub_burnin: bool,
+    /// Target loudness in LUFS for audio normalization (e.g. `-16`, `-23`).
     pub norm_target: Option<i32>,
+    /// Delay in seconds before automatically closing an ejected optical tray.
     pub eject_autoclose: Option<u64>,
+    /// Optional `PATTERN:REPLACEMENT` regex rule for cleaning disc volume labels.
     pub label_regex_replace: Option<String>,
+    /// Optional audio downmix channel matrix (`stereo`, `headphone`, `mono`, etc.).
     pub audio_downmix: Option<String>,
+    /// Retention window in days for automatically purging old rip history records.
     pub auto_cleanup_days: Option<u64>,
+    /// Comma-separated optical drive paths monitored in multi-drive daemon mode.
     pub drive_pool: Option<String>,
+    /// Automatically identify and rip newly inserted discs without manual confirmation.
     pub auto_rip: bool,
+    /// Video SDR tonemapping algorithm curve (`mobius`, `hable`, `reinhard`).
     pub tonemap: Option<String>,
+    /// Ignore read errors and discard corrupt packets on scratched discs.
     pub ignore_errors: bool,
+    /// Optional 1-based starting chapter index to extract.
     #[serde(default)]
     pub start_chapter: Option<u32>,
+    /// Optional 1-based ending chapter index to extract.
     #[serde(default)]
     pub end_chapter: Option<u32>,
+    /// Split chapters into individual output files or auto-segment Play-All TV discs.
     #[serde(default)]
     pub split_chapters: bool,
+    /// Optional 1-based DVD camera angle index.
     #[serde(default)]
     pub angle: Option<u32>,
+    /// Automatically detect and crop black letterbox or pillarbox borders.
     #[serde(default)]
     pub auto_crop: bool,
+    /// Apply Inverse Telecine (IVTC) filtering to NTSC telecined streams.
     #[serde(default)]
     pub detelecine: bool,
+    /// Optional Constant Rate Factor (`0..=51`) overriding profile defaults.
     #[serde(default)]
     pub crf: Option<u8>,
+    /// Spool optical disc to local disk before background transcoding.
     #[serde(default)]
     pub spool: bool,
+    /// Number of sector-level read retries during scratched-disc ISO rescue.
     #[serde(default)]
     pub sector_retries: u32,
+    /// Optional target output file size in megabytes for automatic bitrate calculation.
     #[serde(default)]
     pub target_size_mb: Option<u32>,
+    /// Automatically classify and extract DVD bonus features and extras.
     #[serde(default)]
     pub rip_extras: bool,
+    /// Optional optical drive acoustic and rotational speed profile (`silent`, `balanced`, `turbo`).
     #[serde(default)]
     pub acoustic_profile: Option<String>,
+    /// Simultaneously write lossless archival and streamable compressed outputs in one pass.
     #[serde(default)]
     pub dual_output: bool,
+}
+
+impl std::fmt::Debug for EncodingOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodingOptions")
+            .field("codec", &self.codec)
+            .field("profile", &self.profile)
+            .field("mkv", &self.mkv)
+            .field("iso", &self.iso)
+            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// Single-source-of-truth macro generating bidirectional `Args` <-> `EncodingOptions` field sync.
@@ -587,6 +704,7 @@ macro_rules! impl_encoding_options_sync {
         clone: [ $($clone_field:ident),* $(,)? ]
     ) => {
         impl Args {
+            /// Applies the provided [`EncodingOptions`] onto this [`Args`] configuration.
             pub fn apply_encoding_options(&mut self, opts: EncodingOptions) {
                 $( self.$copy_field = opts.$copy_field; )*
                 $( self.$clone_field = opts.$clone_field; )*
@@ -614,6 +732,7 @@ macro_rules! impl_encoding_options_sync {
 
 /// Interface Segregation (ISP/SOLID): Segregated trait for encoding options resolution.
 pub trait EncodingOptionProvider {
+    /// Extracts a serializable [`EncodingOptions`] snapshot from this configuration source.
     fn build_encoding_options(&self) -> EncodingOptions;
 }
 
@@ -634,6 +753,7 @@ impl_encoding_options_sync! {
 }
 
 impl Args {
+    /// Constructs an [`Args`] configuration for ripping a single movie title.
     pub fn new_movie(
         input: String,
         out_dir: String,
@@ -653,6 +773,7 @@ impl Args {
         }
     }
 
+    /// Constructs an [`Args`] configuration for ripping a TV series season and starting episode.
     #[allow(clippy::too_many_arguments)]
     pub fn new_tv(
         input: String,
@@ -885,6 +1006,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "cli")]
     fn test_args_defaults() {
         let args = Args::default();
         assert_eq!(args.input, "D:\\");
@@ -941,6 +1063,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "cli")]
     fn test_args_search_flags() {
         let mut args = Args::default();
         assert!(args.search.is_none());

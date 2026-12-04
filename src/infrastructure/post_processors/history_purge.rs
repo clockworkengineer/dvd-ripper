@@ -8,7 +8,7 @@ pub struct HistoryPurgePostProcessor;
 impl PostProcessor for HistoryPurgePostProcessor {
     fn process(&self, ctx: &PostProcessContext) -> Result<()> {
         if let Some(days) = ctx.auto_cleanup_days {
-            let _ = crate::infrastructure::storage::purge_expired_rip_records(days, None);
+            crate::infrastructure::storage::purge_expired_rip_records(days, None)?;
         }
         Ok(())
     }

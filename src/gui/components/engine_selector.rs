@@ -68,8 +68,8 @@ pub fn render_engine_selector(
             let relevant = is_engine_relevant_for_disc(desc.id, disc_format, is_encrypted);
             let is_selected = active_id == desc.id;
 
-            let is_recommended_bd = disc_format.is_bluray()
-                && (desc.id == "makemkv" || desc.id == "makemkv+ffmpeg");
+            let is_recommended_bd =
+                disc_format.is_bluray() && (desc.id == "makemkv" || desc.id == "makemkv+ffmpeg");
 
             let label_text = if is_recommended_bd {
                 format!("{} ★", desc.chip_label)

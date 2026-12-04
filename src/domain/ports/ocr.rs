@@ -1,3 +1,5 @@
+//! Domain port for optical character recognition (OCR) of bitmap subtitle glyphs.
+
 use anyhow::Result;
 use std::path::Path;
 

@@ -1,3 +1,5 @@
+//! Optical drive detection, disc format and IFO parsing, ISO archiving, and SCSI/tray control.
+
 pub mod benchmark;
 pub mod disc_analysis;
 pub mod ifo_parser;

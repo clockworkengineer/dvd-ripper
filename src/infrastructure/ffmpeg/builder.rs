@@ -8,9 +8,7 @@ use crate::domain::entities::options::{
 use crate::domain::ports::transcoder::{
     DefaultVideoCodecResolver, TranscodeOptions, VideoCodecResolver,
 };
-use crate::infrastructure::ffmpeg::pipeline::{
-    FfmpegArgPipeline, TranscodePipelineContext,
-};
+use crate::infrastructure::ffmpeg::pipeline::{FfmpegArgPipeline, TranscodePipelineContext};
 use crate::infrastructure::storage::has_extension_ci;
 use crate::infrastructure::system::process::configure_silent_command;
 use std::path::Path;
@@ -193,7 +191,9 @@ pub fn apply_audio_options(cmd: &mut Command, args: &Args) {
     if let Some(ref downmix_mode) = args.audio_downmix {
         let filter_str = match downmix_mode.to_ascii_lowercase().as_str() {
             "mono" => "pan=mono|c0=c0",
-            "dolphylogic" => "pan=stereo|FL=0.5*c0+0.707*c2+0.5*c4|FR=0.5*c1+0.707*c2+0.5*c5",
+            "dolbyprologic" | "dolbylogic" | "dolphylogic" => {
+                "pan=stereo|FL=0.5*c0+0.707*c2+0.5*c4|FR=0.5*c1+0.707*c2+0.5*c5"
+            }
             "headphone" => "pan=stereo|FL=0.4*c0+0.4*c2+0.2*c4|FR=0.4*c1+0.4*c2+0.2*c5",
             _ => "pan=stereo|c0=c0|c1=c1",
         };
@@ -202,14 +202,7 @@ pub fn apply_audio_options(cmd: &mut Command, args: &Args) {
 
     if args.dual_audio && args.audio_track.is_none() {
         cmd.args([
-            "-map",
-            "0:a:0?",
-            "-c:a:0",
-            "aac",
-            "-b:a:0",
-            "192k",
-            "-ac:a:0",
-            "2",
+            "-map", "0:a:0?", "-c:a:0", "aac", "-b:a:0", "192k", "-ac:a:0", "2",
         ]);
         if args.normalize_audio {
             cmd.args(["-filter:a:0", &norm_filter]);
@@ -230,11 +223,15 @@ pub fn apply_audio_options(cmd: &mut Command, args: &Args) {
             cmd.args(["-map", &format!("0:a:{}", stream_idx)]);
         } else if args.all_audio {
             cmd.args(["-map", "0:a"]);
-        } else if let Some(ref lang) = args.audio_lang {
-            cmd.args(["-map", &format!("0:a:m:language:{}", lang)]);
+        } else if let Some(ref lang) = args.audio_lang
+            && crate::infrastructure::engines::process::is_safe_ffmpeg_token(lang)
+        {
+            cmd.args(["-map", &format!("0:a:m:language:{}", lang.trim())]);
         } else if let Some(ref pref) = args.auto_audio_pref {
             for lang in parse_ranked_audio_languages(pref) {
-                cmd.args(["-map", &format!("0:a:m:language:{}?", lang)]);
+                if crate::infrastructure::engines::process::is_safe_ffmpeg_token(&lang) {
+                    cmd.args(["-map", &format!("0:a:m:language:{}?", lang.trim())]);
+                }
             }
         } else {
             cmd.args(["-map", "0:a?"]);
@@ -245,7 +242,10 @@ pub fn apply_audio_options(cmd: &mut Command, args: &Args) {
     }
 
     if let Some(ref title) = args.audio_title {
-        cmd.args(["-metadata:s:a", &format!("title={}", title)]);
+        let safe_title: String = title.chars().filter(|c| !c.is_control()).collect();
+        if !safe_title.is_empty() {
+            cmd.args(["-metadata:s:a", &format!("title={}", safe_title)]);
+        }
     }
 }
 
@@ -254,8 +254,10 @@ pub fn apply_subtitle_options(cmd: &mut Command, args: &Args) {
     if !args.subtitles {
         return;
     }
-    if let Some(ref lang) = args.sub_lang {
-        cmd.args(["-map", &format!("0:s:m:language:{}", lang)]);
+    if let Some(ref lang) = args.sub_lang
+        && crate::infrastructure::engines::process::is_safe_ffmpeg_token(lang)
+    {
+        cmd.args(["-map", &format!("0:s:m:language:{}", lang.trim())]);
     } else if args.sub_forced_only {
         cmd.args(["-map", "0:s:m:disposition:forced?"]);
     } else {
@@ -278,7 +280,7 @@ pub fn generate_ffmetadata_chapters(
             .replace('=', "\\=")
             .replace(';', "\\;")
             .replace('#', "\\#")
-            .replace('\n', " ")
+            .replace(['\r', '\n'], " ")
     };
 
     let mut out = String::from(";FFMETADATA1\n");
@@ -311,16 +313,21 @@ pub fn generate_ffmetadata_chapters(
     out
 }
 
-/// Builder for assembling configured FFmpeg child process commands with pluggable [`VideoCodecResolver`].
+/// Builder for assembling configured FFmpeg child process commands with pluggable
+/// [`VideoCodecResolver`] and [`FfmpegArgPipeline`].
 pub struct FfmpegCommandBuilder<'a> {
     args: &'a Args,
     dvd_path: &'a Path,
     output_path: &'a Path,
     title_num: u32,
     codec_resolver: &'a dyn VideoCodecResolver,
+    pipeline: Option<FfmpegArgPipeline>,
+    expected_duration_secs: Option<f64>,
 }
 
 impl<'a> FfmpegCommandBuilder<'a> {
+    /// Creates a new [`FfmpegCommandBuilder`] with default codec resolver and argument pipeline.
+    #[must_use]
     pub fn new(args: &'a Args, dvd_path: &'a Path, output_path: &'a Path, title_num: u32) -> Self {
         Self {
             args,
@@ -328,14 +335,36 @@ impl<'a> FfmpegCommandBuilder<'a> {
             output_path,
             title_num,
             codec_resolver: &DefaultVideoCodecResolver,
+            pipeline: None,
+            expected_duration_secs: None,
         }
     }
 
+    /// Injects a custom [`VideoCodecResolver`] for codec-name-to-encoder mapping.
+    #[must_use]
     pub fn with_codec_resolver(mut self, resolver: &'a dyn VideoCodecResolver) -> Self {
         self.codec_resolver = resolver;
         self
     }
 
+    /// Injects a custom [`FfmpegArgPipeline`] to extend pre-input, video filter, audio filter,
+    /// and post-input output arguments.
+    #[must_use]
+    pub fn with_pipeline(mut self, pipeline: FfmpegArgPipeline) -> Self {
+        self.pipeline = Some(pipeline);
+        self
+    }
+
+    /// Supplies the probed or expected title duration in seconds (used when computing
+    /// target video bitrate for `--target-size-mb`).
+    #[must_use]
+    pub fn with_expected_duration_secs(mut self, duration_secs: Option<f64>) -> Self {
+        self.expected_duration_secs = duration_secs.filter(|&d| d.is_finite() && d > 0.0);
+        self
+    }
+
+    /// Assembles the configured [`Command`].
+    #[must_use]
     pub fn build(self) -> Command {
         let args = self.args;
         let mut cmd = Command::new(&args.ffmpeg);
@@ -343,7 +372,12 @@ impl<'a> FfmpegCommandBuilder<'a> {
         cmd.args(["-nostdin", "-stats"]);
 
         if args.ignore_errors {
-            cmd.args(["-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err"]);
+            cmd.args([
+                "-fflags",
+                "+genpts+discardcorrupt",
+                "-err_detect",
+                "ignore_err",
+            ]);
         }
 
         cmd.args(["-f", "dvdvideo", "-trim", "0"]);
@@ -351,8 +385,10 @@ impl<'a> FfmpegCommandBuilder<'a> {
             cmd.args(["-title", &self.title_num.to_string()]);
         }
 
-        let pipeline = FfmpegArgPipeline::build_default();
-        let ctx = TranscodePipelineContext {
+        let pipeline = self
+            .pipeline
+            .unwrap_or_else(FfmpegArgPipeline::build_default);
+        let mut ctx = TranscodePipelineContext {
             title_num: self.title_num,
             disc: DiscSelectionSpec::from(args),
             video: VideoEncodingSpec::from(args),
@@ -370,6 +406,14 @@ impl<'a> FfmpegCommandBuilder<'a> {
         }
 
         apply_audio_options(&mut cmd, args);
+        let extra_af: Vec<String> = pipeline
+            .collect_audio_filters(&ctx)
+            .into_iter()
+            .filter(|f| !(args.normalize_audio && f.starts_with("loudnorm=")))
+            .collect();
+        if !extra_af.is_empty() {
+            cmd.args(["-af", &extra_af.join(",")]);
+        }
         apply_subtitle_options(&mut cmd, args);
 
         let profile = args.profile.to_ascii_lowercase();
@@ -389,8 +433,12 @@ impl<'a> FfmpegCommandBuilder<'a> {
             } else {
                 None
             };
-            let vf_filters =
-                build_video_filter_chain_with_crop(args, &profile, detected_crop.as_deref());
+            ctx.detected_crop = detected_crop;
+            ctx.video.profile = profile.clone();
+            let mut vf_filters = pipeline.collect_video_filters(&ctx);
+            if args.sub_burnin {
+                vf_filters.push("subtitles=0:s=0".to_string());
+            }
             let custom_crf = args.crf.map(|c| c.min(51).to_string());
             let hw = args.hwaccel.to_ascii_lowercase();
 
@@ -441,8 +489,9 @@ impl<'a> FfmpegCommandBuilder<'a> {
                         if let Some(target_mb) = args.target_size_mb
                             && target_mb > 0
                         {
+                            let dur_secs = self.expected_duration_secs.unwrap_or(5400.0);
                             let v_kbps =
-                                calculate_target_video_bitrate_kbps(target_mb, 5400.0, 128);
+                                calculate_target_video_bitrate_kbps(target_mb, dur_secs, 128);
                             cmd.args([
                                 "-b:v",
                                 &format!("{}k", v_kbps),
@@ -463,6 +512,10 @@ impl<'a> FfmpegCommandBuilder<'a> {
             if is_mkv {
                 cmd.args(["-f", "matroska"]);
             }
+        }
+
+        for out_arg in pipeline.collect_output_args(&ctx) {
+            cmd.arg(out_arg);
         }
 
         cmd.arg("-y").arg(self.output_path);

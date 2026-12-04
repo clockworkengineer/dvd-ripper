@@ -31,7 +31,7 @@ pub use execute_rip_plan::{ExecuteRipPlanUseCase, RipPlanOutcome, RipPlanRequest
 pub use lifecycle::{
     RipLifecycleExecutor, RipLifecycleSpec, RipOutcomeContext, record_and_notify_outcome,
 };
-pub use probe_disc::{DiscProbeResult, ProbeDiscUseCase};
+pub use probe_disc::{DiscProbeResult, ProbeDiscUseCase, SessionDiscCache};
 pub use rip_single_title::{
     RipSingleTitleRequest, RipSingleTitleRequestBuilder, RipSingleTitleUseCase,
 };

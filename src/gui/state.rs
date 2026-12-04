@@ -17,7 +17,9 @@ use crate::domain::entities::{ProgressEvent, RipRecord};
 use crate::domain::naming::format_episode_name;
 use crate::infrastructure::optical::normalize_dvd_path;
 
+/// Progress observer adapter that forwards transcoder callbacks to the GUI event channel.
 pub struct GuiProgressObserver {
+    /// Channel sender used to dispatch [`ProgressEvent`] messages to the UI thread.
     pub tx: Sender<ProgressEvent>,
 }
 
@@ -98,146 +100,265 @@ fn load_egui_texture_from_bytes(
 /// Main application state for the eframe GUI.
 pub struct DvdRipperApp {
     // Navigation & UX mode flags
+    /// Currently selected top-level GUI tab.
     pub active_tab: ActiveTab,
+    /// Whether the Rip tab displays simplified controls (`false` enables Advanced Mode).
     pub simple_mode: bool,
+    /// Recently chosen output directories for quick selection in the UI.
     pub recent_out_dirs: Vec<String>,
+    /// Current search/filter text applied to the rip history table.
     pub history_filter: String,
+    /// Wall-clock start instant of the active title/episode rip for elapsed time and ETA.
     pub start_time: Option<Instant>,
+    /// Estimated remaining seconds for the currently active rip, if available.
     pub eta_seconds: Option<f64>,
+    /// Most recent optical drive throughput benchmark report, if one has been run.
     pub benchmark_report: Option<crate::domain::entities::disc::DriveBenchmarkReport>,
 
     // Confirmation & Help modals
+    /// Whether the rip-cancellation confirmation modal is currently open.
     pub show_confirm_cancel: bool,
+    /// Whether the clear-history confirmation modal is currently open.
     pub show_confirm_clear: bool,
+    /// Whether the Help & Keyboard Shortcuts modal is currently open.
     pub show_help_modal: bool,
 
     // Primary Disc & Storage Fields
+    /// Active optical drive path, mount point, or source ISO/directory path.
     pub input_drive: String,
+    /// Cached list of optical drive paths discovered on the host system.
     pub cached_drives: Vec<String>,
+    /// Cached free disk space in gigabytes at `out_dir`, if available.
     pub cached_free_disk_gb: Option<f64>,
+    /// Timestamp of the last background refresh of optical drives and disk space caches.
     pub last_system_cache_poll: Option<Instant>,
+    /// Output directory path associated with `cached_free_disk_gb`.
     pub last_cached_out_dir: String,
+    /// Most recently detected optical disc format in the selected drive.
     pub detected_disc_format: crate::domain::entities::disc::OpticalDiscFormat,
+    /// Volume label read from the currently detected optical disc, if any.
     pub detected_volume_label: Option<String>,
+    /// Normalized path of the optical drive that produced `detected_disc_format`.
     pub detected_drive_path: String,
+    /// Whether the detected disc has copy protection such as Blu-ray AACS.
     pub disc_is_encrypted: bool,
+    /// Optional notification banner explaining an automatic engine switch for the current disc.
     pub engine_switch_notice: Option<String>,
+    /// Timestamp of the last asynchronous optical disc format probe.
     pub last_format_poll: Option<Instant>,
+    /// Drive path that was probed during the last format poll.
     pub last_polled_input_drive: String,
+    /// Current movie or TV show title entered by the user or populated from metadata.
     pub film_name: String,
+    /// Current release year string entered by the user or populated from metadata.
     pub film_year: String,
+    /// Root output directory where ripped files are written.
     pub out_dir: String,
+    /// Subdirectory name under `out_dir` for movie outputs.
     pub films_dir: String,
+    /// Subdirectory name under `out_dir` for TV series outputs.
     pub tv_dir: String,
+    /// Selected disc title number (`0` lets the engine auto-select the main feature).
     pub title_number: u32,
+    /// Whether video transcoding is enabled instead of lossless stream copy.
     pub transcode: bool,
+    /// Whether to output Matroska (`.mkv`) container files instead of MP4.
     pub mkv: bool,
+    /// Whether to create a raw 1:1 ISO image dump of the disc.
     pub iso_mode: bool,
+    /// Selected encoder speed preset name (e.g., `"fast"`, `"medium"`, `"slow"`).
     pub preset: String,
+    /// Selected ripping/transcoding engine identifier.
     pub engine: String,
+    /// Resolved path to the `HandBrakeCLI` executable.
     pub handbrake_path: String,
+    /// Resolved path to the `makemkvcon` executable.
     pub makemkv_path: String,
+    /// Path or executable name for `ffmpeg`.
     pub ffmpeg_path: String,
+    /// Expected title runtime in seconds from metadata or probing, used for ETA calculation.
     pub expected_runtime_secs: Option<f64>,
 
     // TV Series mode options
+    /// Whether TV series mode is active rather than single-movie mode.
     pub is_tv_mode: bool,
+    /// Active TV season number for episode naming and folder layout.
     pub season_number: u32,
+    /// Starting episode number mapped to the first detected TV episode on the disc.
     pub start_episode: u32,
+    /// Optional inclusive ending episode number capping the TV batch range.
     pub end_episode: Option<u32>,
+    /// Whether batch ripping of all detected episodes in range is enabled.
     pub all_episodes: bool,
+    /// Candidate TV episode titles discovered on the current disc.
     pub detected_episodes: Vec<TvEpisodeInfo>,
+    /// Set of disc title numbers already ripped in this session or detected on disk/history.
     pub completed_episodes: HashSet<u32>,
+    /// Disc title number currently being ripped in TV batch mode, if any.
     pub current_ripping_title: Option<u32>,
+    /// Fingerprint of the optical disc currently loaded, used to detect disc swaps.
     pub current_disc_fingerprint: Option<String>,
+    /// Timestamp of the last disc-swap fingerprint poll.
     pub last_disc_poll: Option<Instant>,
 
     // Metadata fields
+    /// Plot synopsis retrieved from online metadata lookup.
     pub plot: String,
+    /// Comma-separated genre list retrieved from online metadata lookup.
     pub genre: String,
+    /// Director credit retrieved from online metadata lookup.
     pub director: String,
+    /// Cast / actors list retrieved from online metadata lookup.
     pub actors: String,
+    /// Rating score string (e.g., IMDb rating) retrieved from metadata lookup.
     pub rating: String,
+    /// Raw encoded poster artwork bytes pending texture upload or disk saving.
     pub raw_poster_bytes: Option<Vec<u8>>,
+    /// Uploaded `egui` GPU texture handle for the title poster artwork.
     pub poster_texture: Option<egui::TextureHandle>,
+    /// Flag indicating that decoding `raw_poster_bytes` failed so decoding is not retried each frame.
+    pub poster_decode_failed: bool,
+    /// Cached per-title preview thumbnail bytes and lazily uploaded `egui` textures.
     pub title_thumbnails: HashMap<u32, (Vec<u8>, Option<egui::TextureHandle>)>,
+    /// Whether a background thumbnail extraction task is currently in flight.
     pub is_fetching_thumb: bool,
 
     // Stream & Notification options
+    /// Whether to include all available audio streams from the disc.
     pub all_audio: bool,
+    /// Whether EBU R128 loudness normalization is enabled.
     pub normalize_audio: bool,
+    /// Whether to produce dual audio tracks (stereo compatibility plus original surround).
     pub dual_audio: bool,
+    /// Preferred ISO-639 audio language code filter.
     pub audio_lang: String,
+    /// Whether subtitle extraction/muxing is enabled.
     pub subtitles: bool,
+    /// Preferred ISO-639 subtitle language code filter.
     pub sub_lang: String,
+    /// Subtitle format or muxing mode identifier.
     pub sub_format: String,
+    /// Optional webhook URL notified when a rip completes or fails.
     pub webhook_url: String,
+    /// Whether to refuse overwriting existing destination files.
     pub no_overwrite: bool,
+    /// Whether automatic multi-disc boxset episode sequencing is enabled.
     pub auto_boxset: bool,
 
     // Codec & Profile settings
+    /// Selected video codec identifier (e.g., `"h264"`, `"hevc"`, `"av1"`).
     pub codec: String,
+    /// Selected encoding profile name (e.g., `"standard"`, `"archival"`).
     pub profile: String,
+    /// Whether video deinterlacing is enabled.
     pub deinterlace: bool,
+    /// Selected deinterlacing algorithm (e.g., `"bwdif"`, `"yadif"`).
     pub deinterlace_algo: String,
+    /// Whether video denoising (`hqdn3d`) is enabled.
     pub denoise: bool,
+    /// Minimum required free disk space in gigabytes before allowing a rip to start.
     pub min_free_gb: u64,
+    /// Whether to suppress automatic tray ejection after ripping finishes.
     pub no_eject: bool,
+    /// Whether to extract only forced subtitle tracks.
     pub sub_forced_only: bool,
+    /// Whether to write extracted subtitles as an external `.srt` sidecar file.
     pub sub_external_srt: bool,
+    /// Whether OCR conversion of DVD bitmap subtitles via Tesseract is enabled.
     pub ocr: bool,
+    /// Language code passed to Tesseract for subtitle OCR.
     pub ocr_lang: String,
+    /// Path or executable name for the `tesseract` OCR binary.
     pub tesseract: String,
+    /// Raw text input for an explicit numeric audio track index override.
     pub audio_track_str: String,
+    /// Whether to fall back to software encoding when hardware acceleration fails.
     pub hwaccel_fallback: bool,
+    /// Whether to generate a SHA-256 checksum sidecar file after ripping.
     pub checksum: bool,
+    /// Whether to write a media-server `.nfo` metadata sidecar file.
     pub nfo: bool,
+    /// Target loudness level in LUFS for audio normalization.
     pub norm_target: f64,
+    /// Whether automatic black-bar crop detection is enabled.
     pub auto_crop: bool,
+    /// Whether inverse telecine (detelecine) filtering is enabled.
     pub detelecine: bool,
+    /// Optional 1-based starting chapter for partial title extraction.
     pub start_chapter: Option<u32>,
+    /// Optional 1-based ending chapter for partial title extraction.
     pub end_chapter: Option<u32>,
+    /// Whether to split output into separate video files per chapter.
     pub split_chapters: bool,
+    /// Optional multi-angle DVD video angle index.
     pub angle: Option<u32>,
+    /// Optional manual Constant Rate Factor (CRF) quality value.
     pub custom_crf: Option<u8>,
+    /// Whether fast-spooling discs to local storage before encoding is enabled.
     pub spool_mode: bool,
+    /// Whether the GUI is currently draining jobs from the batch job queue.
     pub is_processing_queue: bool,
+    /// Probed video, audio, subtitle, and chapter details for the active title.
     pub probed_stream_details: Option<crate::domain::entities::disc::TitleStreamDetails>,
+    /// Snapshot of jobs currently stored in the batch job queue repository.
     pub queued_jobs: Vec<crate::domain::entities::JobItem>,
 
     // Modals & Detection State
+    /// Whether the OMDb/IMDb candidate selection modal is currently open.
     pub show_search_modal: bool,
+    /// Search candidates displayed in the metadata selection modal.
     pub search_candidates: Vec<crate::domain::entities::SearchCandidate>,
+    /// Whether the About modal window is currently open.
     pub show_about_modal: bool,
 
+    /// Whether an asynchronous disc scan, metadata lookup, benchmark, or Auto-CRF probe is running.
     pub detecting: bool,
 
+    /// Whether a ripping or transcoding job is actively executing.
     pub is_ripping: bool,
+    /// Normalized rip completion progress in the range `0.0..=1.0`.
     pub progress_percent: f32,
+    /// Most recent encoding frames-per-second telemetry string.
     pub fps: String,
+    /// Most recent encoding speed multiplier string (e.g., `"1.8x"`).
     pub speed: String,
+    /// Human-readable status banner message shown in the telemetry bar.
     pub status_message: String,
+    /// Bounded ring buffer of recent console log lines shown in the log drawer.
     pub logs: VecDeque<String>,
+    /// Whether appending console log lines to a persistent file on disk is enabled.
     pub file_log_enabled: bool,
+    /// Destination path for the persistent log file when `file_log_enabled` is true.
     pub log_file: String,
 
+    /// Background task controller coordinating worker threads and OS services.
     pub controller: GuiApplicationController,
+    /// Cloned channel sender for injecting [`ProgressEvent`] updates into the event loop.
     pub event_tx: Sender<ProgressEvent>,
 
+    /// Loaded list of historical rip activity records.
     pub history: Vec<RipRecord>,
 
     // Persisted window & subwindow geometry state
+    /// Last recorded `[x, y]` outer position of the main window.
     pub window_pos: Option<[f32; 2]>,
+    /// Last recorded `[width, height]` inner size of the main window.
     pub window_size: Option<[f32; 2]>,
+    /// Whether the main viewport is currently maximized.
     pub window_maximized: bool,
+    /// Persisted `[x, y, width, height]` bounds for tracked modal subwindows keyed by title.
     pub subwindow_rects: std::collections::BTreeMap<String, [f32; 4]>,
+    /// Dirty flag indicating window geometry changes have not yet been flushed to config.
     pub window_state_dirty: bool,
+    /// Timestamp of the last debounced window-state flush to config.
     pub last_window_state_save: Option<Instant>,
 }
 
 impl Default for DvdRipperApp {
     fn default() -> Self {
-        let container = Arc::new(crate::AppContainer::build_production(defaults::DEFAULT_FFMPEG_BIN));
+        let container = Arc::new(crate::AppContainer::build_production(
+            defaults::DEFAULT_FFMPEG_BIN,
+        ));
         let controller = GuiApplicationController::new(container);
         let event_tx = controller.event_tx();
         let history = controller.load_history(None);
@@ -349,6 +470,7 @@ impl Default for DvdRipperApp {
             rating: String::new(),
             raw_poster_bytes: None,
             poster_texture: None,
+            poster_decode_failed: false,
             title_thumbnails: HashMap::new(),
             is_fetching_thumb: false,
 
@@ -423,6 +545,7 @@ impl Default for DvdRipperApp {
 }
 
 impl DvdRipperApp {
+    /// Creates a new [`DvdRipperApp`] instance for `eframe` and triggers initial disc detection.
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::default();
         app.trigger_detection();
@@ -522,6 +645,7 @@ impl DvdRipperApp {
         }
     }
 
+    /// Creates a [`DvdRipperApp`] backed by an injected [`crate::AppContainer`] and triggers initial disc detection.
     pub fn with_container(container: Arc<crate::AppContainer>) -> Self {
         let controller = GuiApplicationController::new(container);
         let event_tx = controller.event_tx();
@@ -590,7 +714,9 @@ impl DvdRipperApp {
     fn find_active_episode(&self, title_num: u32) -> Option<&TvEpisodeInfo> {
         self.detected_episodes
             .iter()
-            .find(|ep| ep.title_num == title_num && !self.completed_episodes.contains(&ep.title_num))
+            .find(|ep| {
+                ep.title_num == title_num && !self.completed_episodes.contains(&ep.title_num)
+            })
             .or_else(|| {
                 self.detected_episodes
                     .iter()
@@ -598,6 +724,7 @@ impl DvdRipperApp {
             })
     }
 
+    /// Returns the trimmed movie or show title, or `None` if blank.
     pub fn film_name_opt(&self) -> Option<String> {
         let trimmed = self.film_name.trim();
         if trimmed.is_empty() {
@@ -607,11 +734,13 @@ impl DvdRipperApp {
         }
     }
 
+    /// Returns the active TV show name, falling back to `"TV Show"` when empty.
     pub fn effective_show_name(&self) -> String {
         self.film_name_opt()
             .unwrap_or_else(|| "TV Show".to_string())
     }
 
+    /// Opens an OS folder picker to select the root output directory and persists the selection.
     pub fn pick_output_dir(&mut self) {
         let starting = if Path::new(&self.out_dir).exists() {
             Some(Path::new(&self.out_dir))
@@ -646,6 +775,7 @@ impl DvdRipperApp {
             .map(|file| file.to_string_lossy().to_string())
     }
 
+    /// Opens an OS file picker to choose the persistent log file destination and saves the preference.
     pub fn pick_log_file(&mut self) {
         let starting = resolve_picker_start_dir(Path::new(&self.log_file));
         if let Some(file) = self.controller.pick_file(
@@ -659,6 +789,7 @@ impl DvdRipperApp {
         }
     }
 
+    /// Opens an OS file picker to locate the `HandBrakeCLI` executable and persists the path.
     pub fn pick_handbrake_binary(&mut self) {
         if let Some(selected) =
             self.pick_executable_binary(&self.handbrake_path, "Select HandBrakeCLI Executable")
@@ -668,6 +799,7 @@ impl DvdRipperApp {
         }
     }
 
+    /// Opens an OS file picker to locate the `makemkvcon` executable and persists the path.
     pub fn pick_makemkv_binary(&mut self) {
         if let Some(selected) = self.pick_executable_binary(
             &self.makemkv_path,
@@ -692,10 +824,12 @@ impl DvdRipperApp {
         });
     }
 
+    /// Persists the currently selected engine and binary path preferences to configuration.
     pub fn save_engine_preferences(&self) {
         self.save_persisted_preferences();
     }
 
+    /// Opens the configured persistent log file (or the default log path) in the OS default viewer.
     pub fn open_log_file(&self) {
         let path = if self.log_file.trim().is_empty() {
             crate::infrastructure::storage::get_default_log_file_path()
@@ -705,10 +839,12 @@ impl DvdRipperApp {
         self.controller.open_file(&path);
     }
 
+    /// Persists the current file-logging toggle and log file path to configuration.
     pub fn save_logging_preference(&self) {
         self.save_persisted_preferences();
     }
 
+    /// Persists the current root output directory preference to configuration.
     pub fn save_current_output_dir_preference(&self) {
         self.save_persisted_preferences();
     }
@@ -717,7 +853,10 @@ impl DvdRipperApp {
     pub fn append_log(&mut self, line: impl Into<String>) {
         let line_str = line.into();
         if self.file_log_enabled && !self.log_file.trim().is_empty() {
-            let _ = crate::infrastructure::storage::append_to_log_file(Path::new(&self.log_file), &line_str);
+            let _ = crate::infrastructure::storage::append_to_log_file(
+                Path::new(&self.log_file),
+                &line_str,
+            );
         }
         self.logs.push_back(line_str);
         if self.logs.len() > 500 {
@@ -725,6 +864,7 @@ impl DvdRipperApp {
         }
     }
 
+    /// Resets all user-configurable encoding, path, engine, and logging settings to factory defaults.
     pub fn reset_to_defaults(&mut self) {
         let def = Self::default();
         self.simple_mode = def.simple_mode;
@@ -783,6 +923,7 @@ impl DvdRipperApp {
         self.spool_mode = def.spool_mode;
     }
 
+    /// Builds a [`crate::cli::EncodingOptions`] snapshot from the current GUI controls.
     pub fn build_encoding_options(&self) -> crate::cli::EncodingOptions {
         let non_empty = |s: &str| {
             let trimmed = s.trim();
@@ -832,10 +973,12 @@ impl DvdRipperApp {
         }
     }
 
+    /// Starts asynchronous optical disc scanning and automatic metadata detection.
     pub fn trigger_detection(&mut self) {
         self.trigger_detection_with_query(None);
     }
 
+    /// Recomputes formatted episode numbers and names for `detected_episodes` and refreshes completion marks.
     pub fn update_detected_episode_names(&mut self) {
         let show_name = self.effective_show_name();
         let season = self.season_number;
@@ -955,6 +1098,7 @@ impl DvdRipperApp {
         }
     }
 
+    /// Starts an online metadata search using the title currently entered in `film_name`.
     pub fn trigger_custom_search(&mut self) {
         let query = self.film_name.trim().to_string();
         if query.is_empty() {
@@ -965,12 +1109,14 @@ impl DvdRipperApp {
         self.trigger_detection_with_query(Some(query));
     }
 
+    /// Fetches full OMDb/IMDb metadata details for the selected IMDb candidate ID.
     pub fn select_candidate_by_id(&mut self, imdb_id: &str) {
         self.detecting = true;
         self.status_message = "Loading selected title details...".to_string();
         self.controller.start_search_lookup(imdb_id);
     }
 
+    /// Launches asynchronous disc inspection and metadata lookup, optionally overriding the search query.
     pub fn trigger_detection_with_query(&mut self, query_override: Option<String>) {
         if self.is_busy() {
             return;
@@ -989,6 +1135,7 @@ impl DvdRipperApp {
             .start_detection(&self.input_drive, query_override);
     }
 
+    /// Scans the optical drive asynchronously for TV series episode titles and chapter spans.
     pub fn trigger_tv_scan(&mut self) {
         if self.is_busy() {
             return;
@@ -1007,6 +1154,7 @@ impl DvdRipperApp {
         );
     }
 
+    /// Captures a preview JPEG frame asynchronously for the specified disc title number.
     pub fn trigger_thumbnail_preview(&mut self, title_num: u32) {
         if self.is_fetching_thumb || self.is_ripping {
             return;
@@ -1018,6 +1166,7 @@ impl DvdRipperApp {
             .start_thumbnail_preview(&self.input_drive, target_title);
     }
 
+    /// Starts an asynchronous 10-second optical drive read throughput benchmark.
     pub fn trigger_benchmark(&mut self) {
         if self.is_busy() {
             return;
@@ -1028,6 +1177,7 @@ impl DvdRipperApp {
         self.controller.start_benchmark(&self.input_drive);
     }
 
+    /// Generates a 10-second encoded video preview sample using the current encoding settings.
     pub fn trigger_preview_clip(&mut self) {
         if self.is_busy() {
             return;
@@ -1041,6 +1191,7 @@ impl DvdRipperApp {
             .start_preview_clip(&self.input_drive, self.title_number.max(1), args);
     }
 
+    /// Returns `true` if any unfinished job in the queue targets the same normalized optical drive path.
     pub fn has_queued_jobs_for_drive(&self, drive: &str) -> bool {
         let queue_repo = self.controller.container().job_queue_repo.clone();
         let jobs = queue_repo.list_jobs();
@@ -1051,6 +1202,7 @@ impl DvdRipperApp {
         })
     }
 
+    /// Enqueues the currently configured movie or TV disc extraction job into the batch job queue.
     pub fn enqueue_current_disc(&mut self) {
         let title = self
             .film_name_opt()
@@ -1088,6 +1240,7 @@ impl DvdRipperApp {
         self.status_message = format!("Added '{}' to batch job queue.", title);
     }
 
+    /// Launches an asynchronous Auto-CRF probe targeting 98% SSIM perceptual quality.
     pub fn trigger_auto_crf(&mut self) {
         if self.is_busy() {
             return;
@@ -1098,6 +1251,7 @@ impl DvdRipperApp {
             .start_auto_crf(&self.input_drive, self.title_number.max(1), &self.codec);
     }
 
+    /// Pops the next ready job from the batch queue, loads its parameters, and starts ripping it.
     pub fn start_next_queued_job(&mut self) {
         if self.is_ripping {
             return;
@@ -1125,7 +1279,10 @@ impl DvdRipperApp {
             self.queued_jobs = queue_repo.list_jobs();
             self.start_ripping();
             let _ = queue_repo.remove_job(&job.id);
-            let _ = crate::infrastructure::storage::job_queue::cleanup_job_spool(&job.id, Path::new(&self.out_dir));
+            let _ = crate::infrastructure::storage::job_queue::cleanup_job_spool(
+                &job.id,
+                Path::new(&self.out_dir),
+            );
             self.queued_jobs = queue_repo.list_jobs();
         } else {
             self.is_processing_queue = false;
@@ -1202,6 +1359,7 @@ impl DvdRipperApp {
         }
     }
 
+    /// Validates the source drive, builds a [`RipTaskSpecification`], and starts background ripping.
     pub fn start_ripping(&mut self) {
         if self.is_ripping {
             return;
@@ -1276,6 +1434,7 @@ impl DvdRipperApp {
         self.controller.start_ripping(spec);
     }
 
+    /// Cancels any active ripping or queue job, resets telemetry, and refreshes rip history.
     pub fn cancel_ripping(&mut self) {
         self.controller.cancel();
         self.is_ripping = false;
@@ -1327,6 +1486,7 @@ impl DvdRipperApp {
         }
     }
 
+    /// Drains pending background events, refreshes periodic drive/disc caches, and uploads pending image textures.
     pub fn poll_events(&mut self, ctx: &egui::Context) {
         self.process_events();
         self.refresh_system_caches_if_due();
@@ -1380,22 +1540,28 @@ impl DvdRipperApp {
         }
 
         if self.poster_texture.is_none()
+            && !self.poster_decode_failed
             && let Some(ref bytes) = self.raw_poster_bytes
         {
-            self.poster_texture = load_egui_texture_from_bytes(ctx, "movie_poster", bytes);
+            match load_egui_texture_from_bytes(ctx, "movie_poster", bytes) {
+                Some(tex) => self.poster_texture = Some(tex),
+                None => self.poster_decode_failed = true,
+            }
         }
 
         for (title_num, (bytes, texture)) in &mut self.title_thumbnails {
-            if texture.is_none() {
-                *texture = load_egui_texture_from_bytes(
-                    ctx,
-                    format!("title_thumb_{}", title_num),
-                    bytes,
-                );
+            if texture.is_none() && !bytes.is_empty() {
+                match load_egui_texture_from_bytes(ctx, format!("title_thumb_{}", title_num), bytes)
+                {
+                    Some(tex) => *texture = Some(tex),
+                    // Clear corrupt bytes so we do not re-attempt decoding on every UI frame
+                    None => bytes.clear(),
+                }
             }
         }
     }
 
+    /// Processes all queued [`ProgressEvent`] messages from the background controller channel.
     pub fn process_events(&mut self) {
         while let Some(event) = self.controller.poll_event() {
             match event {
@@ -1449,6 +1615,7 @@ impl DvdRipperApp {
                     self.rating = meta.rating.unwrap_or_default();
                     self.raw_poster_bytes = meta.poster_bytes;
                     self.poster_texture = None;
+                    self.poster_decode_failed = false;
                     if meta.is_series {
                         self.is_tv_mode = true;
                         let norm_dvd = normalize_dvd_path(&self.input_drive);
@@ -1622,35 +1789,53 @@ impl DvdRipperApp {
                             .unwrap_or_else(|| "Unknown DVD Rip".to_string())
                     });
 
-                    // Cache disc fingerprint with confirmed user-edited metadata
+                    // Cache disc fingerprint with confirmed user-edited metadata on a background
+                    // thread so optical drive reads & disk writes never stall the UI thread.
                     let dvd_path = normalize_dvd_path(&self.input_drive);
-                    let inspector = &self.controller.container().disc_inspector;
-                    if let Some(label) = inspector.read_volume_label(&dvd_path) {
+                    {
+                        let inspector = self.controller.container().disc_inspector.clone();
+                        let fp_dvd = dvd_path.clone();
+                        let film_name = self.film_name.clone();
+                        let film_year = self.film_year.parse().ok();
+                        let expected_runtime_secs = self.expected_runtime_secs;
                         let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
-                        let entry = crate::infrastructure::metadata::CachedDiscEntry {
-                            fingerprint: inspector.compute_fingerprint(&dvd_path),
-                            volume_label: Some(label),
-                            metadata: crate::domain::entities::media::FilmMetadata {
-                                title: self.film_name.clone(),
-                                year: self.film_year.parse().ok(),
-                                runtime_secs: self.expected_runtime_secs,
-                                poster_url: None,
-                                plot: non_empty(&self.plot),
-                                genre: non_empty(&self.genre),
-                                director: non_empty(&self.director),
-                                actors: non_empty(&self.actors),
-                                rating: non_empty(&self.rating),
-                                is_series: self.is_tv_mode,
-                                total_seasons: None,
-                                poster_bytes: self.raw_poster_bytes.clone(),
-                            },
-                            title_number: (self.title_number > 0).then_some(self.title_number),
-                            is_tv: self.is_tv_mode,
-                            season: self.is_tv_mode.then_some(self.season_number),
-                            cached_at: chrono::Local::now().to_rfc3339(),
-                        };
-                        let _ = crate::infrastructure::metadata::DiskFingerprintCache::new()
-                            .save_entry(&entry);
+                        let plot = non_empty(&self.plot);
+                        let genre = non_empty(&self.genre);
+                        let director = non_empty(&self.director);
+                        let actors = non_empty(&self.actors);
+                        let rating = non_empty(&self.rating);
+                        let is_tv_mode = self.is_tv_mode;
+                        let title_number = (self.title_number > 0).then_some(self.title_number);
+                        let season = self.is_tv_mode.then_some(self.season_number);
+                        std::thread::spawn(move || {
+                            if let Some(label) = inspector.read_volume_label(&fp_dvd) {
+                                let entry = crate::infrastructure::metadata::CachedDiscEntry {
+                                    fingerprint: inspector.compute_fingerprint(&fp_dvd),
+                                    volume_label: Some(label),
+                                    metadata: crate::domain::entities::media::FilmMetadata {
+                                        title: film_name,
+                                        year: film_year,
+                                        runtime_secs: expected_runtime_secs,
+                                        poster_url: None,
+                                        plot,
+                                        genre,
+                                        director,
+                                        actors,
+                                        rating,
+                                        is_series: is_tv_mode,
+                                        total_seasons: None,
+                                        poster_bytes: None,
+                                    },
+                                    title_number,
+                                    is_tv: is_tv_mode,
+                                    season,
+                                    cached_at: crate::domain::time::now_utc_rfc3339_str(),
+                                };
+                                let _ =
+                                    crate::infrastructure::metadata::DiskFingerprintCache::new()
+                                        .save_entry(&entry);
+                            }
+                        });
                     }
 
                     if self.is_processing_queue {
@@ -1665,11 +1850,11 @@ impl DvdRipperApp {
                         } else {
                             self.is_processing_queue = false;
                             if !self.no_eject {
-                                let _ = self
-                                    .controller
-                                    .container()
-                                    .tray_controller
-                                    .eject_tray(&dvd_path);
+                                let tray = self.controller.container().tray_controller.clone();
+                                let eject_path = dvd_path.clone();
+                                std::thread::spawn(move || {
+                                    let _ = tray.eject_tray(&eject_path);
+                                });
                             }
                             self.status_message = format!(
                                 "All queued jobs completed! Last saved to {}",
@@ -1696,6 +1881,7 @@ impl DvdRipperApp {
         }
     }
 
+    /// Renders the OMDb/IMDb search candidate modal and triggers metadata lookup when a candidate is selected.
     pub fn render_search_modal(&mut self, ctx: &egui::Context) {
         if let Some(imdb_id) = super::components::dialogs::render_search_modal(
             ctx,

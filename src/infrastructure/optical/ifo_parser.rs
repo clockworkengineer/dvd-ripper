@@ -15,9 +15,13 @@ use crate::domain::heuristics::TitleCellTopology;
 /// Single title record from `VIDEO_TS.IFO`'s `TT_SRPT` (Video Manager Title Search Pointer Table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmgTitleEntry {
+    /// Number of camera angles available for this title.
     pub angle_count: u8,
+    /// Number of chapters (parts-of-title / PTTs) in this title.
     pub num_chapters: u16,
+    /// Video Title Set number (`VTSN`, 1-based) containing this title.
     pub vtsn: u8,
+    /// Title number within its Video Title Set (`VTS_TTN`, 1-based).
     pub vts_ttn: u8,
 }
 
@@ -35,17 +39,20 @@ pub fn parse_vmg_title_table(data: &[u8]) -> Option<Vec<VmgTitleEntry>> {
         return None;
     }
     let sector_offset = u32::from_be_bytes([data[0xC4], data[0xC5], data[0xC6], data[0xC7]]);
-    let byte_offset = (sector_offset as usize) * 2048;
-    if byte_offset + 8 > data.len() {
+    let byte_offset = (sector_offset as usize).checked_mul(2048)?;
+    let header_end = byte_offset.checked_add(8)?;
+    if header_end > data.len() {
         return None;
     }
     let nr_titles = u16::from_be_bytes([data[byte_offset], data[byte_offset + 1]]) as usize;
-    if nr_titles == 0 || byte_offset + 8 + nr_titles * 12 > data.len() {
+    let table_bytes = nr_titles.checked_mul(12)?;
+    let table_end = header_end.checked_add(table_bytes)?;
+    if nr_titles == 0 || table_end > data.len() {
         return None;
     }
     let mut entries = Vec::with_capacity(nr_titles);
     for t in 0..nr_titles {
-        let entry_off = byte_offset + 8 + t * 12;
+        let entry_off = header_end + t * 12;
         entries.push(VmgTitleEntry {
             angle_count: data[entry_off + 1].max(1),
             num_chapters: u16::from_be_bytes([data[entry_off + 2], data[entry_off + 3]]),
@@ -67,9 +74,12 @@ pub fn resolve_pgc_offset(vts_data: &[u8], vts_ttn: u8) -> Option<(usize, usize)
         vts_data[0xCE],
         vts_data[0xCF],
     ]);
-    let pgciti_off = (pgciti_sec as usize) * 2048;
+    let pgciti_off = (pgciti_sec as usize).checked_mul(2048)?;
     let pgcn = resolve_vts_ttn_to_pgcn(vts_data, vts_ttn);
-    if pgciti_off + 8 + pgcn * 8 > vts_data.len() {
+    let table_end = pgciti_off
+        .checked_add(8)?
+        .checked_add(pgcn.checked_mul(8)?)?;
+    if pgcn == 0 || table_end > vts_data.len() {
         return None;
     }
     let pgc_entry_off = pgciti_off + 8 + (pgcn - 1) * 8;
@@ -79,19 +89,21 @@ pub fn resolve_pgc_offset(vts_data: &[u8], vts_ttn: u8) -> Option<(usize, usize)
         vts_data[pgc_entry_off + 6],
         vts_data[pgc_entry_off + 7],
     ]);
-    Some((pgcn, pgciti_off + (pgc_start_rel as usize)))
+    let pgc_off = pgciti_off.checked_add(pgc_start_rel as usize)?;
+    Some((pgcn, pgc_off))
 }
 
 /// Extracts `(first_sector, last_sector)` spans from a Program Chain's Cell Playback Table (`C_PBIT`).
 pub fn parse_pgc_cells(vts_data: &[u8], pgc_off: usize) -> Option<Vec<(u32, u32)>> {
-    if pgc_off + 0xEC > vts_data.len() {
+    if pgc_off.checked_add(0xEC)? > vts_data.len() {
         return None;
     }
     let nr_cells = vts_data[pgc_off + 3] as usize;
     let c_pbit_rel =
         u16::from_be_bytes([vts_data[pgc_off + 0xE8], vts_data[pgc_off + 0xE9]]) as usize;
-    let c_pbit_off = pgc_off + c_pbit_rel;
-    if c_pbit_rel == 0 || nr_cells == 0 || c_pbit_off + nr_cells * 24 > vts_data.len() {
+    let c_pbit_off = pgc_off.checked_add(c_pbit_rel)?;
+    let table_end = c_pbit_off.checked_add(nr_cells.checked_mul(24)?)?;
+    if c_pbit_rel == 0 || nr_cells == 0 || table_end > vts_data.len() {
         return None;
     }
     let mut cells = Vec::with_capacity(nr_cells);
@@ -145,24 +157,40 @@ pub fn resolve_vts_ttn_to_pgcn(vts_data: &[u8], vts_ttn: u8) -> usize {
     if ptt_srpt_sec == 0 {
         return fallback;
     }
-    let ptt_srpt_off = ptt_srpt_sec * 2048;
-    if ptt_srpt_off + 8 > vts_data.len() {
+    let Some(ptt_srpt_off) = ptt_srpt_sec.checked_mul(2048) else {
+        return fallback;
+    };
+    let Some(header_end) = ptt_srpt_off.checked_add(8) else {
+        return fallback;
+    };
+    if header_end > vts_data.len() {
         return fallback;
     }
     let nr_ttu = u16::from_be_bytes([vts_data[ptt_srpt_off], vts_data[ptt_srpt_off + 1]]) as usize;
     let ttn_idx = (vts_ttn as usize).saturating_sub(1);
-    if nr_ttu == 0 || ttn_idx >= nr_ttu || ptt_srpt_off + 8 + nr_ttu * 4 > vts_data.len() {
+    let Some(table_end) = nr_ttu
+        .checked_mul(4)
+        .and_then(|n| header_end.checked_add(n))
+    else {
+        return fallback;
+    };
+    if nr_ttu == 0 || ttn_idx >= nr_ttu || table_end > vts_data.len() {
         return fallback;
     }
-    let ptr_off = ptt_srpt_off + 8 + ttn_idx * 4;
+    let ptr_off = header_end + ttn_idx * 4;
     let ttu_rel = u32::from_be_bytes([
         vts_data[ptr_off],
         vts_data[ptr_off + 1],
         vts_data[ptr_off + 2],
         vts_data[ptr_off + 3],
     ]) as usize;
-    let first_ptt_off = ptt_srpt_off + ttu_rel;
-    if ttu_rel < 8 || first_ptt_off + 4 > vts_data.len() {
+    let Some(first_ptt_off) = ptt_srpt_off.checked_add(ttu_rel) else {
+        return fallback;
+    };
+    let Some(ptt_end) = first_ptt_off.checked_add(4) else {
+        return fallback;
+    };
+    if ttu_rel < 8 || ptt_end > vts_data.len() {
         return fallback;
     }
     let pgcn = u16::from_be_bytes([vts_data[first_ptt_off], vts_data[first_ptt_off + 1]]) as usize;
@@ -205,12 +233,17 @@ pub fn probe_dvd_titles_ifo(dvd_path: &Path) -> Option<Vec<DvdTitleInfo>> {
         && let Some(entries) = parse_vmg_title_table(&data)
     {
         let ifo_dir = ifo_path.parent().unwrap_or(dvd_path);
+        let mut vts_cache: std::collections::HashMap<u8, Option<Vec<u8>>> =
+            std::collections::HashMap::new();
         let mut titles = Vec::with_capacity(entries.len());
 
         for (t, entry) in entries.into_iter().enumerate() {
             let mut duration_secs = 0.0;
-            if let Some(vts_data) = find_vts_ifo_data(Some(ifo_dir), dvd_path, entry.vtsn)
-                && let Some((_, pgc_off)) = resolve_pgc_offset(&vts_data, entry.vts_ttn)
+            let vts_opt = vts_cache
+                .entry(entry.vtsn)
+                .or_insert_with(|| find_vts_ifo_data(Some(ifo_dir), dvd_path, entry.vtsn));
+            if let Some(vts_data) = vts_opt.as_deref()
+                && let Some((_, pgc_off)) = resolve_pgc_offset(vts_data, entry.vts_ttn)
                 && pgc_off + 8 <= vts_data.len()
             {
                 duration_secs = decode_bcd_duration_secs(
@@ -266,14 +299,19 @@ pub fn probe_dvd_cell_topologies_ifo(dvd_path: &Path) -> Option<Vec<TitleCellTop
     let entries = parse_vmg_title_table(&data)?;
 
     let ifo_dir = ifo_path.parent().unwrap_or(dvd_path);
+    let mut vts_cache: std::collections::HashMap<u8, Option<Vec<u8>>> =
+        std::collections::HashMap::new();
     let mut topologies = Vec::with_capacity(entries.len());
 
     for (t, entry) in entries.into_iter().enumerate() {
         let mut duration_secs = 0.0;
         let mut cell_sectors = Vec::new();
 
-        if let Some(vts_data) = find_vts_ifo_data(Some(ifo_dir), dvd_path, entry.vtsn)
-            && let Some((_, pgc_off)) = resolve_pgc_offset(&vts_data, entry.vts_ttn)
+        let vts_opt = vts_cache
+            .entry(entry.vtsn)
+            .or_insert_with(|| find_vts_ifo_data(Some(ifo_dir), dvd_path, entry.vtsn));
+        if let Some(vts_data) = vts_opt.as_deref()
+            && let Some((_, pgc_off)) = resolve_pgc_offset(vts_data, entry.vts_ttn)
             && pgc_off + 0xEC <= vts_data.len()
         {
             duration_secs = decode_bcd_duration_secs(
@@ -281,7 +319,7 @@ pub fn probe_dvd_cell_topologies_ifo(dvd_path: &Path) -> Option<Vec<TitleCellTop
                 vts_data[pgc_off + 5],
                 vts_data[pgc_off + 6],
             );
-            if let Some(cells) = parse_pgc_cells(&vts_data, pgc_off) {
+            if let Some(cells) = parse_pgc_cells(vts_data, pgc_off) {
                 cell_sectors = cells;
             }
         }
@@ -444,71 +482,71 @@ pub fn probe_title_details_ifo(dvd_path: &Path, title_num: u32) -> Option<TitleS
                 ));
             }
 
-                let pg_map_off = pgc_off + pg_map_rel;
-                let has_valid_pg_map = pg_map_rel > 0
-                    && nr_programs > 0
-                    && pg_map_off + (nr_programs as usize) <= vts_data.len()
-                    && (0..nr_programs as usize).all(|p| {
-                        let start_cell = vts_data[pg_map_off + p] as usize;
-                        start_cell >= 1 && start_cell <= nr_cells
-                    });
+            let pg_map_off = pgc_off + pg_map_rel;
+            let has_valid_pg_map = pg_map_rel > 0
+                && nr_programs > 0
+                && pg_map_off + (nr_programs as usize) <= vts_data.len()
+                && (0..nr_programs as usize).all(|p| {
+                    let start_cell = vts_data[pg_map_off + p] as usize;
+                    start_cell >= 1 && start_cell <= nr_cells
+                });
 
-                let mut cur_start = 0.0;
-                if has_valid_pg_map {
-                    let prog_count = nr_programs as usize;
-                    for p in 0..prog_count {
-                        let start_cell_idx = (vts_data[pg_map_off + p] as usize) - 1;
-                        let end_cell_idx = if p + 1 < prog_count {
-                            ((vts_data[pg_map_off + p + 1] as usize) - 1).max(start_cell_idx + 1)
-                        } else {
-                            nr_cells
-                        }
-                        .min(nr_cells);
-                        let prog_dur: f64 = cell_durations[start_cell_idx..end_cell_idx]
-                            .iter()
-                            .copied()
-                            .sum();
-                        if prog_dur > 0.0 {
-                            let ch_idx = (chapters.len() + 1) as u32;
-                            chapters.push(Chapter {
-                                index: ch_idx,
-                                start_secs: cur_start,
-                                end_secs: cur_start + prog_dur,
-                                title: format!("Chapter {:02}", ch_idx),
-                            });
-                            cur_start += prog_dur;
-                        }
+            let mut cur_start = 0.0;
+            if has_valid_pg_map {
+                let prog_count = nr_programs as usize;
+                for p in 0..prog_count {
+                    let start_cell_idx = (vts_data[pg_map_off + p] as usize) - 1;
+                    let end_cell_idx = if p + 1 < prog_count {
+                        ((vts_data[pg_map_off + p + 1] as usize) - 1).max(start_cell_idx + 1)
+                    } else {
+                        nr_cells
                     }
-                } else {
-                    for cell_dur in cell_durations {
-                        if cell_dur > 0.0 {
-                            let ch_idx = (chapters.len() + 1) as u32;
-                            chapters.push(Chapter {
-                                index: ch_idx,
-                                start_secs: cur_start,
-                                end_secs: cur_start + cell_dur,
-                                title: format!("Chapter {:02}", ch_idx),
-                            });
-                            cur_start += cell_dur;
-                        }
+                    .min(nr_cells);
+                    let prog_dur: f64 = cell_durations[start_cell_idx..end_cell_idx]
+                        .iter()
+                        .copied()
+                        .sum();
+                    if prog_dur > 0.0 {
+                        let ch_idx = (chapters.len() + 1) as u32;
+                        chapters.push(Chapter {
+                            index: ch_idx,
+                            start_secs: cur_start,
+                            end_secs: cur_start + prog_dur,
+                            title: format!("Chapter {:02}", ch_idx),
+                        });
+                        cur_start += prog_dur;
                     }
                 }
             } else {
-                let count = nr_programs.max(num_chapters).max(1);
-                let step = if duration_secs > 0.0 {
-                    duration_secs / (count as f64)
-                } else {
-                    300.0
-                };
-                for c in 1..=count {
-                    chapters.push(Chapter {
-                        index: c,
-                        start_secs: (c - 1) as f64 * step,
-                        end_secs: c as f64 * step,
-                        title: format!("Chapter {:02}", c),
-                    });
+                for cell_dur in cell_durations {
+                    if cell_dur > 0.0 {
+                        let ch_idx = (chapters.len() + 1) as u32;
+                        chapters.push(Chapter {
+                            index: ch_idx,
+                            start_secs: cur_start,
+                            end_secs: cur_start + cell_dur,
+                            title: format!("Chapter {:02}", ch_idx),
+                        });
+                        cur_start += cell_dur;
+                    }
                 }
             }
+        } else {
+            let count = nr_programs.max(num_chapters).max(1);
+            let step = if duration_secs > 0.0 {
+                duration_secs / (count as f64)
+            } else {
+                300.0
+            };
+            for c in 1..=count {
+                chapters.push(Chapter {
+                    index: c,
+                    start_secs: (c - 1) as f64 * step,
+                    end_secs: c as f64 * step,
+                    title: format!("Chapter {:02}", c),
+                });
+            }
+        }
     }
 
     Some(TitleStreamDetails {
