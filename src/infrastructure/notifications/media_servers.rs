@@ -248,4 +248,33 @@ mod tests {
         );
         let _ = handle.join();
     }
+
+    #[test]
+    fn test_media_server_debug_redaction_and_error_aggregation() {
+        let configured = MediaServerNotifier {
+            plex_url: Some("http://plex.local:32400".to_string()),
+            plex_token: Some("SUPER_SECRET_PLEX_TOK".to_string()),
+            jellyfin_url: Some("http://jf.local:8096".to_string()),
+            jellyfin_api_key: Some("SUPER_SECRET_JF_KEY".to_string()),
+            emby_url: Some("http://emby.local:8096".to_string()),
+            emby_api_key: Some("SUPER_SECRET_EMBY_KEY".to_string()),
+        };
+        let dbg = format!("{:?}", configured);
+        assert!(!dbg.contains("SUPER_SECRET_PLEX_TOK"));
+        assert!(!dbg.contains("SUPER_SECRET_JF_KEY"));
+        assert!(!dbg.contains("SUPER_SECRET_EMBY_KEY"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Invalid URLs fail fast without network retries and aggregate errors across all servers
+        let err = trigger_media_servers(
+            Some(("ftp://bad.plex", "tok")),
+            Some(("javascript:alert(1)", "k1")),
+            Some(("not-a-url", "k2")),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string().matches(';').count(), 2);
+
+        // No configured servers succeeds cleanly
+        assert!(trigger_media_servers(None, None, None).is_ok());
+    }
 }

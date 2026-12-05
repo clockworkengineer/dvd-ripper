@@ -298,3 +298,24 @@ pub(crate) fn render_swagger_docs_html() -> &'static str {
 </body>
 </html>"#
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_embedded_dashboard_and_swagger_html_structure() {
+        assert!(EMBEDDED_DASHBOARD_HTML.starts_with("<!DOCTYPE html>"));
+        assert!(EMBEDDED_DASHBOARD_HTML.contains("function escapeHtml("));
+        assert!(EMBEDDED_DASHBOARD_HTML.contains("/api/status"));
+        assert!(EMBEDDED_DASHBOARD_HTML.contains("/api/events"));
+        assert!(EMBEDDED_DASHBOARD_HTML.contains("/api/search"));
+
+        let docs = render_swagger_docs_html();
+        assert!(docs.starts_with("<!DOCTYPE html>"));
+        assert!(docs.contains("/api/openapi.json"));
+        // Self-contained viewer must not load external CDN scripts
+        assert!(!docs.contains("https://"));
+        assert!(!docs.contains("http://"));
+    }
+}

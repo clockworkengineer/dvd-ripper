@@ -187,4 +187,37 @@ mod tests {
         let std_err: &dyn std::error::Error = &err;
         assert!(std_err.source().is_none());
     }
+
+    #[test]
+    fn test_dvd_error_remaining_variants_and_is_cancelled() {
+        let unsupported = DvdError::UnsupportedCapability("chapters".to_string());
+        assert_eq!(unsupported.to_string(), "Unsupported capability: chapters");
+
+        let cfg = DvdError::Config("invalid crf".to_string());
+        assert_eq!(cfg.to_string(), "Configuration error: invalid crf");
+
+        let sub = DvdError::Subprocess {
+            program: "ffmpeg".to_string(),
+            message: "exit code 1".to_string(),
+        };
+        assert_eq!(sub.to_string(), "Subprocess 'ffmpeg' failed: exit code 1");
+
+        // 1. Atomic cancellation flag triggers cancellation even for generic errors
+        let flag = Arc::new(AtomicBool::new(true));
+        let generic_err = anyhow::anyhow!("disk read timeout");
+        assert!(DvdError::is_cancelled(&generic_err, Some(&flag)));
+
+        // 2. Unset flag + chained DvdError::Cancelled triggers cancellation
+        flag.store(false, Ordering::Release);
+        let chained = anyhow::Error::new(DvdError::Cancelled).context("while ripping title 1");
+        assert!(DvdError::is_cancelled(&chained, Some(&flag)));
+
+        // 3. String heuristic matches case-insensitive "cancel"
+        let msg_cancel = anyhow::anyhow!("User CANCELLED the operation");
+        assert!(DvdError::is_cancelled(&msg_cancel, None));
+
+        // 4. Non-cancelled error returns false
+        assert!(!DvdError::is_cancelled(&generic_err, Some(&flag)));
+        assert!(!DvdError::is_cancelled(&generic_err, None));
+    }
 }

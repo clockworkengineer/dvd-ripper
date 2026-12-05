@@ -174,4 +174,34 @@ mod tests {
                 .contains("Disk Space Guard Safeguard Triggered")
         );
     }
+
+    #[test]
+    fn test_resolve_nearest_existing_dir_and_fallback_guard() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let dir = TestTempDir::new("disk_guard_ancestors");
+        let deep_nonexistent = dir.path().join("a").join("b").join("c");
+        let resolved = resolve_nearest_existing_dir(&deep_nonexistent);
+        assert_eq!(resolved, dir.path());
+
+        let empty_resolved = resolve_nearest_existing_dir(Path::new(""));
+        assert!(empty_resolved.exists());
+
+        let rel_resolved = resolve_nearest_existing_dir(Path::new("nonexistent_rel_subdir_xyz"));
+        assert!(rel_resolved.exists());
+
+        // check_disk_space_guard_with_fallback returns primary when threshold is 0
+        let chosen =
+            check_disk_space_guard_with_fallback(dir.path(), Some(Path::new(".")), 0).unwrap();
+        assert_eq!(chosen, dir.path());
+
+        // When both primary and fallback fail impossible threshold, returns error
+        let both_fail =
+            check_disk_space_guard_with_fallback(dir.path(), Some(Path::new(".")), u64::MAX);
+        assert!(both_fail.is_err());
+
+        // Without fallback, returns primary error
+        let no_fb = check_disk_space_guard_with_fallback(dir.path(), None, u64::MAX);
+        assert!(no_fb.is_err());
+    }
 }

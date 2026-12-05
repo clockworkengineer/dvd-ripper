@@ -107,4 +107,47 @@ mod tests {
         // Mark ejected works cleanly
         monitor.mark_ejected(path);
     }
+
+    #[test]
+    fn test_polling_media_monitor_arrival_dedup_eject_and_wait_for_disc() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let dir = TestTempDir::new("media_monitor_arrival");
+        let drive_dir = dir.path().join("virtual_drive");
+        std::fs::create_dir_all(&drive_dir).unwrap();
+
+        let monitor = PollingMediaMonitor::new();
+        // No VIDEO_TS directory yet -> None
+        assert!(monitor.check_for_arrival(&drive_dir).is_none());
+
+        // Creating VIDEO_TS triggers a single arrival event
+        let video_ts = drive_dir.join("VIDEO_TS");
+        std::fs::create_dir_all(&video_ts).unwrap();
+        let ev1 = monitor.check_for_arrival(&drive_dir).unwrap();
+        assert_eq!(ev1.drive_path, drive_dir);
+
+        // Subsequent poll while still loaded deduplicates -> None
+        assert!(monitor.check_for_arrival(&drive_dir).is_none());
+
+        // mark_ejected resets loaded state so next poll fires again
+        monitor.mark_ejected(&drive_dir);
+        let cancel = AtomicBool::new(false);
+        let waited = monitor
+            .wait_for_disc(&drive_dir, Duration::from_millis(5), &cancel)
+            .unwrap();
+        assert!(waited.is_some());
+
+        // Removing VIDEO_TS clears loaded state automatically
+        std::fs::remove_dir_all(&video_ts).unwrap();
+        assert!(monitor.check_for_arrival(&drive_dir).is_none());
+
+        // Pre-cancelled wait_for_disc returns Ok(None) immediately
+        let pre_cancel = AtomicBool::new(true);
+        assert_eq!(
+            monitor
+                .wait_for_disc(&drive_dir, Duration::from_millis(5), &pre_cancel)
+                .unwrap(),
+            None
+        );
+    }
 }

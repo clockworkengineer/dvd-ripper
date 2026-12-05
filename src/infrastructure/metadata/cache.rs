@@ -231,4 +231,63 @@ mod tests {
         assert_eq!(loaded.title_number, Some(1));
         assert_eq!(loaded.volume_label.as_deref(), Some("ALIENS_SE"));
     }
+
+    #[test]
+    fn test_disc_cache_corrupt_backup_listing_order_and_repository_trait() {
+        let dir = TestTempDir::new("disc_cache_corrupt_and_sort");
+        let cache_file = dir.file("disc_cache.json");
+        std::fs::write(&cache_file, b"{corrupt_json").unwrap();
+
+        let cache = DiskFingerprintCache::with_path(&cache_file);
+        // Corrupt file is backed up and treated as empty map
+        assert!(cache.lookup("disc_abc").is_none());
+        assert!(cache_file.with_extension("corrupt.json").exists());
+
+        let older = CachedDiscEntry {
+            fingerprint: "disc_older".to_string(),
+            volume_label: None,
+            metadata: FilmMetadata {
+                title: "Older Movie".to_string(),
+                year: Some(1990),
+                ..Default::default()
+            },
+            title_number: Some(1),
+            is_tv: false,
+            season: None,
+            cached_at: "2024-01-01T00:00:00Z".to_string(),
+        };
+        let newer = CachedDiscEntry {
+            fingerprint: "disc_newer".to_string(),
+            volume_label: Some("NEWER".to_string()),
+            metadata: FilmMetadata {
+                title: "Newer Series".to_string(),
+                year: Some(2024),
+                is_series: true,
+                ..Default::default()
+            },
+            title_number: Some(2),
+            is_tv: true,
+            season: Some(1),
+            cached_at: "2026-06-01T12:00:00Z".to_string(),
+        };
+        cache.save_entry(&older).unwrap();
+        cache.save_entry(&newer).unwrap();
+
+        // list_all_entries sorts descending by cached_at
+        let all = cache.list_all_entries();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].fingerprint, "disc_newer");
+        assert_eq!(all[1].fingerprint, "disc_older");
+
+        // DiscFingerprintRepository trait methods delegate cleanly
+        let repo: &dyn DiscFingerprintRepository = &cache;
+        let meta = FilmMetadata {
+            title: "Trait Saved".to_string(),
+            year: Some(2001),
+            ..Default::default()
+        };
+        repo.save_fingerprint("disc_trait_1", &meta).unwrap();
+        let fetched = repo.lookup_fingerprint("disc_trait_1").unwrap();
+        assert_eq!(fetched.title, "Trait Saved");
+    }
 }

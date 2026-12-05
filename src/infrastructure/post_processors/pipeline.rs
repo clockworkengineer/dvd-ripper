@@ -250,4 +250,113 @@ mod tests {
             vec!["first", "failing_second", "third"]
         );
     }
+
+    #[test]
+    fn test_pipeline_error_policies_insert_before_and_production_builder() {
+        use std::sync::Mutex;
+
+        struct TaggedStage {
+            name: &'static str,
+            fail: bool,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl PostProcessor for TaggedStage {
+            fn process(&self, _ctx: &PostProcessContext) -> Result<()> {
+                self.log.lock().unwrap().push(self.name);
+                if self.fail {
+                    Err(anyhow!("{} failed", self.name))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let ctx = PostProcessContext::new(
+            Some(PathBuf::from("movie.mkv")),
+            "Policy Test",
+            PathBuf::from("D:\\"),
+        );
+
+        // 1. CollectErrors executes all stages and returns combined error
+        let log_collect = Arc::new(Mutex::new(Vec::new()));
+        let mut collect_pipe =
+            PostProcessingPipeline::empty().with_error_policy(PipelineErrorPolicy::CollectErrors);
+        assert_eq!(
+            collect_pipe.error_policy(),
+            PipelineErrorPolicy::CollectErrors
+        );
+        collect_pipe.add_processor(Box::new(TaggedStage {
+            name: "s1_fail",
+            fail: true,
+            log: log_collect.clone(),
+        }));
+        collect_pipe.add_processor(Box::new(TaggedStage {
+            name: "s2_ok",
+            fail: false,
+            log: log_collect.clone(),
+        }));
+        collect_pipe.add_processor(Box::new(TaggedStage {
+            name: "s3_fail",
+            fail: true,
+            log: log_collect.clone(),
+        }));
+        // insert_before(0, ...) prepends; insert_before(999, ...) clamps to end
+        collect_pipe.insert_before(
+            0,
+            Box::new(TaggedStage {
+                name: "s0_pre",
+                fail: false,
+                log: log_collect.clone(),
+            }),
+        );
+        collect_pipe.insert_before(
+            999,
+            Box::new(TaggedStage {
+                name: "s4_end",
+                fail: false,
+                log: log_collect.clone(),
+            }),
+        );
+        assert_eq!(collect_pipe.stage_count(), 5);
+
+        let err = collect_pipe.process(&ctx).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("2 error(s)"));
+        assert!(msg.contains("s1_fail failed"));
+        assert!(msg.contains("s3_fail failed"));
+        assert_eq!(
+            *log_collect.lock().unwrap(),
+            vec!["s0_pre", "s1_fail", "s2_ok", "s3_fail", "s4_end"]
+        );
+
+        // 2. FailFast stops immediately on first error
+        let log_ff = Arc::new(Mutex::new(Vec::new()));
+        let ff_pipe = PostProcessingPipeline::new(vec![
+            Box::new(TaggedStage {
+                name: "first_ok",
+                fail: false,
+                log: log_ff.clone(),
+            }),
+            Box::new(TaggedStage {
+                name: "second_fail",
+                fail: true,
+                log: log_ff.clone(),
+            }),
+            Box::new(TaggedStage {
+                name: "third_skipped",
+                fail: false,
+                log: log_ff.clone(),
+            }),
+        ])
+        .with_error_policy(PipelineErrorPolicy::FailFast);
+        assert_eq!(ff_pipe.error_policy(), PipelineErrorPolicy::FailFast);
+        let ff_err = ff_pipe.process(&ctx).unwrap_err();
+        assert!(ff_err.to_string().contains("second_fail failed"));
+        assert_eq!(*log_ff.lock().unwrap(), vec!["first_ok", "second_fail"]);
+
+        // 3. build_production registers all 8 standard stages
+        let prod = PostProcessingPipeline::build_production(None);
+        assert_eq!(prod.stage_count(), 8);
+        assert_eq!(prod.error_policy(), PipelineErrorPolicy::BestEffortLog);
+    }
 }

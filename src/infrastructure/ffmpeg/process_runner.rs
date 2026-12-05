@@ -782,4 +782,197 @@ mod tests {
         );
         assert!(res.is_err());
     }
+
+    #[test]
+    fn test_rip_evaluation_context_all_failure_and_batch_branches() {
+        let out = Path::new("movie.mkv");
+        let base = RipEvaluationContext {
+            exit_status_success: true,
+            exit_code: Some(0),
+            output_size: 40_000_000, // 40 MB: valid for batch (>=30MB), small for movie (<50MB)
+            last_progress_secs: 1800.0,
+            total_seconds: Some(1800.0),
+            demux_error: false,
+            empty_output: false,
+            css_error: false,
+            resolved_title: 3,
+            output_path: out,
+            last_error_lines: &[],
+            is_batch: false,
+        };
+
+        // 1. CSS encryption error takes precedence
+        let css = RipEvaluationContext {
+            css_error: true,
+            ..base.clone()
+        };
+        match css.evaluate() {
+            RipOutcome::FatalError(msg) => assert!(msg.contains("libdvdcss")),
+            other => panic!("Expected CSS FatalError, got {:?}", other),
+        }
+
+        // 2. Batch threshold (30 MB) allows TrailingSectorNotice at 40 MB; non-batch (50 MB) rejects it
+        let mut batch_trailing = base.clone();
+        batch_trailing.exit_status_success = false;
+        batch_trailing.exit_code = Some(1);
+        batch_trailing.is_batch = true;
+        assert!(matches!(
+            batch_trailing.evaluate(),
+            RipOutcome::TrailingSectorNotice {
+                exit_code: Some(1),
+                ..
+            }
+        ));
+
+        let mut movie_small = batch_trailing.clone();
+        movie_small.is_batch = false;
+        let errs = vec!["IO read error".to_string()];
+        movie_small.last_error_lines = &errs;
+        match movie_small.evaluate() {
+            RipOutcome::FatalError(msg) => {
+                assert!(msg.contains("non-zero status code"));
+                assert!(msg.contains("IO read error"));
+            }
+            other => panic!("Expected non-zero FatalError, got {:?}", other),
+        }
+
+        // 3. Premature demux error on small file reports early stop message
+        let mut demux_early = base.clone();
+        demux_early.demux_error = true;
+        match demux_early.evaluate() {
+            RipOutcome::FatalError(msg) => assert!(msg.contains("stopped early")),
+            other => panic!("Expected premature demux FatalError, got {:?}", other),
+        }
+
+        // 4. Zero-byte output with exit_status_success=true triggers fallback FatalError
+        let zero_out = RipEvaluationContext {
+            output_size: 0,
+            ..base.clone()
+        };
+        match zero_out.evaluate() {
+            RipOutcome::FatalError(msg) => {
+                assert!(msg.contains("did not produce a valid rip"));
+            }
+            other => panic!("Expected zero-size FatalError, got {:?}", other),
+        }
+
+        // 5. Empty output flag triggers FatalError even if output_size > 0
+        let empty = RipEvaluationContext {
+            empty_output: true,
+            ..base
+        };
+        assert!(matches!(empty.evaluate(), RipOutcome::FatalError(_)));
+    }
+
+    #[test]
+    fn test_stream_ffmpeg_command_with_progress_success_failure_and_cancel() {
+        use crate::domain::ports::testing::TestTempDir;
+        use std::sync::Mutex;
+
+        struct RecordingObs {
+            progress: Mutex<Vec<(f64, String, String)>>,
+            logs: Mutex<Vec<String>>,
+        }
+        impl ProgressObserver for RecordingObs {
+            fn on_progress(&self, percent: f64, fps: &str, speed: &str) {
+                self.progress
+                    .lock()
+                    .unwrap()
+                    .push((percent, fps.to_string(), speed.to_string()));
+            }
+            fn on_log(&self, line: &str) {
+                self.logs.lock().unwrap().push(line.to_string());
+            }
+        }
+
+        let dir = TestTempDir::new("stream_ffmpeg_prog");
+        #[cfg(target_os = "windows")]
+        let (ok_script, fail_script) = {
+            let ok = dir.file("ok_ffmpeg.bat");
+            std::fs::write(
+                &ok,
+                "@echo   Duration: 00:01:40.00, start: 0.0 1>&2\r\n@echo [info] encoding started 1>&2\r\n@echo frame= 100 fps= 50.0 time=00:00:50.00 speed=2.0x 1>&2\r\n@exit /b 0\r\n",
+            )
+            .unwrap();
+            let fail = dir.file("fail_ffmpeg.bat");
+            std::fs::write(&fail, "@echo Error: bad codec 1>&2\r\n@exit /b 1\r\n").unwrap();
+            (ok, fail)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (ok_script, fail_script) = {
+            use std::os::unix::fs::PermissionsExt;
+            let ok = dir.file("ok_ffmpeg.sh");
+            std::fs::write(
+                &ok,
+                "#!/bin/sh\necho '  Duration: 00:01:40.00, start: 0.0' >&2\necho '[info] encoding started' >&2\necho 'frame= 100 fps= 50.0 time=00:00:50.00 speed=2.0x' >&2\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fail = dir.file("fail_ffmpeg.sh");
+            std::fs::write(&fail, "#!/bin/sh\necho 'Error: bad codec' >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (ok, fail)
+        };
+
+        // 1. Success path maps 50% of 100s into progress_range (50.0, 100.0) -> 75.0%
+        let out_file = dir.file("out.mkv");
+        std::fs::write(&out_file, b"stale partial").unwrap();
+        let obs = RecordingObs {
+            progress: Mutex::new(Vec::new()),
+            logs: Mutex::new(Vec::new()),
+        };
+        let res = stream_ffmpeg_command_with_progress(
+            Command::new(&ok_script),
+            "stub-ffmpeg",
+            &out_file,
+            None,
+            (50.0, 100.0),
+            Some("[Stage 2]"),
+            Some(&obs),
+            None,
+        );
+        assert!(res.is_ok());
+        assert!(!out_file.exists()); // stale file removed before spawn
+        let prog = obs.progress.lock().unwrap();
+        assert_eq!(prog.len(), 1);
+        assert!((prog[0].0 - 75.0).abs() < 0.01);
+        assert_eq!(prog[0].1, "50.0");
+        assert_eq!(prog[0].2, "[Stage 2] 2.0x");
+        assert!(
+            obs.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("[info]"))
+        );
+
+        // 2. Non-zero exit removes partial file and returns Err
+        let err = stream_ffmpeg_command_with_progress(
+            Command::new(&fail_script),
+            "stub-ffmpeg",
+            &out_file,
+            Some(100.0),
+            (0.0, 100.0),
+            None,
+            Some(&obs),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("non-zero code"));
+
+        // 3. Pre-set cancel_flag cancels promptly
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel_err = stream_ffmpeg_command_with_progress(
+            Command::new(&ok_script),
+            "stub-ffmpeg",
+            &out_file,
+            Some(100.0),
+            (0.0, 100.0),
+            None,
+            None,
+            Some(cancel),
+        )
+        .unwrap_err();
+        assert!(cancel_err.to_string().contains("cancelled"));
+    }
 }

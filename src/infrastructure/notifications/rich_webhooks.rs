@@ -167,4 +167,41 @@ mod tests {
         assert!(payload.contains("Pulp Fiction"));
         assert!(payload.contains("<b>Status:</b> Started"));
     }
+
+    #[test]
+    fn test_rich_webhooks_all_status_visuals_minimal_fields_and_html_escaping() {
+        // Discord embed across failed/cancelled/unknown statuses and without optional fields
+        for (status, expected_color, expected_icon) in [
+            ("Failed", 0xe74c3c, "❌"),
+            ("Cancelled", 0x95a5a6, "🛑"),
+            ("Detected", 0x9b59b6, "📀"),
+        ] {
+            let raw = build_discord_rich_embed("Disc", status, "Msg", Some("  "), None, None, None);
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let embed = &parsed["embeds"][0];
+            assert_eq!(embed["color"].as_u64(), Some(expected_color as u64));
+            assert!(
+                embed["fields"][0]["value"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected_icon)
+            );
+            assert_eq!(embed["fields"].as_array().unwrap().len(), 1);
+            assert!(embed.get("thumbnail").is_none());
+        }
+
+        // Telegram escapes HTML special characters in title, status, message, and duration
+        let tg_raw = build_telegram_html_payload(
+            "999",
+            "Tom & Jerry <Special>",
+            "Error",
+            "Bad <tag> & >",
+            None,
+        );
+        let tg: serde_json::Value = serde_json::from_str(&tg_raw).unwrap();
+        let text = tg["text"].as_str().unwrap();
+        assert!(text.contains("Tom &amp; Jerry &lt;Special&gt;"));
+        assert!(text.contains("Bad &lt;tag&gt; &amp; &gt;"));
+        assert!(!text.contains("<b>Duration:</b>"));
+    }
 }

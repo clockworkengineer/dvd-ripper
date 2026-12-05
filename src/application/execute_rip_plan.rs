@@ -572,4 +572,116 @@ mod tests {
         };
         assert!(low_uc.execute(&low_req, None, None).is_err());
     }
+
+    #[test]
+    fn test_execute_rip_plan_single_tv_episode_boxset_offset_and_fallback_dir() {
+        use crate::domain::ports::queue::BoxSetRepository;
+        use crate::domain::ports::storage::DiskSpaceGuard;
+        use crate::domain::ports::transcoder::NoopProgressObserver;
+
+        // Custom disk guard that rejects primary path but accepts fallback path
+        struct PrimaryRejectingGuard(PathBuf);
+        impl DiskSpaceGuard for PrimaryRejectingGuard {
+            fn check_free_space(&self, path: &Path, _min_free_gb: u64) -> Result<()> {
+                if path.starts_with(&self.0) {
+                    Err(anyhow!("primary disk full"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let tmp = TestTempDir::new("rip_plan_tv_single");
+        let primary_dir = tmp.path().join("full_drive");
+        let fallback_dir = tmp.path().join("spare_drive");
+        std::fs::create_dir_all(&primary_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let boxset = Arc::new(InMemoryBoxSetRepository::new());
+        boxset.record_episodes_ripped("The Office", 1, 3); // next episode becomes 4
+
+        let override_tx = Arc::new(MockTranscoder::new());
+        let tv_meta = Arc::new(MockTvMetadataProvider::default());
+        let container = Arc::new(
+            AppContainer::builder("ffmpeg")
+                .with_transcoder(Arc::new(MockTranscoder::new()))
+                .with_metadata_provider(Arc::new(MockMetadataProvider::new()))
+                .with_tv_metadata_provider(tv_meta)
+                .with_fingerprint_repo(Arc::new(InMemoryFingerprintRepository::new()))
+                .with_drive_detector(Arc::new(MockDriveDetector::default()))
+                .with_disc_inspector(Arc::new(MockDiscInspector::default()))
+                .with_tray_controller(Arc::new(MockTrayController::new()))
+                .with_acoustic_supervisor(Arc::new(MockAcousticSupervisor::new()))
+                .with_drive_benchmark(Arc::new(MockDriveBenchmarkService::new()))
+                .with_thumbnail_extractor(Arc::new(MockThumbnailExtractor::new()))
+                .with_stream_prober(Arc::new(MockStreamProber::new()))
+                .with_video_analyzer(Arc::new(MockVideoAnalyzer::new()))
+                .with_iso_archiver(Arc::new(MockIsoArchiver::new()))
+                .with_notifier(Arc::new(RecordingNotifier::new()))
+                .with_post_processor(Arc::new(RecordingPostProcessor::new()))
+                .with_history_repo(Arc::new(InMemoryHistoryRepository::new()))
+                .with_job_queue_repo(Arc::new(InMemoryJobQueueRepository::new()))
+                .with_boxset_repo(boxset)
+                .with_disk_guard(Arc::new(PrimaryRejectingGuard(primary_dir.clone())))
+                .with_dialog_service(Arc::new(MockFileDialogService::new()))
+                .with_rosetta_registry(Arc::new(InMemoryRosettaRegistry::new()))
+                .build(),
+        );
+
+        let uc =
+            ExecuteRipPlanUseCase::new(container).with_transcoder_override(override_tx.clone());
+
+        let mut args = Args::default();
+        args.out_dir = primary_dir.to_string_lossy().to_string();
+        args.fallback_out_dir = Some(fallback_dir.to_string_lossy().to_string());
+        args.tv = true;
+        args.all_episodes = false;
+        args.auto_boxset = true;
+        args.season = 1;
+        args.start_episode = 1;
+        args.title = 2;
+        args.min_free_gb = 5;
+
+        let req = RipPlanRequest {
+            args,
+            dvd_path: PathBuf::from("D:\\"),
+            title_name: Some("The Office".to_string()),
+            title_year: Some(2005),
+            volume_label: None,
+            expected_runtime_secs: Some(1320.0),
+            poster_bytes: None,
+            detected_episodes: vec![],
+            tv_batch_extension_override: None,
+            run_post_processor: false,
+            run_ocr_sidecar: false,
+        };
+
+        let outcome = uc.execute(&req, Some(&NoopProgressObserver), None).unwrap();
+        assert_eq!(outcome.ripped_episodes, 1);
+        assert_eq!(override_tx.calls().len(), 1);
+        let out_path = outcome.last_output_file.unwrap();
+        assert!(out_path.starts_with(&fallback_dir));
+        assert!(out_path.to_string_lossy().contains("S01E04"));
+
+        // Empty episode list in all_episodes mode returns descriptive error
+        let mut empty_tv_args = Args::default();
+        empty_tv_args.out_dir = fallback_dir.to_string_lossy().to_string();
+        empty_tv_args.tv = true;
+        empty_tv_args.all_episodes = true;
+        let empty_req = RipPlanRequest {
+            args: empty_tv_args,
+            dvd_path: PathBuf::from("D:\\"),
+            title_name: Some("Empty Show".to_string()),
+            title_year: None,
+            volume_label: None,
+            expected_runtime_secs: None,
+            poster_bytes: vec![].into(),
+            detected_episodes: vec![],
+            tv_batch_extension_override: Some("mkv".to_string()),
+            run_post_processor: false,
+            run_ocr_sidecar: false,
+        };
+        let err = uc.execute(&empty_req, None, None).unwrap_err();
+        assert!(err.to_string().contains("No valid TV episode titles"));
+    }
 }

@@ -209,4 +209,35 @@ mod tests {
         assert!(tracker.reset_tracker(show, 1));
         assert_eq!(tracker.get_next_episode(show, 1), 1);
     }
+
+    #[test]
+    fn test_boxset_case_insensitivity_multi_season_and_missing_reset() {
+        let temp = TestTempDir::new("boxsets_edges");
+        let file = temp.file("boxsets.json");
+        let tracker = FileBoxSetEpisodeTracker::with_path(&file);
+
+        // Case-insensitive & punctuation-normalized matching for same show/season
+        assert_eq!(tracker.record_episodes_ripped("Star Trek: TNG", 1, 4), 4);
+        assert_eq!(tracker.get_next_episode("star trek tng", 1), 5);
+        assert_eq!(tracker.record_episodes_ripped("STAR TREK TNG", 1, 4), 8);
+
+        // Distinct season tracked independently
+        assert_eq!(tracker.get_next_episode("Star Trek: TNG", 2), 1);
+        assert_eq!(tracker.record_episodes_ripped("Star Trek: TNG", 2, 3), 3);
+
+        let all = tracker.list_boxsets();
+        let s1 = all.iter().find(|r| r.season == 1).unwrap();
+        assert_eq!(s1.total_discs_ripped, 2);
+        assert_eq!(s1.last_episode, 8);
+        let s2 = all.iter().find(|r| r.season == 2).unwrap();
+        assert_eq!(s2.total_discs_ripped, 1);
+        assert_eq!(s2.last_episode, 3);
+
+        // Resetting nonexistent show/season returns false
+        assert!(!tracker.reset_tracker("Nonexistent Show", 9));
+        // Resetting season 1 leaves season 2 intact
+        assert!(tracker.reset_tracker("star trek tng", 1));
+        assert_eq!(tracker.get_next_episode("Star Trek: TNG", 1), 1);
+        assert_eq!(tracker.get_next_episode("Star Trek: TNG", 2), 4);
+    }
 }

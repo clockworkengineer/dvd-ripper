@@ -138,4 +138,49 @@ mod tests {
         assert_eq!(parse_utc_timestamp_secs("1969-12-31 23:59:59"), None);
         assert_eq!(parse_utc_timestamp_secs("invalid"), None);
     }
+
+    #[test]
+    fn test_civil_calendar_pre_epoch_century_rules_and_parse_validation() {
+        // Pre-epoch date (negative days since 1970-01-01)
+        let pre_epoch = days_from_civil(1969, 12, 31);
+        assert_eq!(pre_epoch, -1);
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+
+        // 1900 is NOT a leap year; 2000 IS a leap year
+        assert_eq!(
+            days_from_civil(1900, 3, 1) - days_from_civil(1900, 2, 28),
+            1
+        );
+        assert_eq!(
+            days_from_civil(2000, 3, 1) - days_from_civil(2000, 2, 28),
+            2
+        );
+        assert_eq!(civil_from_days(days_from_civil(2000, 2, 29)), (2000, 2, 29));
+
+        // Fractional seconds and timezone suffix stripping
+        assert_eq!(
+            parse_utc_timestamp_secs("2024-02-29T12:34:56.789Z"),
+            Some(1_709_210_096)
+        );
+        assert_eq!(
+            parse_utc_timestamp_secs("2024-02-29T12:34:56+00:00"),
+            Some(1_709_210_096)
+        );
+
+        // Out-of-bounds month/day/hour/min/sec rejected
+        assert_eq!(parse_utc_timestamp_secs("2024-00-10 00:00:00"), None);
+        assert_eq!(parse_utc_timestamp_secs("2024-13-10 00:00:00"), None);
+        assert_eq!(parse_utc_timestamp_secs("2024-01-00 00:00:00"), None);
+        assert_eq!(parse_utc_timestamp_secs("2024-01-32 00:00:00"), None);
+        assert_eq!(parse_utc_timestamp_secs("2024-01-10 24:00:00"), None);
+        assert_eq!(parse_utc_timestamp_secs("2024-01-10 00:60:00"), None);
+        assert_eq!(parse_utc_timestamp_secs("2024-01-10 00:00:60"), None);
+
+        // Current time helpers produce valid parseable UTC strings
+        let utc = now_utc_timestamp_str();
+        let rfc = now_utc_rfc3339_str();
+        assert!(parse_utc_timestamp_secs(&utc).is_some());
+        assert!(rfc.ends_with('Z'));
+        assert!(parse_utc_timestamp_secs(&rfc).is_some());
+    }
 }

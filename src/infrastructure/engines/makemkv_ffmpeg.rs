@@ -255,4 +255,123 @@ mod tests {
         assert!(args.contains(&"copy".to_string()));
         assert!(args.contains(&"-c:a".to_string()));
     }
+
+    #[test]
+    fn test_makemkv_ffmpeg_capabilities_with_makemkv_and_pipeline_stages() {
+        use crate::domain::ports::testing::TestTempDir;
+        use std::sync::Mutex;
+
+        struct CaptureObserver {
+            progress: Mutex<Vec<(f64, String)>>,
+            logs: Mutex<Vec<String>>,
+        }
+        impl ProgressObserver for CaptureObserver {
+            fn on_progress(&self, percent: f64, _fps: &str, speed: &str) {
+                self.progress
+                    .lock()
+                    .unwrap()
+                    .push((percent, speed.to_string()));
+            }
+            fn on_log(&self, line: &str) {
+                self.logs.lock().unwrap().push(line.to_string());
+            }
+        }
+
+        let inner = MakeMkvTranscoder::new("nonexistent_makemkv_xyz");
+        let pipe = MakeMkvFfmpegTranscoder::with_makemkv(
+            inner,
+            "nonexistent_ffmpeg_xyz",
+            TranscodeOptions::default(),
+        );
+        let caps = pipe.capabilities();
+        assert_eq!(caps.engine_name, "makemkv+ffmpeg");
+        assert!(!caps.supports_chapter_ranges);
+        assert!(caps.supports_live_progress);
+        assert!(caps.supports_hardware_accel);
+        assert!(!caps.supports_lossless_passthrough);
+
+        let dir = TestTempDir::new("makemkv_ffmpeg_stages");
+        let out_file = dir.file("sub/final.mp4");
+        let job = TranscodeJob::new(Path::new("D:\\"), 1, &out_file, "Test Movie", Some(100.0));
+
+        // Stage 1 failure propagates error cleanly
+        let obs = CaptureObserver {
+            progress: Mutex::new(Vec::new()),
+            logs: Mutex::new(Vec::new()),
+        };
+        assert!(pipe.transcode(&job, Some(&obs), None).is_err());
+        assert!(
+            obs.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("Stage 1/2"))
+        );
+
+        // Two-stage stub test: fake makemkvcon writes an .mkv in its output dir arg,
+        // fake ffmpeg emits progress & exits 0 -> full pipeline succeeds and cleans up temp file!
+        #[cfg(target_os = "windows")]
+        let (fake_mk, fake_ff) = {
+            // Capture the final CLI argument (the MakeMKV staging directory) regardless of flag splitting
+            let mk = dir.file("fake_makemkv.bat");
+            std::fs::write(
+                &mk,
+                "@echo off\r\nset \"LAST_ARG=\"\r\nfor %%A in (%*) do set \"LAST_ARG=%%~A\"\r\necho PRGV:32768,32768,65536\r\necho dummy_mkv_bytes > \"%LAST_ARG%\\title00.mkv\"\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            let ff = dir.file("fake_ffmpeg.bat");
+            std::fs::write(
+                &ff,
+                "@echo frame= 50 fps= 25.0 time=00:00:50.00 speed=2.0x 1>&2\r\n@exit /b 0\r\n",
+            )
+            .unwrap();
+            (mk, ff)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (fake_mk, fake_ff) = {
+            use std::os::unix::fs::PermissionsExt;
+            let mk = dir.file("fake_makemkv.sh");
+            std::fs::write(
+                &mk,
+                "#!/bin/sh\necho 'PRGV:32768,32768,65536'\nfor last; do true; done\nmkdir -p \"$last\"\necho dummy > \"$last/title00.mkv\"\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&mk, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let ff = dir.file("fake_ffmpeg.sh");
+            std::fs::write(
+                &ff,
+                "#!/bin/sh\necho 'frame= 50 fps= 25.0 time=00:00:50.00 speed=2.0x' >&2\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&ff, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (mk, ff)
+        };
+
+        let full_pipe = MakeMkvFfmpegTranscoder::new(
+            fake_mk.to_string_lossy().to_string(),
+            fake_ff.to_string_lossy().to_string(),
+            TranscodeOptions::default(),
+        );
+        let obs2 = CaptureObserver {
+            progress: Mutex::new(Vec::new()),
+            logs: Mutex::new(Vec::new()),
+        };
+        full_pipe.transcode(&job, Some(&obs2), None).unwrap();
+        let progs = obs2.progress.lock().unwrap();
+        assert!(
+            progs
+                .iter()
+                .any(|(_, s)| s.contains("[Stage 1/2: MakeMKV Rip]"))
+        );
+        assert!(
+            progs
+                .iter()
+                .any(|(_, s)| s.contains("[Stage 2/2: FFmpeg Compress]"))
+        );
+        assert!(
+            progs
+                .iter()
+                .any(|(p, s)| (*p - 100.0).abs() < 0.01 && s == "Complete")
+        );
+    }
 }

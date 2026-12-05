@@ -626,4 +626,71 @@ mod tests {
             Some([120.0, 80.0, 620.0, 480.0])
         );
     }
+
+    #[test]
+    fn test_config_sanitize_bounds_debug_redaction_and_precedence() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let mut cfg = AppConfig {
+            out_dir: Some("Films\x00\nDir".to_string()),
+            codec: Some("hevc\r".to_string()),
+            post_script: Some("hook.bat\x07".to_string()),
+            api_bind_addr: Some("127.0.0.1:8080\n".to_string()),
+            norm_target: Some(-200),
+            eject_autoclose: Some(99_999),
+            auto_cleanup_days: Some(99_999),
+            min_free_gb: Some(999_999),
+            api_key: Some("TOP_SECRET_API_KEY".to_string()),
+            plex_token: Some("TOP_SECRET_PLEX".to_string()),
+            jellyfin_key: Some("TOP_SECRET_JF".to_string()),
+            emby_key: Some("TOP_SECRET_EMBY".to_string()),
+            ..Default::default()
+        };
+
+        // Debug must redact all secret fields
+        let dbg = format!("{:?}", cfg);
+        assert!(!dbg.contains("TOP_SECRET_API_KEY"));
+        assert!(!dbg.contains("TOP_SECRET_PLEX"));
+        assert!(!dbg.contains("TOP_SECRET_JF"));
+        assert!(!dbg.contains("TOP_SECRET_EMBY"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // sanitize_bounds clamps numeric values and strips control characters
+        cfg.sanitize_bounds();
+        assert_eq!(cfg.out_dir.as_deref(), Some("FilmsDir"));
+        assert_eq!(cfg.codec.as_deref(), Some("hevc"));
+        assert_eq!(cfg.post_script.as_deref(), Some("hook.bat"));
+        assert_eq!(cfg.api_bind_addr.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(cfg.norm_target, Some(-70));
+        assert_eq!(cfg.eject_autoclose, Some(3600));
+        assert_eq!(cfg.auto_cleanup_days, Some(3650));
+        assert_eq!(cfg.min_free_gb, Some(100_000));
+
+        // Explicit non-default CLI arguments must NOT be overwritten by config defaults
+        let mut args = Args::default();
+        args.out_dir = "ExplicitCliDir".to_string();
+        args.codec = "av1".to_string();
+        args.api_bind = "127.0.0.1:9999".to_string();
+        apply_config_defaults(&mut args, &cfg);
+        assert_eq!(args.out_dir, "ExplicitCliDir");
+        assert_eq!(args.codec, "av1");
+        assert_eq!(args.api_bind, "127.0.0.1:9999");
+
+        // Missing or corrupt explicit config file falls back gracefully to default
+        let dir = TestTempDir::new("config_corrupt");
+        let missing = dir.file("missing.toml");
+        assert!(
+            load_config(Some(&missing.to_string_lossy()))
+                .out_dir
+                .is_none()
+        );
+
+        let corrupt = dir.file("corrupt.toml");
+        std::fs::write(&corrupt, b"not = [valid toml").unwrap();
+        assert!(
+            load_config(Some(&corrupt.to_string_lossy()))
+                .out_dir
+                .is_none()
+        );
+    }
 }

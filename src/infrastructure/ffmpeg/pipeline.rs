@@ -265,4 +265,92 @@ mod tests {
         let a_filters = pipeline.collect_audio_filters(&ctx);
         assert_eq!(a_filters, vec!["loudnorm=I=-16:TP=-1.5:LRA=11"]);
     }
+
+    #[test]
+    fn test_video_filter_contributor_algorithms_crop_validation_and_tonemap() {
+        let pipeline = FfmpegArgPipeline::build_default();
+
+        // Invalid crop expressions must be rejected (preventing filtergraph injection)
+        for bad_crop in [
+            "720:360:0",
+            "720:360:0:60,scale=1:1",
+            "720::0:60",
+            "abc:360:0:60",
+        ] {
+            let ctx = TranscodePipelineContext {
+                title_num: 1,
+                disc: DiscSelectionSpec::default(),
+                video: VideoEncodingSpec::default(),
+                filters: VideoFilterSpec::default(),
+                audio: AudioEncodingSpec::default(),
+                detected_crop: Some(bad_crop.to_string()),
+            };
+            assert!(
+                pipeline.collect_video_filters(&ctx).is_empty(),
+                "Bad crop '{}' should be rejected",
+                bad_crop
+            );
+        }
+
+        // Deinterlace variants (yadif, w3fdif, bwdif default) & tonemap curves (hable, reinhard, mobius default)
+        for (algo, expected_deint, tone, expected_curve) in [
+            ("yadif", "yadif=1:-1:0", "hable", "tonemap=hable"),
+            (
+                "w3fdif",
+                "w3fdif=filter=complex",
+                "reinhard",
+                "tonemap=reinhard",
+            ),
+            (
+                "unknown",
+                "bwdif=mode=send_frame:parity=auto:deint=all",
+                "other",
+                "tonemap=mobius",
+            ),
+        ] {
+            let ctx = TranscodePipelineContext {
+                title_num: 1,
+                disc: DiscSelectionSpec::default(),
+                video: VideoEncodingSpec {
+                    tonemap: Some(tone.to_string()),
+                    ..Default::default()
+                },
+                filters: VideoFilterSpec {
+                    deinterlace: true,
+                    deinterlace_algo: Some(algo.to_string()),
+                    ..Default::default()
+                },
+                audio: AudioEncodingSpec {
+                    normalize_audio: true,
+                    norm_target: Some(-100), // clamps to -70
+                    ..Default::default()
+                },
+                detected_crop: Some("crop=720:400:0:40".to_string()),
+            };
+            let vf = pipeline.collect_video_filters(&ctx);
+            assert_eq!(vf[0], expected_deint);
+            assert_eq!(vf[1], "crop=720:400:0:40");
+            assert!(vf[2].contains(expected_curve));
+
+            let af = pipeline.collect_audio_filters(&ctx);
+            assert_eq!(af, vec!["loudnorm=I=-70:TP=-1.5:LRA=11"]);
+        }
+
+        // Default pipeline produces empty output args and ignores zero chapter/angle values
+        let zero_ctx = TranscodePipelineContext {
+            title_num: 1,
+            disc: DiscSelectionSpec {
+                start_chapter: Some(0),
+                end_chapter: Some(0),
+                angle: Some(0),
+                ..Default::default()
+            },
+            video: VideoEncodingSpec::default(),
+            filters: VideoFilterSpec::default(),
+            audio: AudioEncodingSpec::default(),
+            detected_crop: None,
+        };
+        assert!(pipeline.collect_input_args(&zero_ctx).is_empty());
+        assert!(pipeline.collect_output_args(&zero_ctx).is_empty());
+    }
 }

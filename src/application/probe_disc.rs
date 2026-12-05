@@ -322,4 +322,89 @@ mod tests {
         assert_eq!(res.primary_duration_secs, Some(7200.0));
         assert_eq!(res.tv_episodes.len(), 2);
     }
+
+    #[test]
+    fn test_probe_disc_rosetta_stone_and_fingerprint_repo_and_session_cache_eviction() {
+        use crate::domain::ports::rosetta::RosettaDiscEntry;
+        use crate::domain::ports::testing::{
+            InMemoryFingerprintRepository, InMemoryRosettaRegistry, MockMetadataProvider,
+            VirtualOpticalDrive,
+        };
+
+        // 1. Rosetta Stone entry overrides decoy longest track with verified main_feature_title
+        let rosetta = Arc::new(InMemoryRosettaRegistry::new().with_entry(RosettaDiscEntry {
+            fingerprint: "FP_ROSETTA".to_string(),
+            canonical_title: "John Wick".to_string(),
+            release_year: Some(2014),
+            imdb_id: Some("tt2911666".to_string()),
+            tmdb_id: Some(245891),
+            is_tv_series: false,
+            season: None,
+            disc_number: None,
+            main_feature_title: 42,
+            episodes: vec![],
+            forced_subtitle_tracks: vec![],
+            notes: Some("Lionsgate playlist obfuscation".to_string()),
+        }));
+
+        let fp_repo = Arc::new(InMemoryFingerprintRepository::new());
+        let uc = ProbeDiscUseCase::new(None)
+            .with_rosetta_registry(rosetta)
+            .with_fingerprint_repo(fp_repo.clone());
+
+        let drive = VirtualOpticalDrive::new("D:\\")
+            .with_label("JOHN_WICK")
+            .with_fingerprint("FP_ROSETTA")
+            .with_titles(vec![
+                DvdTitleInfo {
+                    title_num: 1,
+                    duration_secs: 9000.0, // decoy longer than real feature
+                },
+                DvdTitleInfo {
+                    title_num: 42,
+                    duration_secs: 6060.0,
+                },
+            ]);
+        let res = uc.execute(&drive).unwrap();
+        assert_eq!(res.primary_title_num, 42);
+        assert_eq!(res.primary_duration_secs, Some(6060.0));
+        assert_eq!(res.metadata.as_ref().unwrap().title, "John Wick");
+        assert_eq!(res.metadata.as_ref().unwrap().year, Some(2014));
+
+        // 2. Online metadata fetch persists into injected DiscFingerprintRepository
+        let provider = Arc::new(MockMetadataProvider::new().with_details(FilmMetadata {
+            title: "The Matrix".to_string(),
+            year: Some(1999),
+            runtime_secs: Some(8160.0),
+            ..Default::default()
+        }));
+        let uc_online =
+            ProbeDiscUseCase::new(Some(provider)).with_fingerprint_repo(fp_repo.clone());
+        let matrix_drive = VirtualOpticalDrive::new("E:\\")
+            .with_label("THE_MATRIX")
+            .with_fingerprint("FP_MATRIX")
+            .with_titles(vec![DvdTitleInfo {
+                title_num: 1,
+                duration_secs: 8160.0,
+            }]);
+        let res2 = uc_online.execute(&matrix_drive).unwrap();
+        assert_eq!(res2.metadata.as_ref().unwrap().title, "The Matrix");
+        assert_eq!(
+            fp_repo.lookup_fingerprint("FP_MATRIX").unwrap().title,
+            "The Matrix"
+        );
+
+        // 3. SessionDiscCache respects MAX_SESSION_CACHE_ENTRIES eviction and clear()
+        let cache = SessionDiscCache::new();
+        for i in 0..=MAX_SESSION_CACHE_ENTRIES {
+            cache.insert(format!("fp_{}", i), res.clone());
+        }
+        assert_eq!(
+            cache.cache.lock_recovered().len(),
+            MAX_SESSION_CACHE_ENTRIES
+        );
+        cache.clear();
+        assert!(cache.get("fp_0").is_none());
+        assert!(cache.cache.lock_recovered().is_empty());
+    }
 }

@@ -793,4 +793,187 @@ mod tests {
             Some(42.15)
         );
     }
+
+    #[test]
+    fn test_prober_parsers_edge_cases_and_command_builders() {
+        // Stream details with stereo, mono, unknown layout, missing language, multiple chapters
+        let stderr = "\
+  Duration: 00:45:00.00, start: 0.000000
+    Chapter #0:0: start 0.000000, end 600.000000
+    Chapter #0:1: start 600.000000, end 1200.000000
+    Stream #0:1[0x80](eng): Audio: ac3, 48000 Hz, stereo, fltp, 192 kb/s
+    Stream #0:2[0x81](fra): Audio: mp2, 48000 Hz, mono, fltp, 96 kb/s
+    Stream #0:3[0x82](toolonglang): Audio: dts, 48000 Hz, quad, fltp
+    Stream #0:4[0x20]: Subtitle: dvd_subtitle";
+        let d = parse_ffmpeg_stream_details(stderr, 2);
+        assert_eq!(d.title_num, 2);
+        assert_eq!(d.duration_secs, 2700.0);
+        assert_eq!(d.chapters.len(), 2);
+        assert_eq!(d.chapters[1].title, "Chapter 02");
+        assert_eq!(d.audio_streams.len(), 3);
+        assert_eq!(d.audio_streams[0].channels, 2);
+        assert_eq!(d.audio_streams[0].channel_layout, "2.0 Stereo");
+        assert_eq!(d.audio_streams[1].channels, 1);
+        assert_eq!(d.audio_streams[1].channel_layout, "1.0 Mono");
+        assert_eq!(d.audio_streams[2].language, "und");
+        assert_eq!(d.audio_streams[2].channel_layout, "2.0");
+        assert_eq!(d.subtitle_streams[0].language, "und");
+        assert!(!d.subtitle_streams[0].forced);
+
+        // Cropdetect picks modal valid crop and ignores tiny/malformed entries
+        let crop_stderr = "\
+[Parsed_cropdetect] crop=32:32:0:0
+[Parsed_cropdetect] crop=720:480:0:0
+[Parsed_cropdetect] crop=720:360:0:60,
+[Parsed_cropdetect] crop=720:360:0:60;
+[Parsed_cropdetect] crop=bad:vals:0:0";
+        assert_eq!(
+            parse_cropdetect_output(crop_stderr).as_deref(),
+            Some("crop=720:360:0:60")
+        );
+        assert_eq!(parse_cropdetect_output("no crop lines here"), None);
+
+        // SSIM & PSNR take last valid value and reject out-of-range values
+        assert_eq!(
+            parse_ffmpeg_ssim_output("SSIM All:0.95\nSSIM All:0.9821\n"),
+            Some(0.9821)
+        );
+        assert_eq!(parse_ffmpeg_ssim_output("SSIM All:1.50"), None);
+        assert_eq!(
+            parse_ffmpeg_psnr_output("PSNR average:39.5\nPSNR average:44.2"),
+            Some(44.2)
+        );
+        assert_eq!(parse_ffmpeg_psnr_output("PSNR average:0.0"), None);
+
+        // Thumbnail command builder: zero timestamp defaults to 00:02:00, title=0 omits -title
+        let thumb_cmd_default =
+            build_thumbnail_command("ffmpeg", Path::new("D:\\"), 0, 0.0, Path::new("thumb.jpg"));
+        let argv0: Vec<String> = thumb_cmd_default
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(argv0.windows(2).any(|w| w == ["-ss", "00:02:00"]));
+        assert!(!argv0.contains(&"-title".to_string()));
+
+        let thumb_cmd =
+            build_thumbnail_command("ffmpeg", Path::new("D:\\"), 3, 95.0, Path::new("thumb.jpg"));
+        let argv1: Vec<String> = thumb_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(argv1.windows(2).any(|w| w == ["-ss", "00:01:35"]));
+        assert!(argv1.windows(2).any(|w| w == ["-title", "3"]));
+
+        // Preview clip command builder clamps offset (>=30s), duration (>=5s), crf (<=51), adds angle & filters
+        let mut args = Args::default();
+        args.angle = Some(2);
+        args.deinterlace = true;
+        args.codec = "hevc".to_string();
+        args.crf = Some(80);
+        let prev_cmd = build_preview_clip_command(
+            &args,
+            Path::new("D:\\"),
+            4,
+            5.0,
+            2,
+            Path::new("preview.mp4"),
+        );
+        let p_argv: Vec<String> = prev_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(p_argv.windows(2).any(|w| w == ["-ss", "00:00:30"]));
+        assert!(p_argv.windows(2).any(|w| w == ["-t", "5"]));
+        assert!(p_argv.windows(2).any(|w| w == ["-title", "4"]));
+        assert!(p_argv.windows(2).any(|w| w == ["-angle", "2"]));
+        assert!(p_argv.windows(2).any(|w| w == ["-c:v", "libx265"]));
+        assert!(p_argv.windows(2).any(|w| w == ["-crf", "51"]));
+        assert!(p_argv.contains(&"-vf".to_string()));
+    }
+
+    #[test]
+    fn test_predict_optimal_crf_fallback_tiers_and_stub_probing() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        // Invalid protocol input path immediately returns default CRF 20
+        let invalid = predict_optimal_crf(
+            "nonexistent_ffmpeg",
+            Path::new("http://evil/a"),
+            1,
+            "h264",
+            0.98,
+        );
+        assert_eq!(invalid.tested_crf, 20);
+        assert_eq!(invalid.psnr_db, None);
+
+        // Nonexistent ffmpeg hits synthetic fallback tiers based on target_ssim
+        let high = predict_optimal_crf(
+            "nonexistent_ffmpeg_xyz",
+            Path::new("D:\\"),
+            1,
+            "h264",
+            0.995,
+        );
+        assert_eq!(high.tested_crf, 18);
+        let med_high = predict_optimal_crf(
+            "nonexistent_ffmpeg_xyz",
+            Path::new("D:\\"),
+            1,
+            "h264",
+            0.985,
+        );
+        assert_eq!(med_high.tested_crf, 20);
+        let med = predict_optimal_crf("nonexistent_ffmpeg_xyz", Path::new("D:\\"), 1, "h264", 0.97);
+        assert_eq!(med.tested_crf, 22);
+        let low = predict_optimal_crf("nonexistent_ffmpeg_xyz", Path::new("D:\\"), 1, "h264", 0.92);
+        assert_eq!(low.tested_crf, 24);
+
+        // Stub script emitting synthetic FFmpeg title/stream stderr tests probe_dvd_titles_fast
+        let dir = TestTempDir::new("prober_stub");
+        #[cfg(target_os = "windows")]
+        let stub = {
+            let p = dir.file("fake_ffmpeg.bat");
+            std::fs::write(
+                &p,
+                "@echo Title #2 1>&2\r\n@echo   Duration: 01:30:00.00, start: 0.0 1>&2\r\n@echo   Stream #0:1(eng): Audio: ac3, 48000 Hz, 5.1 1>&2\r\n@exit /b 0\r\n",
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(target_os = "windows"))]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.file("fake_ffmpeg.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\necho 'Title #2' >&2\necho '  Duration: 01:30:00.00, start: 0.0' >&2\necho '  Stream #0:1(eng): Audio: ac3, 48000 Hz, 5.1' >&2\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let stub_str = stub.to_string_lossy().to_string();
+        let fake_dvd = dir.path().join("FAKE_DVD");
+        std::fs::create_dir_all(&fake_dvd).unwrap();
+
+        let fast_titles = probe_dvd_titles_fast(&stub_str, &fake_dvd);
+        assert_eq!(fast_titles.len(), 1);
+        assert_eq!(fast_titles[0].title_num, 2);
+        assert!((fast_titles[0].duration_secs - 5400.0).abs() < 0.01);
+
+        let details = probe_title_stream_details(&stub_str, &fake_dvd, 2);
+        assert!((details.duration_secs - 5400.0).abs() < 0.01);
+        assert_eq!(details.audio_streams.len(), 1);
+        assert_eq!(details.audio_streams[0].language, "eng");
+
+        // generate_title_thumbnail & generate_preview_clip succeed against stub script
+        let thumb_out = dir.file("sub/thumb.jpg");
+        assert!(generate_title_thumbnail(&stub_str, &fake_dvd, 2, 10.0, &thumb_out).is_ok());
+
+        let mut args = Args::default();
+        args.ffmpeg = stub_str;
+        let prev_out = dir.file("sub/prev.mp4");
+        assert!(generate_preview_clip(&args, &fake_dvd, 2, 60.0, &prev_out).is_ok());
+    }
 }

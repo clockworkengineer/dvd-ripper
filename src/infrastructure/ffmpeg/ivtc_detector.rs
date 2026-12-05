@@ -216,4 +216,69 @@ mod tests {
         let cadence = CadenceAnalyzer::classify(&metrics);
         assert_eq!(cadence, VideoCadence::Progressive);
     }
+
+    #[test]
+    fn test_parse_idet_bff_progressive_empty_and_probe_cadence_stub() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        // BottomFieldFirst detection
+        let bff_stderr = "\
+[Parsed_idet_0] Repeated fields: Neither: 500 Top: 0 Bottom: 0
+[Parsed_idet_0] Multi frame detection: TFF: 10 BFF: 490 Progressive: 0 Undetermined: 0";
+        let bff = parse_idet_output(bff_stderr, 29.97);
+        assert_eq!(bff.reported_field_order, FieldOrder::BottomFieldFirst);
+        assert_eq!(bff.combed_frames, 500);
+        assert!(!bff.sequence_progressive);
+
+        // Zero TFF and BFF with Progressive frames -> FieldOrder::Progressive
+        let pure_prog =
+            "[Parsed_idet_0] Multi frame detection: TFF: 0 BFF: 0 Progressive: 200 Undetermined: 0";
+        let prog = parse_idet_output(pure_prog, 23.976);
+        assert_eq!(prog.reported_field_order, FieldOrder::Progressive);
+        assert!(prog.sequence_progressive);
+
+        // Empty stderr -> total_frames == 0, defaults to TopFieldFirst
+        let empty = parse_idet_output("", 29.97);
+        assert_eq!(empty.total_frames, 0);
+        assert_eq!(empty.reported_field_order, FieldOrder::TopFieldFirst);
+
+        // Default constructor & invalid protocol rejection
+        let default_det = IvtcDetector::default();
+        assert_eq!(default_det.ffmpeg_bin, "ffmpeg");
+        assert!(
+            default_det
+                .probe_cadence(Path::new("http://evil/v.mpg"), 10)
+                .is_err()
+        );
+
+        // Stub script tests end-to-end probe_cadence
+        let dir = TestTempDir::new("ivtc_stub");
+        #[cfg(target_os = "windows")]
+        let stub = {
+            let p = dir.file("fake_idet.bat");
+            std::fs::write(
+                &p,
+                "@echo [Parsed_idet_0] Repeated fields: Neither: 600 Top: 400 Bottom: 0 1>&2\r\n@echo [Parsed_idet_0] Multi frame detection: TFF: 800 BFF: 0 Progressive: 200 Undetermined: 0 1>&2\r\n@exit /b 0\r\n",
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(target_os = "windows"))]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.file("fake_idet.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\necho '[Parsed_idet_0] Repeated fields: Neither: 600 Top: 400 Bottom: 0' >&2\necho '[Parsed_idet_0] Multi frame detection: TFF: 800 BFF: 0 Progressive: 200 Undetermined: 0' >&2\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let det = IvtcDetector::new(stub.to_string_lossy().to_string());
+        let src = dir.file("sample.vob");
+        std::fs::write(&src, b"dummy").unwrap();
+        let (cadence, _rec) = det.probe_cadence(&src, 60).unwrap();
+        assert!(matches!(cadence, VideoCadence::SoftTelecine { .. }));
+    }
 }

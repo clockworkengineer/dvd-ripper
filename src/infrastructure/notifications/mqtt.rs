@@ -378,4 +378,69 @@ mod tests {
         let cloned = notifier.clone();
         assert_eq!(format!("{:?}", notifier), format!("{:?}", cloned));
     }
+
+    #[test]
+    fn test_mqtt_ipv6_varint_wildcards_and_ssrf_link_local_block() {
+        // IPv6 literals, scheme prefixes, and port clamping
+        assert_eq!(
+            sanitize_network_address("mqtt://[::1]:1884", 1883),
+            "[::1]:1884"
+        );
+        assert_eq!(sanitize_network_address("tcp://[::1]", 1883), "[::1]:1883");
+        assert_eq!(sanitize_network_address("[::1]:0", 1883), "[::1]:1883");
+        assert_eq!(
+            sanitize_network_address("broker.local:0", 1883),
+            "broker.local:1883"
+        );
+
+        // Topic wildcard and empty-segment handling
+        assert_eq!(format_mqtt_topic("", "state"), "state");
+        assert_eq!(format_mqtt_topic("dvd_ripper", ""), "dvd_ripper");
+        assert_eq!(
+            format_mqtt_topic("home/+/dvd/#", "state\n#"),
+            "home//dvd/state"
+        );
+
+        // Multi-byte MQTT 3.1.1 remaining length encoding (0, 127, 128, 16384, clamp)
+        assert_eq!(encode_mqtt_remaining_length(0), vec![0x00]);
+        assert_eq!(encode_mqtt_remaining_length(127), vec![0x7F]);
+        assert_eq!(encode_mqtt_remaining_length(128), vec![0x80, 0x01]);
+        assert_eq!(encode_mqtt_remaining_length(16_384), vec![0x80, 0x80, 0x01]);
+        assert_eq!(
+            encode_mqtt_remaining_length(usize::MAX),
+            vec![0xFF, 0xFF, 0xFF, 0x7F]
+        );
+
+        // Cloud metadata / link-local IP is blocked by SSRF guard before TCP connect
+        let blocked = publish_mqtt_status("169.254.169.254:1883", "DISC", "idle", 0.0).unwrap_err();
+        assert!(
+            blocked
+                .to_string()
+                .contains("blocked link-local or metadata IP")
+        );
+
+        // Publish DiscDetected event with blank prefix defaults to "dvd_ripper"
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut captured = Vec::new();
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    captured.extend_from_slice(&buf[..n]);
+                }
+            }
+            captured
+        });
+        let notifier = MqttNotifier::new(format!("127.0.0.1:{}", port), "///");
+        notifier
+            .send(&NotificationEvent::DiscDetected {
+                label: "ALIENS",
+                drive: "D:\\",
+            })
+            .unwrap();
+        let captured = String::from_utf8_lossy(&server.join().unwrap()).into_owned();
+        assert!(captured.contains("dvd_ripper/state"));
+        assert!(captured.contains("Detected - Search Required"));
+    }
 }

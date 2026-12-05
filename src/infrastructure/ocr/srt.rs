@@ -456,4 +456,117 @@ mod tests {
             .unwrap();
         assert!(written.exists());
     }
+
+    #[test]
+    fn test_srt_parsing_edge_cases_vobsub_clamping_and_direct_extraction() {
+        // Fractional millis padding (1-digit, 2-digit, >3-digit, no millis) and invalid inputs
+        assert_eq!(SrtEntry::parse_timestamp("00:00:01,5"), Some(1500));
+        assert_eq!(SrtEntry::parse_timestamp("00:00:01,25"), Some(1250));
+        assert_eq!(SrtEntry::parse_timestamp("00:00:01,12345"), Some(1123));
+        assert_eq!(SrtEntry::parse_timestamp("00:00:05"), Some(5000));
+        assert_eq!(SrtEntry::parse_timestamp("00:05"), None);
+        assert_eq!(SrtEntry::parse_timestamp("aa:bb:cc,000"), None);
+
+        // CRLF, missing numeric cue index, and malformed blocks skipped cleanly
+        let messy_srt = "00:00:01,000 --> 00:00:02,500\r\nNo index line\r\n\r\nnot a cue\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nSecond cue\r\n";
+        let doc = SrtDocument::from_srt_string(messy_srt);
+        assert_eq!(doc.entries.len(), 2);
+        assert_eq!(doc.entries[0].index, 1);
+        assert_eq!(doc.entries[0].text, "No index line");
+        assert_eq!(doc.entries[1].index, 2);
+        assert_eq!(doc.entries[1].text, "Second cue");
+
+        // resolve_external_srt_path rejects unsafe/empty lang and normalizes case
+        assert_eq!(
+            resolve_external_srt_path(Path::new("movie.mkv"), Some("ENG")),
+            PathBuf::from("movie.eng.srt")
+        );
+        assert_eq!(
+            resolve_external_srt_path(Path::new("movie.mkv"), Some("../evil")),
+            PathBuf::from("movie.srt")
+        );
+        assert_eq!(
+            resolve_external_srt_path(Path::new("movie.mkv"), Some("   ")),
+            PathBuf::from("movie.srt")
+        );
+
+        // VobSub idx with closely spaced timestamps clamps cue duration to at least +500ms,
+        // and supports standard 3-colon timestamps
+        let idx = "timestamp: 00:00:01:000, filepos: 0\ntimestamp: 00:00:01:100, filepos: 1\ntimestamp: 00:00:10.500, filepos: 2\n";
+        let intervals = parse_vobsub_idx_timestamps(idx);
+        assert_eq!(intervals, vec![(1000, 1500), (1100, 4600), (10500, 14000)]);
+        assert!(parse_vobsub_idx_timestamps("# comment only\n").is_empty());
+
+        // OCR transcription skips blank/whitespace and failing frames
+        struct FailingOcr;
+        impl OcrProcessor for FailingOcr {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn recognize_text(&self, _image_path: &Path, _lang: &str) -> Result<String> {
+                Err(anyhow::anyhow!("ocr failed"))
+            }
+        }
+        let frames = vec![(0, 1000, PathBuf::from("f1.png"))];
+        assert!(
+            transcribe_subtitle_images_with_ocr(&FailingOcr, &frames, "eng")
+                .entries
+                .is_empty()
+        );
+        let blank_mock = MockOcrProcessor::new("   ");
+        assert!(
+            transcribe_subtitle_images_with_ocr(&blank_mock, &frames, "eng")
+                .entries
+                .is_empty()
+        );
+
+        // Direct SRT extraction via stub ffmpeg script
+        let dir = TestTempDir::new("srt_direct_extract");
+        let video = dir.file("clip.mkv");
+        std::fs::write(&video, b"dummy video").unwrap();
+        let srt_out = dir.file("clip.eng.srt");
+
+        // Pre-populate the srt_out so a stub script that simply exits 0 exercises the direct-extract hit path
+        let mut expected_doc = SrtDocument::new();
+        expected_doc.add_entry(500, 2500, "Extracted line");
+        expected_doc.save_to_file(&srt_out).unwrap();
+
+        #[cfg(target_os = "windows")]
+        let stub = {
+            let p = dir.file("stub_ffmpeg.bat");
+            std::fs::write(&p, "@exit /b 0\r\n").unwrap();
+            p
+        };
+        #[cfg(not(target_os = "windows"))]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.file("stub_ffmpeg.sh");
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let extracted = extract_and_ocr_video_subtitles(
+            &stub.to_string_lossy(),
+            &blank_mock,
+            &video,
+            "eng",
+            &srt_out,
+        )
+        .unwrap();
+        assert_eq!(extracted.entries.len(), 1);
+        assert_eq!(extracted.entries[0].text, "Extracted line");
+
+        // Nonexistent video returns None cleanly
+        assert!(
+            extract_and_ocr_video_subtitles(
+                &stub.to_string_lossy(),
+                &blank_mock,
+                &dir.file("missing.mkv"),
+                "eng",
+                &srt_out
+            )
+            .is_none()
+        );
+    }
 }

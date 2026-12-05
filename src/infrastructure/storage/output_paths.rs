@@ -189,4 +189,57 @@ mod tests {
         let iso = resolve_output_path(&args, Some("Matrix"), Some(1999)).unwrap();
         assert!(iso.to_string_lossy().ends_with("Matrix (1999).iso"));
     }
+
+    #[test]
+    fn test_output_paths_extensions_fallbacks_collisions_and_traversal_guard() {
+        let dir = TestTempDir::new("out_paths_edges");
+
+        // resolve_output_extension across all modes
+        let mut ext_args = Args::default();
+        ext_args.iso = true;
+        assert_eq!(resolve_output_extension(&ext_args, true), "iso");
+        assert_eq!(resolve_output_extension(&ext_args, false), "mp4");
+        ext_args.iso = false;
+        ext_args.mkv = true;
+        assert_eq!(resolve_output_extension(&ext_args, true), "mkv");
+        ext_args.mkv = false;
+        ext_args.profile = "archival".to_string();
+        assert_eq!(resolve_output_extension(&ext_args, true), "mpg");
+
+        // Extensionless collision increments _1, _2
+        let bare = dir.file("archive");
+        std::fs::write(&bare, b"1").unwrap();
+        let bare1 = ensure_absolute_parent_dir(bare.clone(), true).unwrap();
+        assert!(bare1.to_string_lossy().ends_with("archive_1"));
+        std::fs::write(&bare1, b"2").unwrap();
+        let bare2 = ensure_absolute_parent_dir(bare, true).unwrap();
+        assert!(bare2.to_string_lossy().ends_with("archive_2"));
+
+        // Blank film_name with explicit relative args.output, and default output.<ext>
+        let mut args = Args::default();
+        args.out_dir = dir.path().to_string_lossy().to_string();
+        args.films_dir = "   ".to_string();
+        args.tv_dir = "   ".to_string();
+        args.output = Some("custom_rip.mp4".to_string());
+        let explicit = resolve_output_path(&args, None, None).unwrap();
+        assert!(explicit.to_string_lossy().ends_with("custom_rip.mp4"));
+
+        // Path traversal via args.output is blocked before creating directories
+        args.output = Some("../../outside.mp4".to_string());
+        assert!(resolve_output_path(&args, None, None).is_err());
+
+        args.output = None;
+        let fallback_default = resolve_output_path(&args, Some("   "), None).unwrap();
+        assert!(fallback_default.to_string_lossy().ends_with("output.mp4"));
+
+        // Film name that sanitizes to empty ("...") falls back to DVD_Rip
+        let sanitized_empty = resolve_output_path(&args, Some("..."), None).unwrap();
+        assert!(sanitized_empty.to_string_lossy().contains("DVD_Rip"));
+
+        // resolve_tv_output_path without title uses Unknown Show fallback
+        let tv_default = resolve_tv_output_path(&args, None, None, 2, 5).unwrap();
+        assert!(tv_default.to_string_lossy().contains("Unknown Show"));
+        assert!(tv_default.to_string_lossy().contains("Season 02"));
+        assert!(tv_default.to_string_lossy().contains("S02E05"));
+    }
 }

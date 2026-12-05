@@ -406,4 +406,99 @@ mod tests {
         let de: TranscodeOptions = serde_json::from_str(&json).unwrap();
         assert_eq!(opts, de);
     }
+
+    #[test]
+    fn test_observers_capabilities_and_default_chapter_range_contract() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let job = TranscodeJob::new(
+            Path::new("D:\\"),
+            2,
+            Path::new("out.mkv"),
+            "Aliens",
+            Some(8220.0),
+        );
+        assert_eq!(job.title_number, 2);
+        assert_eq!(job.display_title, "Aliens");
+
+        // NoopProgressObserver exercises all default and required trait methods cleanly
+        let noop = NoopProgressObserver;
+        noop.on_progress(50.0, "60.0", "2.0x");
+        noop.on_log("hello");
+        noop.on_title_start(2);
+        noop.on_title_complete(2, Path::new("out.mkv"));
+
+        // FnProgressObserver invokes closure on progress and ignores log
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let fn_obs = FnProgressObserver::new(move |pct, fps, speed| {
+            assert!((pct - 42.5).abs() < 1e-6);
+            assert_eq!(fps, "30.0");
+            assert_eq!(speed, "1.5x");
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+        });
+        fn_obs.on_progress(42.5, "30.0", "1.5x");
+        fn_obs.on_log("ignored");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // EngineCapabilities defaults & constructor
+        let def_caps = EngineCapabilities::default();
+        assert_eq!(def_caps.engine_name, "generic");
+        assert!(def_caps.supports_chapter_ranges);
+        assert!(def_caps.supports_lossless_passthrough);
+
+        let custom_caps = EngineCapabilities::new("custom", false, true, true, false);
+        assert!(!custom_caps.supports_chapter_ranges);
+        assert!(custom_caps.supports_hardware_accel);
+
+        // Default trait impl for Transcoder::transcode_chapter_range
+        struct DummyTranscoder {
+            caps: Option<EngineCapabilities>,
+            ran: AtomicUsize,
+        }
+        impl Transcoder for DummyTranscoder {
+            fn capabilities(&self) -> EngineCapabilities {
+                self.caps.unwrap_or_default()
+            }
+            fn transcode(
+                &self,
+                _job: &TranscodeJob,
+                _observer: Option<&dyn ProgressObserver>,
+                _cancel_flag: Option<Arc<AtomicBool>>,
+            ) -> Result<()> {
+                self.ran.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let supported = DummyTranscoder {
+            caps: None,
+            ran: AtomicUsize::new(0),
+        };
+        assert!(
+            supported
+                .transcode_chapter_range(&job, Some((1, 5)), None, None)
+                .is_ok()
+        );
+        assert_eq!(supported.ran.load(Ordering::SeqCst), 1);
+
+        let unsupported = DummyTranscoder {
+            caps: Some(custom_caps),
+            ran: AtomicUsize::new(0),
+        };
+        // No chapter range requested -> delegates cleanly
+        assert!(
+            unsupported
+                .transcode_chapter_range(&job, None, None, None)
+                .is_ok()
+        );
+        assert_eq!(unsupported.ran.load(Ordering::SeqCst), 1);
+
+        // Chapter range requested -> returns UnsupportedCapability without running transcode
+        let err = unsupported
+            .transcode_chapter_range(&job, Some((2, 4)), None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("does not support chapter range"));
+        assert_eq!(unsupported.ran.load(Ordering::SeqCst), 1);
+    }
 }

@@ -60,4 +60,30 @@ mod tests {
         assert!(dir.path().join("cover.jpg").exists());
         assert!(dir.path().join("folder.jpg").exists());
     }
+
+    #[test]
+    fn test_artwork_empty_bytes_noop_and_does_not_overwrite_existing() {
+        let dir = TestTempDir::new("cover_art_edges");
+        let video = dir.file("sub/movie.mp4");
+
+        // Empty poster bytes is a clean no-op without creating files
+        save_cover_artworks(&video, b"").unwrap();
+        assert!(!dir.file("sub/cover.jpg").exists());
+
+        // Pre-existing cover.jpg is preserved (create_new / AlreadyExists), while folder.jpg is written
+        std::fs::create_dir_all(dir.file("sub")).unwrap();
+        std::fs::write(dir.file("sub/cover.jpg"), b"ORIGINAL_COVER").unwrap();
+        let mut ctx = PostProcessContext::new(Some(video), "Movie", PathBuf::from("D:\\"));
+        ctx.poster_bytes = Some(b"NEW_POSTER".to_vec());
+        ArtworkPostProcessor.process(&ctx).unwrap();
+
+        assert_eq!(
+            std::fs::read(dir.file("sub/cover.jpg")).unwrap(),
+            b"ORIGINAL_COVER"
+        );
+        assert_eq!(
+            std::fs::read(dir.file("sub/folder.jpg")).unwrap(),
+            b"NEW_POSTER"
+        );
+    }
 }

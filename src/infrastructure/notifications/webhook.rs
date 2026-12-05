@@ -253,4 +253,38 @@ mod tests {
         let cloned = notifier.clone();
         assert_eq!(format!("{:?}", notifier), format!("{:?}", cloned));
     }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn test_webhook_non_200_error_disc_detected_and_debug_redaction() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{}/hook?token=LEAKED_TOK", port);
+
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let notifier = WebhookNotifier::new(&url, Some("MY_WEBHOOK_SECRET".to_string()));
+        let dbg = format!("{:?}", notifier);
+        assert!(!dbg.contains("MY_WEBHOOK_SECRET"));
+        assert!(!dbg.contains("LEAKED_TOK"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let err = notifier
+            .send(&NotificationEvent::DiscDetected {
+                label: "ALIENS",
+                drive: "D:\\",
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("500"));
+        assert!(!err.to_string().contains("LEAKED_TOK"));
+        let _ = handle.join();
+    }
 }

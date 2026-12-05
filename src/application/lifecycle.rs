@@ -282,4 +282,60 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].status, "Cancelled");
     }
+
+    #[test]
+    fn test_lifecycle_executor_nfo_generation_extra_space_checks_and_failure() {
+        use crate::domain::ports::testing::{FixedDiskSpaceGuard, TestTempDir};
+
+        let dir = TestTempDir::new("lifecycle_exec");
+        let out_file = dir.file("Aliens (1986).mkv");
+        let extra_file = dir.file("master.mkv");
+
+        let history = Arc::new(InMemoryHistoryRepository::new());
+        let notifier = Arc::new(RecordingNotifier::new());
+        let guard = Arc::new(FixedDiskSpaceGuard::new(50));
+        let exec = RipLifecycleExecutor::new(notifier.clone(), guard, history.clone());
+
+        let meta = FilmMetadata {
+            title: "Aliens".to_string(),
+            year: Some(1986),
+            is_series: false,
+            ..Default::default()
+        };
+        let extras = [extra_file.as_path()];
+        let spec = RipLifecycleSpec {
+            source_dvd: Path::new("D:\\"),
+            output_path: &out_file,
+            extra_space_check_paths: &extras,
+            min_free_gb: 5,
+            display_title: "Aliens",
+            media_type: "Movie",
+            volume_label: Some("ALIENS".to_string()),
+            metadata: Some(&meta),
+            codec: Some("hevc".to_string()),
+        };
+
+        let bytes = exec
+            .execute(&spec, None, |v| Some(*v), || Ok(123_456u64))
+            .unwrap();
+        assert_eq!(bytes, 123_456);
+        // NFO sidecar written next to output file
+        assert!(dir.file("Aliens (1986).nfo").exists());
+        assert_eq!(notifier.events().len(), 2); // RipStarted + RipSuccess
+        assert_eq!(history.load_history(None)[0].status, "Completed");
+
+        // Failure branch records Failed history and RipFailed notification
+        let fail_res: Result<()> = exec.execute(
+            &spec,
+            None,
+            |_| None,
+            || Err(anyhow::anyhow!("transcode exploded")),
+        );
+        assert!(fail_res.is_err());
+        let all = history.load_history(None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].status, "Failed");
+        assert_eq!(all[1].status, "Completed");
+        assert_eq!(notifier.events().last().unwrap().kind, "RipFailed");
+    }
 }

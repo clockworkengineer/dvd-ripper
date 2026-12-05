@@ -794,4 +794,253 @@ mod tests {
             RipEngine::Custom("custom-engine".to_string())
         );
     }
+
+    #[test]
+    fn test_all_option_enums_display_as_str_aliases_and_errors() {
+        // VideoCodec
+        for (input, expected, canonical) in [
+            ("h264", VideoCodec::H264, "h264"),
+            (" X264 ", VideoCodec::H264, "h264"),
+            ("AVC", VideoCodec::H264, "h264"),
+            ("hevc", VideoCodec::Hevc, "hevc"),
+            ("h265", VideoCodec::Hevc, "hevc"),
+            ("x265", VideoCodec::Hevc, "hevc"),
+            ("av1", VideoCodec::Av1, "av1"),
+            ("mpeg2", VideoCodec::Mpeg2, "mpeg2"),
+            ("copy", VideoCodec::Copy, "copy"),
+        ] {
+            let parsed: VideoCodec = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.to_string(), canonical);
+        }
+        assert!(matches!(
+            "vp9".parse::<VideoCodec>(),
+            Err(DvdError::Config(_))
+        ));
+
+        // TranscodeProfile
+        for (input, expected, canonical) in [
+            ("standard", TranscodeProfile::Standard, "standard"),
+            ("ARCHIVAL", TranscodeProfile::Archival, "archival"),
+            ("plex", TranscodeProfile::Plex, "plex"),
+            ("mobile", TranscodeProfile::Mobile, "mobile"),
+        ] {
+            let parsed: TranscodeProfile = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.to_string(), canonical);
+        }
+        assert!(matches!(
+            "cinema".parse::<TranscodeProfile>(),
+            Err(DvdError::Config(_))
+        ));
+
+        // HwAccel
+        for (input, expected, canonical) in [
+            ("", HwAccel::None, "copy"),
+            ("none", HwAccel::None, "copy"),
+            ("copy", HwAccel::None, "copy"),
+            ("cpu", HwAccel::None, "copy"),
+            ("sw", HwAccel::None, "copy"),
+            ("nvenc", HwAccel::Nvenc, "nvenc"),
+            ("qsv", HwAccel::Qsv, "qsv"),
+            ("vaapi", HwAccel::Vaapi, "vaapi"),
+            ("v4l2", HwAccel::V4l2M2m, "v4l2m2m"),
+            ("v4l2m2m", HwAccel::V4l2M2m, "v4l2m2m"),
+        ] {
+            let parsed: HwAccel = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.to_string(), canonical);
+        }
+        assert!(matches!(
+            "cuda".parse::<HwAccel>(),
+            Err(DvdError::Config(_))
+        ));
+
+        // TonemapCurve
+        for (input, expected, canonical) in [
+            ("mobius", TonemapCurve::Mobius, "mobius"),
+            ("hable", TonemapCurve::Hable, "hable"),
+            ("reinhard", TonemapCurve::Reinhard, "reinhard"),
+        ] {
+            let parsed: TonemapCurve = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.to_string(), canonical);
+        }
+        assert!(matches!(
+            "linear".parse::<TonemapCurve>(),
+            Err(DvdError::Config(_))
+        ));
+
+        // DeinterlaceAlgorithm
+        for (input, expected, canonical) in [
+            ("bwdif", DeinterlaceAlgorithm::Bwdif, "bwdif"),
+            ("yadif", DeinterlaceAlgorithm::Yadif, "yadif"),
+            ("w3fdif", DeinterlaceAlgorithm::W3fdif, "w3fdif"),
+        ] {
+            let parsed: DeinterlaceAlgorithm = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.to_string(), canonical);
+        }
+        assert!(matches!(
+            "bob".parse::<DeinterlaceAlgorithm>(),
+            Err(DvdError::Config(_))
+        ));
+
+        // AudioDownmix
+        for (input, expected, canonical) in [
+            ("stereo", AudioDownmix::Stereo, "stereo"),
+            ("mono", AudioDownmix::Mono, "mono"),
+            (
+                "dolbyprologic",
+                AudioDownmix::DolbyProLogic,
+                "dolbyprologic",
+            ),
+            ("dolbylogic", AudioDownmix::DolbyProLogic, "dolbyprologic"),
+            ("dolphylogic", AudioDownmix::DolbyProLogic, "dolbyprologic"),
+            ("headphone", AudioDownmix::Headphone, "headphone"),
+        ] {
+            let parsed: AudioDownmix = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.to_string(), canonical);
+        }
+        assert!(matches!(
+            "7.1".parse::<AudioDownmix>(),
+            Err(DvdError::Config(_))
+        ));
+
+        // SubtitleFormat
+        for (input, expected, canonical) in [
+            ("dvdsub", SubtitleFormat::DvdSub, "dvdsub"),
+            ("vobsub", SubtitleFormat::DvdSub, "dvdsub"),
+            ("copy", SubtitleFormat::DvdSub, "dvdsub"),
+            ("srt", SubtitleFormat::SubRip, "srt"),
+            ("subrip", SubtitleFormat::SubRip, "srt"),
+            ("mov_text", SubtitleFormat::SubRip, "srt"),
+        ] {
+            let parsed: SubtitleFormat = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.to_string(), canonical);
+        }
+        assert!(matches!(
+            "ass".parse::<SubtitleFormat>(),
+            Err(DvdError::Config(_))
+        ));
+
+        // ContainerFormat
+        for (input, expected, ext) in [
+            ("mp4", ContainerFormat::Mp4, "mp4"),
+            ("mpg", ContainerFormat::Mp4, "mp4"),
+            ("mkv", ContainerFormat::Mkv, "mkv"),
+            ("matroska", ContainerFormat::Mkv, "mkv"),
+            ("iso", ContainerFormat::Iso, "iso"),
+        ] {
+            let parsed: ContainerFormat = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.extension(), ext);
+            assert_eq!(parsed.to_string(), ext);
+        }
+        assert!(matches!(
+            "avi".parse::<ContainerFormat>(),
+            Err(DvdError::Config(_))
+        ));
+
+        // RipEngine
+        for (input, expected, canonical) in [
+            ("", RipEngine::Auto, "auto"),
+            ("auto", RipEngine::Auto, "auto"),
+            ("ffmpeg", RipEngine::Ffmpeg, "ffmpeg"),
+            ("native", RipEngine::NativeIfo, "native"),
+            ("native_ifo", RipEngine::NativeIfo, "native"),
+            ("native-ifo", RipEngine::NativeIfo, "native"),
+            ("handbrake", RipEngine::HandBrake, "handbrake"),
+            ("hb", RipEngine::HandBrake, "handbrake"),
+            ("handbrakecli", RipEngine::HandBrake, "handbrake"),
+            ("makemkv", RipEngine::MakeMkv, "makemkv"),
+            ("mkv", RipEngine::MakeMkv, "makemkv"),
+            ("makemkvcon", RipEngine::MakeMkv, "makemkv"),
+            ("makemkv+ffmpeg", RipEngine::MakeMkvFfmpeg, "makemkv+ffmpeg"),
+            ("makemkv-ffmpeg", RipEngine::MakeMkvFfmpeg, "makemkv+ffmpeg"),
+            ("makemkv_ffmpeg", RipEngine::MakeMkvFfmpeg, "makemkv+ffmpeg"),
+            (
+                "makemkv-compress",
+                RipEngine::MakeMkvFfmpeg,
+                "makemkv+ffmpeg",
+            ),
+            (
+                " my-plugin ",
+                RipEngine::Custom("my-plugin".to_string()),
+                "my-plugin",
+            ),
+        ] {
+            let parsed: RipEngine = input.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.to_string(), canonical);
+        }
+    }
+
+    #[test]
+    fn test_resolve_effective_transcode_and_output_naming_spec_helpers() {
+        // Explicit transcode flag always enables transcoding
+        assert!(resolve_effective_transcode(
+            true, "auto", "archival", "copy"
+        ));
+        // MakeMKV+FFmpeg aliases always enable transcoding
+        assert!(resolve_effective_transcode(
+            false,
+            "makemkv+ffmpeg",
+            "archival",
+            "copy"
+        ));
+        assert!(resolve_effective_transcode(
+            false,
+            "MAKEMKV-COMPRESS",
+            "archival",
+            "copy"
+        ));
+        // Non-archival + non-copy codec enables transcoding
+        assert!(resolve_effective_transcode(
+            false, "auto", "standard", "h264"
+        ));
+        // Archival profile or copy codec disables transcoding when flag is false
+        assert!(!resolve_effective_transcode(
+            false, "auto", "archival", "h264"
+        ));
+        assert!(!resolve_effective_transcode(
+            false, "auto", "standard", "copy"
+        ));
+
+        let mut naming = OutputNamingSpec {
+            films_dir: "   ".to_string(),
+            tv_dir: "".to_string(),
+            explicit_output: Some("   ".to_string()),
+            mkv: true,
+            iso: false,
+            ..Default::default()
+        };
+        assert_eq!(naming.effective_films_dir(), DEFAULT_FILMS_DIR);
+        assert_eq!(naming.effective_tv_dir(), DEFAULT_TV_DIR);
+        assert_eq!(naming.explicit_output_path(), None);
+        assert_eq!(naming.container_format(), ContainerFormat::Mkv);
+
+        naming.films_dir = " Movies ".to_string();
+        naming.tv_dir = " Shows ".to_string();
+        naming.explicit_output = Some("  /tmp/custom.mkv  ".to_string());
+        naming.iso = true;
+        assert_eq!(naming.effective_films_dir(), "Movies");
+        assert_eq!(naming.effective_tv_dir(), "Shows");
+        assert_eq!(
+            naming.explicit_output_path(),
+            Some(std::path::PathBuf::from("/tmp/custom.mkv"))
+        );
+        // ISO takes precedence over MKV
+        assert_eq!(naming.container_format(), ContainerFormat::Iso);
+    }
 }

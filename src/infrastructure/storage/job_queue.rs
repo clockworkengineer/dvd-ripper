@@ -421,4 +421,68 @@ mod tests {
         repo.clear_queue();
         assert!(repo.list_jobs().is_empty());
     }
+
+    #[test]
+    fn test_job_queue_details_boundaries_eviction_and_spool_guard() {
+        let dir = TestTempDir::new("job_queue_edge_cases");
+        let path = dir.file("job_queue.json");
+        let repo = FileJobQueueRepository::with_path(&path);
+        assert_eq!(repo.name(), "File-Persistent Job Queue Repository");
+
+        // Empty queue boundary checks
+        assert!(repo.next_ready_job().is_none());
+        assert!(!repo.update_job_status("missing", "Running", 0.1));
+        assert!(!repo.move_job_up("missing"));
+        assert!(!repo.move_job_down("missing"));
+        assert!(!repo.remove_job("missing"));
+
+        let id1 = repo.add_job_with_details("Show", "TV", "D:\\", Some(2), Some(1), Some(3));
+        let id2 = repo.add_job("Movie", "Movie", "E:\\");
+
+        // Boundary moves (first up / last down) return false without mutating order
+        assert!(!repo.move_job_up(&id1));
+        assert!(!repo.move_job_down(&id2));
+
+        // next_ready_job falls back to "Queued" when no spooled job exists
+        let next = repo.next_ready_job().unwrap();
+        assert_eq!(next.id, id1);
+        assert_eq!(next.title_number, Some(2));
+        assert_eq!(next.season, Some(1));
+        assert_eq!(next.episode, Some(3));
+
+        // Persistence across fresh repository instance
+        let reloaded = FileJobQueueRepository::with_path(&path);
+        assert_eq!(reloaded.list_jobs().len(), 2);
+
+        // spool_disc_for_job rejects path-traversal job_id immediately
+        assert!(spool_disc_for_job("../escape", "D:\\", dir.path()).is_err());
+
+        // MAX_QUEUE_JOBS eviction prefers completed/failed/cancelled jobs before FIFO
+        let mut queue = Vec::new();
+        for i in 0..MAX_QUEUE_JOBS {
+            push_job_in(
+                &mut queue,
+                &format!("J{}", i),
+                "Movie",
+                "D:\\",
+                None,
+                None,
+                None,
+            );
+        }
+        assert_eq!(queue.len(), MAX_QUEUE_JOBS);
+        let done_id = queue[10].id.clone();
+        update_status_in(&mut queue, &done_id, "Completed", 1.0);
+
+        push_job_in(&mut queue, "Overflow1", "Movie", "D:\\", None, None, None);
+        assert_eq!(queue.len(), MAX_QUEUE_JOBS);
+        assert!(!queue.iter().any(|j| j.id == done_id));
+        assert_eq!(queue[0].title, "J0"); // oldest active job preserved!
+
+        // When all jobs are active, FIFO evicts index 0
+        let first_id = queue[0].id.clone();
+        push_job_in(&mut queue, "Overflow2", "Movie", "D:\\", None, None, None);
+        assert_eq!(queue.len(), MAX_QUEUE_JOBS);
+        assert!(!queue.iter().any(|j| j.id == first_id));
+    }
 }

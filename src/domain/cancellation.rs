@@ -114,4 +114,24 @@ mod tests {
         let wrapped = CancellationToken::from(raw);
         assert!(!wrapped.is_cancelled());
     }
+
+    #[test]
+    fn test_cancellation_token_constructors_and_atomic_interop() {
+        let default_tok = CancellationToken::default();
+        assert!(!default_tok.is_cancelled());
+
+        let shared_flag = Arc::new(AtomicBool::new(true));
+        let from_flag = CancellationToken::from_flag(Arc::clone(&shared_flag));
+        assert!(from_flag.is_cancelled());
+        assert_eq!(from_flag.check(), Err(DvdError::Cancelled));
+        assert!(from_flag.as_atomic().load(Ordering::Acquire));
+
+        shared_flag.store(false, Ordering::Release);
+        assert!(!from_flag.is_cancelled());
+        assert!(from_flag.check().is_ok());
+
+        from_flag.cancel();
+        let extracted = from_flag.into_flag();
+        assert!(extracted.load(Ordering::Acquire));
+    }
 }

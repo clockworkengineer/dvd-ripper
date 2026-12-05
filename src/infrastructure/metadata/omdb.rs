@@ -1111,4 +1111,186 @@ mod tests {
             "Based on A Song of Ice & Fire."
         );
     }
+
+    #[test]
+    fn test_omdb_response_parsing_classification_and_edge_cases() {
+        // parse_omdb_response: Response=False or missing Title returns None
+        let failed = OmdbResponse {
+            title: Some("Aliens".to_string()),
+            year: None,
+            runtime: None,
+            plot: None,
+            poster: None,
+            genre: None,
+            director: None,
+            actors: None,
+            imdb_rating: None,
+            type_field: None,
+            total_seasons: None,
+            response: Some("False".to_string()),
+        };
+        assert!(parse_omdb_response(failed).is_none());
+
+        let no_title = OmdbResponse {
+            title: None,
+            year: None,
+            runtime: None,
+            plot: None,
+            poster: None,
+            genre: None,
+            director: None,
+            actors: None,
+            imdb_rating: None,
+            type_field: None,
+            total_seasons: None,
+            response: Some("True".to_string()),
+        };
+        assert!(parse_omdb_response(no_title).is_none());
+
+        // Valid series response filters "N/A" fields and parses total_seasons & runtime (no HTTP when poster is N/A)
+        let valid_series = OmdbResponse {
+            title: Some("Breaking Bad".to_string()),
+            year: Some("2008–2013".to_string()),
+            runtime: Some("49 min".to_string()),
+            plot: Some("A chemistry teacher turns to cooking meth.".to_string()),
+            poster: Some("N/A".to_string()),
+            genre: Some("Crime, Drama".to_string()),
+            director: Some("N/A".to_string()),
+            actors: Some("Bryan Cranston, Aaron Paul".to_string()),
+            imdb_rating: Some("9.5".to_string()),
+            type_field: Some("series".to_string()),
+            total_seasons: Some("5".to_string()),
+            response: Some("True".to_string()),
+        };
+        let meta = parse_omdb_response(valid_series).unwrap();
+        assert_eq!(meta.title, "Breaking Bad");
+        assert_eq!(meta.year, Some(2008));
+        assert_eq!(meta.runtime_secs, Some(2940.0));
+        assert!(meta.is_series);
+        assert_eq!(meta.total_seasons, Some(5));
+        assert_eq!(meta.poster_url, None);
+        assert_eq!(meta.director, None);
+        assert_eq!(meta.rating.as_deref(), Some("9.5"));
+
+        // classify_imdb_entry_type covers all media types
+        assert_eq!(
+            classify_imdb_entry_type(None, Some("tvSeries")),
+            ("series", true)
+        );
+        assert_eq!(
+            classify_imdb_entry_type(None, Some("tvMiniSeries")),
+            ("series", true)
+        );
+        assert_eq!(
+            classify_imdb_entry_type(Some("TV mini-series"), None),
+            ("series", true)
+        );
+        assert_eq!(
+            classify_imdb_entry_type(None, Some("tvEpisode")),
+            ("episode", true)
+        );
+        assert_eq!(
+            classify_imdb_entry_type(Some("TV episode"), None),
+            ("episode", true)
+        );
+        assert_eq!(
+            classify_imdb_entry_type(None, Some("videoGame")),
+            ("game", false)
+        );
+        assert_eq!(
+            classify_imdb_entry_type(Some("Video game"), None),
+            ("game", false)
+        );
+        assert_eq!(
+            classify_imdb_entry_type(None, Some("video")),
+            ("video", false)
+        );
+        assert_eq!(
+            classify_imdb_entry_type(Some("feature"), Some("movie")),
+            ("movie", false)
+        );
+
+        // JSONP wrapper parsing & malformed payloads & duplicate deduplication
+        let jsonp = r#"imdb$aliens({"d":[{"id":"tt0090605","l":"Aliens","y":1986,"qid":"movie","i":{"imageUrl":""}},{"id":"tt0090605","l":"Aliens","y":1986,"qid":"movie"}]})"#;
+        let cands = parse_imdb_suggest_candidates(jsonp, "Aliens");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].poster_url, None); // empty imageUrl filtered out
+
+        assert!(parse_imdb_suggest_entries("not json at all").is_none());
+        assert!(parse_imdb_suggest_entries("}invalid{").is_none());
+        assert!(parse_imdb_suggest_candidates("garbage", "x").is_empty());
+
+        // Candidate ranking tiers across match types and media types
+        let mut ranked = vec![
+            SearchCandidate {
+                title: "Unrelated".to_string(),
+                year: None,
+                imdb_id: "tt1".to_string(),
+                type_field: "game".to_string(),
+                poster_url: None,
+            },
+            SearchCandidate {
+                title: "The Matrix Reloaded".to_string(),
+                year: Some(2003),
+                imdb_id: "tt2".to_string(),
+                type_field: "movie".to_string(),
+                poster_url: None,
+            },
+            SearchCandidate {
+                title: "Matrix".to_string(),
+                year: Some(1999),
+                imdb_id: "tt3".to_string(),
+                type_field: "episode".to_string(),
+                poster_url: None,
+            },
+            SearchCandidate {
+                title: "Matrix".to_string(),
+                year: Some(1999),
+                imdb_id: "tt4".to_string(),
+                type_field: "movie".to_string(),
+                poster_url: None,
+            },
+            SearchCandidate {
+                title: "Matrix".to_string(),
+                year: Some(1999),
+                imdb_id: "tt5".to_string(),
+                type_field: "video".to_string(),
+                poster_url: None,
+            },
+        ];
+        rank_search_candidates(&mut ranked, "matrix");
+        assert_eq!(ranked[0].imdb_id, "tt4"); // exact + movie
+        assert_eq!(ranked[1].imdb_id, "tt3"); // exact + episode
+        assert_eq!(ranked[2].imdb_id, "tt5"); // exact + video
+        assert_eq!(ranked[3].imdb_id, "tt2"); // contains + movie
+        assert_eq!(ranked[4].imdb_id, "tt1"); // none + game
+
+        // HTML stripping entities
+        assert_eq!(
+            strip_basic_html_tags("<b>A &quot;B&quot; &#39;C&#39; &apos;D&apos; &lt;1&gt;</b>"),
+            "A \"B\" 'C' 'D' <1>"
+        );
+
+        // Numeric & normalization boundary cases
+        assert_eq!(parse_runtime_minutes("0 min"), None);
+        assert_eq!(parse_runtime_minutes("-10 min"), None);
+        assert_eq!(parse_year_from_str("1887"), None);
+        assert_eq!(parse_year_from_str("1888"), Some(1888));
+        assert_eq!(parse_year_from_str("2100"), Some(2100));
+        assert_eq!(parse_year_from_str("2101"), None);
+        assert_eq!(parse_year_from_str("99"), None);
+        assert_eq!(parse_iso_duration("PT0S"), None);
+        assert_eq!(parse_iso_duration("PT45S"), Some(45.0));
+        assert_eq!(
+            normalize_search_title("dr. strangelove vol2 vol3 vol4"),
+            "doctor strangelove vol 2 vol 3 vol 4"
+        );
+        assert_eq!(normalize_imdb_id("tt12345"), None);
+        assert_eq!(normalize_imdb_id("tt123456a"), None);
+        assert!(!is_safe_tmdb_poster_path("/abc.jpg?x=1"));
+        assert!(!is_safe_tmdb_poster_path("/abc.jpg#frag"));
+
+        // Empty cleaned query returns Err immediately without network I/O
+        assert!(lookup_film_details_with_key("___---   ", None).is_err());
+    }
 }

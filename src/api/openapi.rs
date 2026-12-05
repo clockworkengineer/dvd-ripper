@@ -1,4 +1,4 @@
-﻿//! Embedded OpenAPI 3.0 JSON specification for the DVD Ripper Appliance REST API.
+//! Embedded OpenAPI 3.0 JSON specification for the DVD Ripper Appliance REST API.
 
 /// Raw OpenAPI 3.0 JSON specification document served at `/api/openapi.json`.
 pub const OPENAPI_V3_JSON: &str = r#"{
@@ -170,4 +170,34 @@ pub const OPENAPI_V3_JSON: &str = r#"{
 /// Returns the OpenAPI v3 JSON specification string.
 pub fn generate_openapi_spec() -> &'static str {
     OPENAPI_V3_JSON
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_openapi_spec_is_valid_v3_json_with_core_paths() {
+        let raw = generate_openapi_spec();
+        let doc: serde_json::Value = serde_json::from_str(raw).expect("OpenAPI JSON must be valid");
+        assert_eq!(doc["openapi"], "3.0.0");
+        assert!(doc["info"]["title"].as_str().is_some());
+        let paths = doc["paths"].as_object().expect("paths must be an object");
+        for expected in [
+            "/api/status",
+            "/api/events",
+            "/api/openapi.json",
+            "/api/history",
+            "/api/rip",
+            "/api/cancel",
+            "/api/eject",
+            "/api/health",
+        ] {
+            assert!(
+                paths.contains_key(expected),
+                "Missing expected OpenAPI path: {}",
+                expected
+            );
+        }
+    }
 }

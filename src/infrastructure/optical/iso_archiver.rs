@@ -674,4 +674,241 @@ mod tests {
         assert_eq!(clean.bad_sector_count(), 0);
         assert!((clean.recovery_rate_percent() - 100.0).abs() < 0.01);
     }
+
+    #[test]
+    fn test_probe_iso_disc_size_edge_cases_and_dma_copy_scaling() {
+        // Truncated input returns None
+        assert_eq!(probe_iso_disc_size(&mut Cursor::new(vec![0u8; 1024])), None);
+
+        // Wrong PVD signature returns None
+        let mut bad_sig = vec![0u8; 32768 + 2048];
+        bad_sig[32769..32774].copy_from_slice(b"NOISO");
+        assert_eq!(probe_iso_disc_size(&mut Cursor::new(bad_sig)), None);
+
+        // Zero blocks returns None
+        let mut zero_blocks = vec![0u8; 32768 + 2048];
+        zero_blocks[32769..32774].copy_from_slice(b"CD001");
+        assert_eq!(probe_iso_disc_size(&mut Cursor::new(zero_blocks)), None);
+
+        // Zero block_size defaults to 2048 bytes
+        let mut default_bs = vec![0u8; 32768 + 2048];
+        default_bs[32769..32774].copy_from_slice(b"CD001");
+        default_bs[32768 + 80..32768 + 84].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(
+            probe_iso_disc_size(&mut Cursor::new(default_bs)),
+            Some(100 * 2048)
+        );
+
+        // DMA buffer scaling across > 4 full MIN_DMA_BUFFER_SIZE reads (6 * 64 KiB = 384 KiB)
+        let payload = vec![0x3Cu8; MIN_DMA_BUFFER_SIZE * 6 + 512];
+        let mut out = Vec::new();
+        let copied = copy_sectors_with_progress(
+            Cursor::new(payload.as_slice()),
+            &mut out,
+            None,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(out, payload);
+
+        // Stopping early when total_bytes_hint is reached
+        let mut limited_out = Vec::new();
+        let limited = copy_sectors_with_progress(
+            Cursor::new(vec![0xAAu8; MIN_DMA_BUFFER_SIZE * 2]),
+            &mut limited_out,
+            Some(MIN_DMA_BUFFER_SIZE as u64),
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(limited, MIN_DMA_BUFFER_SIZE as u64);
+    }
+
+    #[test]
+    fn test_rescue_sectors_faulty_reader_salvage_and_permanent_bad_ranges() {
+        use crate::domain::ports::testing::TestTempDir;
+        use std::collections::HashMap;
+
+        struct FaultyDisc {
+            data: Vec<u8>,
+            pos: u64,
+            // sector_idx -> remaining failures before succeeding (u32::MAX = permanent)
+            failures: HashMap<u64, u32>,
+        }
+        impl Read for FaultyDisc {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() as u64 {
+                    return Ok(0);
+                }
+                let start_sec = self.pos / OPTICAL_SECTOR_SIZE as u64;
+                let max_bytes = buf.len().min(self.data.len() - self.pos as usize);
+                let end_sec = (self.pos + max_bytes as u64 - 1) / OPTICAL_SECTOR_SIZE as u64;
+
+                for sec in start_sec..=end_sec {
+                    if let Some(rem) = self.failures.get_mut(&sec)
+                        && *rem > 0
+                    {
+                        if *rem != u32::MAX {
+                            *rem -= 1;
+                        }
+                        return Err(std::io::Error::other(format!("bad sector {}", sec)));
+                    }
+                }
+
+                let start = self.pos as usize;
+                buf[..max_bytes].copy_from_slice(&self.data[start..start + max_bytes]);
+                self.pos += max_bytes as u64;
+                Ok(max_bytes)
+            }
+        }
+        impl Seek for FaultyDisc {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(o) => o as i64,
+                    SeekFrom::Current(d) => self.pos as i64 + d,
+                    SeekFrom::End(d) => self.data.len() as i64 + d,
+                };
+                if next < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "negative seek",
+                    ));
+                }
+                self.pos = next as u64;
+                Ok(self.pos)
+            }
+        }
+
+        // 8 sectors:
+        // - Sector 1: transient (fails Pass 1 chunk + Pass 1 single-sector, salvaged on Pass 2 retry #1)
+        // - Sectors 3 & 4: permanent contiguous bad range -> coalesced to (3, 2)
+        // - Sector 6: permanent isolated bad sector -> (6, 1)
+        let mut raw = vec![0u8; OPTICAL_SECTOR_SIZE * 8];
+        for s in 0..8usize {
+            raw[s * OPTICAL_SECTOR_SIZE..(s + 1) * OPTICAL_SECTOR_SIZE].fill((s + 1) as u8);
+        }
+
+        let mut failures = HashMap::new();
+        failures.insert(1, 2); // fails chunk read + single-sector read, succeeds on first Pass 2 retry
+        failures.insert(3, u32::MAX);
+        failures.insert(4, u32::MAX);
+        failures.insert(6, u32::MAX);
+
+        let reader = FaultyDisc {
+            data: raw.clone(),
+            pos: 0,
+            failures,
+        };
+        let mut writer = Cursor::new(Vec::new());
+        let map = rescue_sectors_with_progress(
+            reader,
+            &mut writer,
+            Some(raw.len() as u64),
+            2,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(map.total_bytes, (OPTICAL_SECTOR_SIZE * 8) as u64);
+        assert_eq!(map.recovered_bytes, (OPTICAL_SECTOR_SIZE * 5) as u64);
+        assert_eq!(map.bad_sector_count(), 3);
+        assert_eq!(map.bad_sector_ranges, vec![(3, 2), (6, 1)]);
+        assert!(map.retries_performed >= 7); // 1 for salvaged sec 1 + 2 each for secs 3, 4, 6
+        assert!((map.recovery_rate_percent() - 62.5).abs() < 0.01);
+
+        // Salvaged sector 1 contains its true payload bytes; permanent bad sector 3 is zero-filled
+        let out = writer.into_inner();
+        assert!(
+            out[OPTICAL_SECTOR_SIZE..OPTICAL_SECTOR_SIZE * 2]
+                .iter()
+                .all(|&b| b == 2)
+        );
+        assert!(
+            out[OPTICAL_SECTOR_SIZE * 3..OPTICAL_SECTOR_SIZE * 4]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // RescueMap persistence roundtrip and zero-total edge case
+        let dir = TestTempDir::new("rescue_mapfile");
+        let map_path = dir.file("disc.iso.map");
+        map.save_mapfile(&map_path).unwrap();
+        let loaded = RescueMap::load_mapfile(&map_path).unwrap();
+        assert_eq!(loaded, map);
+        assert_eq!(RescueMap::default().recovery_rate_percent(), 100.0);
+    }
+
+    #[test]
+    fn test_resolve_raw_source_dump_iso_file_and_system_archiver() {
+        use crate::domain::ports::testing::TestTempDir;
+        use std::sync::mpsc;
+
+        let dir = TestTempDir::new("iso_dump_raw_file");
+        let src_iso = dir.file("source.iso");
+        let mut mock_iso = vec![0x42u8; 32768 + 2048 * 2];
+        mock_iso[32768] = 1;
+        mock_iso[32769..32774].copy_from_slice(b"CD001");
+        mock_iso[32768 + 80..32768 + 84].copy_from_slice(&18u32.to_le_bytes()); // 18 sectors = 36864 bytes
+        mock_iso[32768 + 128..32768 + 130].copy_from_slice(&2048u16.to_le_bytes());
+        std::fs::write(&src_iso, &mock_iso).unwrap();
+
+        // resolve_raw_optical_source distinguishes directories, files, and Windows drive roots
+        let (dir_p, is_dir) = resolve_raw_optical_source(&dir.path().to_string_lossy());
+        assert_eq!(dir_p, dir.path());
+        assert!(is_dir);
+
+        let (file_p, is_file_dir) = resolve_raw_optical_source(&src_iso.to_string_lossy());
+        assert_eq!(file_p, src_iso);
+        assert!(!is_file_dir);
+
+        #[cfg(target_os = "windows")]
+        {
+            let (raw_drv, raw_is_dir) = resolve_raw_optical_source("D:\\");
+            assert_eq!(raw_drv, PathBuf::from(r"\\.\D:"));
+            assert!(!raw_is_dir);
+        }
+
+        // dump_disc_to_iso copies synthetic ISO file and emits Log + Success events
+        let dst_iso = dir.file("out/copy.iso");
+        let (tx, rx) = mpsc::channel();
+        let written = dump_disc_to_iso(
+            &src_iso.to_string_lossy(),
+            &dst_iso,
+            Some("TEST_VOL"),
+            None,
+            Some(&tx),
+        )
+        .unwrap();
+        assert_eq!(written, 18 * 2048);
+        assert!(dst_iso.exists());
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ProgressEvent::Success(_)))
+        );
+
+        // SystemIsoArchiver trait adapter copies the ISO cleanly
+        let archiver = SystemIsoArchiver::new();
+        let dst_iso2 = dir.file("out/copy2.iso");
+        let written2 = archiver
+            .dump_disc_to_iso(&src_iso, &dst_iso2, Some("TEST_VOL"), None, None)
+            .unwrap();
+        assert_eq!(written2, 18 * 2048);
+
+        // Nonexistent raw file returns descriptive error
+        let missing = dir.file("does_not_exist.iso");
+        let err = dump_disc_to_iso(
+            &missing.to_string_lossy(),
+            &dir.file("fail.iso"),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Failed to open optical drive"));
+    }
 }
