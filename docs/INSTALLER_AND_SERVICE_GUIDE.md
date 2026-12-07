@@ -69,10 +69,11 @@ curl -fsSL https://raw.githubusercontent.com/clockworkengineer/dvd-ripper/main/s
 1. **FFmpeg `PATH` Audit (`audit_ffmpeg`)**:
    - Executes `ffmpeg -version` to check whether `ffmpeg` is accessible on `PATH` and prints the detected version banner or OS-specific installation hints if missing.
    - *(Note: `audit_ffmpeg` checks `ffmpeg` availability only; verify `dvdvideo` demuxer support separately with `ffmpeg -demuxers | grep dvdvideo` — see [Dependencies Installation](DEPENDENCIES_INSTALLATION.md).)*
-2. **`[1/4]` Copy Binary & Handle Locked Executables**:
-   - Searches `./`, `target/release/`, `target/debug/`, and the installer's sibling directory for `dvd-ripper` / `dvd-ripper.exe`.
-   - On **Windows**, if an existing `dvd-ripper.exe` at the target path is locked by a running process, the installer runs `taskkill /F /IM dvd-ripper.exe`, waits 500 ms, and overwrites it cleanly.
-   - On **Unix**, sets executable permissions (`0755`).
+2. **`[1/4]` Copy Binary & Atomic Staged Upgrade**:
+   - Resolves `dvd-ripper` / `dvd-ripper.exe` starting from the installer executable's own directory (then `target/release/` and `target/debug/`), intentionally avoiding untrusted CWD binary hijacking.
+   - Enforces symlink guards on target paths and performs atomic staged upgrades so a partial copy never corrupts an existing installation.
+   - On **Windows**, if an existing `dvd-ripper.exe` at the target path is locked by a running process, the installer stops it cleanly and completes the upgrade.
+   - On **Unix**, sets executable permissions (`0755`) and uses absolute system admin paths for `systemd`/`udev` installation.
 3. **`[2/5]` Configure `PATH`**:
    - **Windows**: Updates User or Machine `Path` via `[Environment]::SetEnvironmentVariable` in PowerShell.
    - **Linux / macOS**: If the install directory is not yet in `PATH`, appends `export PATH="<target_dir>:$PATH"` to any existing `~/.bashrc`, `~/.zshrc`, and `~/.profile` files.

@@ -1,8 +1,9 @@
 # Security Architecture & Path Traversal Safeguards - `dvd-ripper`
 
-> **Document Version**: 1.1.0  
-> **Applies to**: `dvd-ripper` v0.4.0+  
+> **Document Version**: 1.2.0  
+> **Applies to**: `dvd-ripper` v0.5.0+  
 > **Auditing Standard**: OWASP ASVS v4.0.3 (File & Path Security) & CWE-22 Mitigation  
+> **Companion Guide**: [Security Hardening & Threat Model](SECURITY_HARDENING_AND_THREAT_MODEL.md)
 
 ---
 
@@ -85,8 +86,16 @@ if target_str.chars().any(|c| c.is_control()) {
 }
 ```
 
-### Stage 3: String Traversal Token Scanning
-Rejects mixed-separator traversal substrings (`/..`, `\..`, `../`, `..\`) that can evade platform-specific component parsers.
+### Stage 3: String Traversal, Device Paths & NTFS ADS Scanning
+Rejects mixed-separator traversal substrings (`/..`, `\..`, `../`, `..\`), Windows device namespace prefixes (`\\.\`), and NTFS Alternate Data Stream (`:`) suffixes outside a valid Windows drive-letter prefix.
+
+### Additional v0.5.0 Filesystem Hardening
+- **Capped File Reads (`read_file_capped` / `read_to_string_capped`)**: Enforces regular-file checks and strict byte limits across TOML config, JSON state, IFO tables (`4 MiB`), and thumbnails.
+- **Symlink-Safe Logging (`O_NOFOLLOW`)**: Persistent log appends refuse symlink targets on Unix.
+- **Safe OS File Opening (`is_safe_openable_file_path`)**: Allowlists safe media/log extensions and rejects executable scripts/binaries and URI schemes.
+- **Exclusive Temp Staging (`TempResource::create_exclusive`)**: Creates staging directories/files with `0o700` / `0o600` permissions on Unix.
+
+For network SSRF, DNS rebinding, HMAC-SHA256 webhooks, REST API hardening, and subprocess sandboxing, see [Security Hardening & Threat Model](SECURITY_HARDENING_AND_THREAT_MODEL.md).
 
 ### Stage 4: Canonical Ancestor Prefix Verification
 Even without explicit `..` segments, absolute paths or symlinks could redirect writes outside the configured media library root:

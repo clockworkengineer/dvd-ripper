@@ -6,9 +6,9 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg?logo=docker&logoColor=white)](Dockerfile)
 
-A fast, portable DVD backup utility written in Rust featuring both a **Portable Native Desktop GUI** (powered by [`eframe`/`egui`](https://github.com/emilk/egui)) and a full **Command Line Interface (CLI)**.
+A fast, portable **DVD, Blu-ray (`BDMV`/AACS), and Audio CD** backup utility written in Rust featuring both a **Portable Native Desktop GUI** (powered by [`eframe`/`egui`](https://github.com/emilk/egui), engineered around Jakob Nielsen's 10 Usability Heuristics) and a full **Command Line Interface (CLI) & Headless Daemon Appliance**.
 
-`dvd-ripper` uses FFmpeg's native `dvdvideo` demuxer to rip titles directly from optical DVD drives. It automatically retrieves volume labels, queries online database APIs (OMDb / IMDb) to identify movies & TV series, displays high-resolution poster thumbnails and plot summaries, automatically detects multi-episode TV series discs, structures output directories into configurable movie (`Films/`, `Movies/`) or TV series (`TV/`, `Series/`) hierarchies, and provides real-time progress bars and live log streaming.
+`dvd-ripper` supports 5 ripping/transcoding engines (`auto`, `ffmpeg`, `native`, `handbrake`, `makemkv`, `makemkv+ffmpeg`), automatically detects optical disc formats and encryption, queries online metadata APIs (TMDB / OMDb / IMDb / TVMaze) for movies and multi-episode TV box sets, organizes Plex/Jellyfin/Emby folder hierarchies, and streams live progress, error recovery diagnostics, and logs across both the desktop GUI and a zero-dependency embedded Web Dashboard. See the [Documentation Hub](docs/README.md) (including [Security Hardening & Threat Model](docs/SECURITY_HARDENING_AND_THREAT_MODEL.md), [GUI Diagnostics & Error Recovery](docs/GUI_DIAGNOSTICS_AND_ERROR_RECOVERY.md), and [Release & Distribution Guide](docs/RELEASE_AND_DISTRIBUTION_GUIDE.md)).
 
 ---
 

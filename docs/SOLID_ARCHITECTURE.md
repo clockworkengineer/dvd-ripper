@@ -109,7 +109,7 @@ pub trait VideoCodecResolver: Send + Sync {
 ### 3.2 Pluggable Heuristic & HTTP Router Extension Points
 - **`ProbeDiscUseCase`** accepts custom `Arc<dyn TitleRankingStrategy>` (`ClusterTitleRankingStrategy`, `LongestTrackStrategy`) and `Arc<dyn EpisodeDetectionStrategy>` (`DurationClusteringTvStrategy`) via `.with_ranking_strategy(...)` and `.with_episode_strategy(...)`.
 - **`PostProcessingPipeline`** composes any ordered list of `Arc<dyn PostProcessor>` stages (`artwork`, `nfo`, `checksum`, `audit_log`, `history_purge`, `script_hook`, `media_server`, `tray_eject`).
-- **`HttpRouter`** in [`src/api.rs`](../src/api.rs) registers extensible `Box<dyn HttpEndpoint>` handlers without modifying dispatch internals.
+- **`HttpRouter`** in [`src/api.rs`](../src/api/mod.rs) registers extensible `Box<dyn HttpEndpoint>` handlers without modifying dispatch internals.
 - **Video Filter Strategies** assemble modular FFmpeg filters (`bwdif`, `yadif`, `w3fdif`, `hqdn3d`, `crop`, `fieldmatch/decimate`, tonemapping).
 
 ---

@@ -177,7 +177,7 @@ Alternatively, bind-mount or install `makemkvcon` for CSS + Blu-ray AACS/BD+ har
 
 ### Container Healthcheck
 
-`GET /api/status` and `GET /metrics` are accessible without authentication even when `--api-key` is configured, whereas `GET /api/health` requires `Authorization: Bearer <KEY>` when `--api-key` is active (see [`src/api.rs`](../src/api.rs)).
+`GET /api/status` and `GET /metrics` are accessible without authentication even when `--api-key` is configured, whereas `GET /api/health` requires `Authorization: Bearer <KEY>` when `--api-key` is active (see [`src/api.rs`](../src/api/mod.rs)).
 
 ```yaml
     healthcheck:
@@ -197,7 +197,7 @@ If you prefer probing `/api/health` with API key protection enabled, pass the he
 
 ### Prometheus Scrape Configuration
 
-[`src/api.rs`](../src/api.rs) exposes 5 native Prometheus metrics at `GET /metrics`:
+[`src/api.rs`](../src/api/mod.rs) exposes 5 native Prometheus metrics at `GET /metrics`:
 
 - `dvd_ripper_completed_rips_total` (counter)
 - `dvd_ripper_failed_rips_total` (counter)

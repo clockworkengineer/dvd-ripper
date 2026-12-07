@@ -1,6 +1,6 @@
 # REST API & Telemetry Reference — `dvd-ripper`
 
-The `dvd-ripper` embedded web server (`src/api.rs`) listens on port **8080** (`0.0.0.0:8080`, e.g., `http://localhost:8080`) when daemon mode (`--daemon`) is active or when started programmatically via `dvd_ripper::api::start_embedded_api_server`. It exposes HTTP REST endpoints, an embedded HTML5 dashboard, an interactive RapiDoc documentation viewer, an OpenAPI 3.0 specification, a Server-Sent Events (SSE) status stream, and a Prometheus metrics endpoint.
+The `dvd-ripper` embedded web server ([`src/api/mod.rs`](../src/api/mod.rs), [`src/api/dashboard.rs`](../src/api/dashboard.rs), [`src/api/openapi.rs`](../src/api/openapi.rs)) binds to loopback **`127.0.0.1:8080`** by default (configurable via `--api-bind <ADDR>` or `api_bind` in `dvd-ripper.toml`) when daemon mode (`--daemon`) is active or when started programmatically via `dvd_ripper::api::start_embedded_api_server`. Non-loopback binds require `--api-key` unless `--allow-unauthenticated-lan` is explicitly passed. It exposes HTTP REST endpoints, an embedded HTML5 dashboard, a self-contained zero-CDN OpenAPI 3.0 documentation viewer (`/docs`), an OpenAPI 3.0 JSON specification, a Server-Sent Events (SSE) status stream, and a Prometheus metrics endpoint.
 
 ---
 
@@ -10,21 +10,26 @@ The `dvd-ripper` embedded web server (`src/api.rs`) listens on port **8080** (`0
 `dvd-ripper` accepts `--api-key <KEY>` on the CLI and `api_key = "..."` in `dvd-ripper.toml`, and validates incoming requests against the key stored in `ApplianceStateStore::global().api_key`.
 
 > [!NOTE]
-> In library or custom appliance integrations, enforcement is activated by calling `dvd_ripper::api::set_api_key(key)`. When no key is stored (the default empty/unset state), all routes are accessible without credentials.
+> In library or custom appliance integrations, enforcement is activated by calling `dvd_ripper::api::set_api_key(key)`. When no key is stored (the default loopback-only state), local requests are accepted without credentials.
 
-When an API key is active, **every route under `/api/*` except `/api/status` and `/api/openapi.json` requires authentication — including `/api/health`**.
+When an API key is active, **every route under `/api/*` except `/api/status` requires authentication — including `/api/health` and `/api/openapi.json`**.
 
 #### Accepted Authentication Methods (`api::extract_auth_key`)
 1. **HTTP Bearer Token Header (Recommended)**:
    ```http
    Authorization: Bearer YOUR_API_KEY
    ```
-2. **Query Parameter**:
+2. **`X-API-Key` Header**:
    ```http
-   GET /api/queue/list?api_key=YOUR_API_KEY
+   X-API-Key: YOUR_API_KEY
    ```
+3. **Query Parameter (SSE `/api/events` only)**:
+   ```http
+   GET /api/events?api_key=YOUR_API_KEY
+   ```
+   *(Restricted to `/api/events` because browser `EventSource` cannot attach custom headers.)*
 
-Requests with a missing or invalid API key receive `401 Unauthorized`:
+Requests with a missing or invalid API key receive `401 Unauthorized` (and repeated failures from the same IP trigger per-IP rate limiting with `429 Too Many Requests`):
 ```json
 {
   "success": false,
@@ -34,27 +39,32 @@ Requests with a missing or invalid API key receive `401 Unauthorized`:
 
 #### Public (Unauthenticated) Routes
 - `/`, `/index.html`, `/dashboard` (Embedded Web UI)
-- `/docs` (Interactive RapiDoc UI)
+- `/docs` (Self-contained local OpenAPI viewer)
 - `/metrics` (Prometheus text exposition)
 - `/api/status` (Appliance & drive pool status snapshot)
-- `/api/openapi.json` (OpenAPI 3.0 JSON specification)
 
 ### 1.2 Security, DoS Limits & Response Headers
-- **Bounded Concurrency**: Enforces `MAX_CONCURRENT_API_CONNECTIONS = 32`. Excess connections immediately receive `HTTP/1.1 503 Service Unavailable` with `Connection: close` and body `Server Busy`.
-- **Slowloris Defense**: Client sockets enforce 10-second read and write timeouts (`Duration::from_secs(10)`).
+- **Bounded Concurrency**: Enforces `MAX_CONCURRENT_API_CONNECTIONS = 32` (excess receives `503 Service Unavailable`), plus dedicated concurrency slots for SSE (`8`), thumbnails (`2`), and benchmarks (`1`).
+- **HTTP Request-Smuggling & Slowloris Defense**:
+  - Rejects `Transfer-Encoding` (`501 Not Implemented`), duplicate/invalid `Content-Length` (`400 Bad Request`), and NUL bytes in headers.
+  - Enforces a 10-second wall-clock request deadline (`408 Request Timeout`) and socket read/write timeouts.
 - **Request Size Caps (`read_http_request_safely`)**:
   - `MAX_HEADER_SIZE = 64 KB` (65,536 bytes) — oversized headers receive `431 Request Header Fields Too Large`.
-  - `MAX_REQUEST_BODY_SIZE = 1 MB` (1,048,576 bytes) — oversized bodies receive `413 Payload Too Large` (`{"success": false, "message": "Payload Too Large: Maximum allowed request size is 1MB"}`).
-  - Malformed HTTP requests receive `400 Bad Request`.
-  - Malformed JSON payloads sent to JSON `POST` routes (`/api/queue/batch`, `/api/select`, `/api/rip`, `/api/cancel`, `/api/acoustic`, `/api/eject`) receive `400 Bad Request` (`{"success": false, "message": "Malformed JSON request body"}`).
-- **Constant-Time Token Comparison**: API keys are verified using the zero-dependency, length-hiding `api::constant_time_eq` implementation to mitigate timing side-channel attacks.
-- **Standard Response Security & CORS Headers (`build_http_response_bytes`)**: Every standard HTTP response includes:
+  - `MAX_REQUEST_BODY_SIZE = 1 MB` (1,048,576 bytes) — oversized bodies receive `413 Payload Too Large`.
+  - Malformed JSON payloads sent to JSON `POST` routes receive `400 Bad Request`.
+- **CSRF Protection**: State-mutating `POST` routes reject cross-origin requests via `Sec-Fetch-Site: cross-site` and `Referer` checks.
+- **Constant-Time Token Comparison**: API keys are verified using `api::constant_time_eq` to mitigate timing side-channel attacks.
+- **Minimized Health & Redacted Errors**: `/api/health` returns `{"status":"healthy"}` without internal host telemetry, and unhandled `500` errors are redacted.
+- **Standard Security Response Headers (`build_http_response_bytes`)**:
   ```http
-  Access-Control-Allow-Origin: *
+  Content-Security-Policy: ...
+  Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Connection: close
   ```
+
+See [Security Hardening & Threat Model](SECURITY_HARDENING_AND_THREAT_MODEL.md) for full threat-model coverage.
 
 ---
 

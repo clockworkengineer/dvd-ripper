@@ -8,7 +8,7 @@ This document details the typed domain error architecture, circuit-breaker patte
 
 ## 1. Domain Error Taxonomy: `DvdError`
 
-Core domain failures are modeled by the 8-variant [`DvdError`](../src/domain/entities/error.rs#L7-L28) enumeration (`#[derive(Debug, Clone, PartialEq)]`, implementing `fmt::Display` and `std::error::Error`):
+Core domain failures are modeled by the **12-variant** `#[non_exhaustive]` [`DvdError`](../src/domain/entities/error.rs#L25-L69) enumeration (`#[derive(Debug, Clone, PartialEq)]`, implementing `fmt::Display`, `std::error::Error`, and `From<std::io::Error>`) paired with the convenience alias `DvdResult<T>`:
 
 ```mermaid
 classDiagram
@@ -21,6 +21,10 @@ classDiagram
         TranscodeFailed(String)
         MetadataNotFound(String)
         UnsupportedCapability(String)
+        Io(String)
+        Config(String)
+        SecurityViolation(String)
+        Subprocess(program: String, message: String)
         Cancelled
         +is_cancelled(err, cancel_flag) bool
     }
@@ -37,7 +41,11 @@ classDiagram
 | **`TranscodeFailed(String)`** | `Transcoding failure: <msg>` | Underlying encoder or demuxer process exited abnormally. | Capture stderr diagnostics via `ProgressObserver` and advance fallback cascade in `auto` mode. |
 | **`MetadataNotFound(String)`** | `Metadata not found for query: <query>` | TMDB/OMDb/IMDb lookup returned no matching candidate. | Fall back to cleaned optical volume label or manual user selection; cache offline sentinel where appropriate. |
 | **`UnsupportedCapability(String)`** | `Unsupported capability: <msg>` | Requested operation (such as chapter-range extraction on `makemkv` / `makemkv+ffmpeg`) is not supported by the selected engine (LSP contract). | Switch to a chapter-capable engine (`ffmpeg`, `native`, `handbrake`) or rip the full title. |
-| **`Cancelled`** | `Ripping process cancelled by user` | User or REST API triggered cooperative cancellation (`Arc<AtomicBool>`). | Immediately abort fallback cascades, terminate subprocesses, clean temporary artifacts, and record `"Cancelled"` in history. |
+| **`Io(String)`** | `I/O error: <msg>` | Local filesystem or OS I/O error (also converted automatically via `From<std::io::Error>`). | Verify destination permissions, path availability, and storage health. |
+| **`Config(String)`** | `Configuration error: <msg>` | Invalid TOML config, CLI option, or out-of-range parameter. | Correct config/CLI value or run `↺ Reset to Factory Defaults` in GUI Settings. |
+| **`SecurityViolation(String)`** | `Security safeguard violation: <msg>` | Path traversal, SSRF/DNS rebinding, URI protocol injection, or auth failure triggered. | Inspect security log and verify input paths/URLs against [Security Hardening & Threat Model](SECURITY_HARDENING_AND_THREAT_MODEL.md). |
+| **`Subprocess { program, message }`** | `Subprocess '<program>' failed: <message>` | External binary (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`, `tesseract`) failed to spawn, timed out, or exited non-zero. | Verify binary path in `⚙️ Settings` / `PATH` and inspect Console Logs. |
+| **`Cancelled`** | `Ripping process cancelled by user` | User or REST API triggered cooperative cancellation (`Arc<AtomicBool>` / `CancellationToken`). | Immediately abort fallback cascades, terminate subprocesses, clean temporary artifacts, and record `"Cancelled"` in history. |
 
 ### Canonical Cancellation Detection (`DvdError::is_cancelled`)
 Defined in [`src/domain/entities/error.rs`](../src/domain/entities/error.rs#L63-L74), `DvdError::is_cancelled(err, cancel_flag)` provides a single source of truth shared across `RipLifecycleExecutor`, `RipTvBatchUseCase`, and `AutoFallbackTranscoder`. It returns `true` when any of the following hold:

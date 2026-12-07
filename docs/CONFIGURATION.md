@@ -153,19 +153,22 @@ file_log_enabled = false
 # Custom plain-text log file path (default: ~/.dvd-ripper/dvd-ripper.log)
 # log_file = "~/.dvd-ripper/dvd-ripper.log"
 
-# --- Auto-Persisted Desktop GUI Window Geometry ---
-# Managed automatically by the Desktop GUI on resize, move, or exit.
+# --- Auto-Persisted Desktop GUI Preferences & Window Geometry ---
+# Managed automatically by the Desktop GUI on mode toggle, search, resize, move, or exit.
+# simple_mode = true
+# recent_out_dirs = ["C:\\Videos\\DVD Rips"]
+# recent_searches = ["The Matrix", "Inception"]
 # window_pos_x = 120.0
 # window_pos_y = 80.0
-# window_width = 880.0
-# window_height = 920.0
+# window_width = 860.0
+# window_height = 660.0
 # window_maximized = false
 # [subwindow_rects]
 # "❓ Help & Keyboard Shortcuts Guide" = [160.0, 120.0, 540.0, 420.0]
 ```
 
 > [!TIP]
-> Notice that `file_log_enabled` defaults to **`false`** and `ignore_errors` defaults to **`true`**. To disable fault-tolerant demuxing explicitly, set `ignore_errors = false` in your TOML configuration.
+> Notice that `file_log_enabled` defaults to **`false`** and `ignore_errors` defaults to **`true`**. To disable fault-tolerant demuxing explicitly, set `ignore_errors = false` in your TOML configuration. Loaded values are clamped by `AppConfig::sanitize_bounds()`, and on Unix systems `load_config` logs a security warning if `~/.dvd-ripper/config.toml` has group/world permissions (`mode & 0o077 != 0`).
 
 ---
 

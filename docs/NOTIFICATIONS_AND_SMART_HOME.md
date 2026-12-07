@@ -41,13 +41,13 @@ Implemented in [`src/infrastructure/notifications/webhook.rs`](../src/infrastruc
 
 ### Authentication & URL Validation
 
-- Every outbound URL is validated with `validate_safe_http_url` (requiring `http://` or `https://` scheme, valid authority, and rejecting CRLF injection while allowing LAN/loopback homelab targets).
+- Every outbound URL is validated with `validate_safe_http_url` / `validate_resolved_http_url` (`SsrfPolicy::AllowPrivateLan`), requiring `http://` or `https://` scheme, blocking CRLF/backslash injection, cloud metadata endpoints, and DNS rebinding while allowing homelab LAN targets.
 - `Content-Type: application/json` is always sent.
-- When `--webhook-secret <TOKEN>` is set (non-empty), **both** headers are sent on every POST request:
+- When `--webhook-secret <TOKEN>` is set (stored in a zeroizing `SecretString`), every POST request is signed using pure-Rust RFC 2104 **HMAC-SHA256** ([`src/infrastructure/storage/hash.rs`](../src/infrastructure/storage/hash.rs)) rather than transmitting the shared secret in plaintext:
   ```http
-  Authorization: Bearer <token>
-  X-Webhook-Secret: <token>
+  X-Hub-Signature-256: sha256=<64-char-lowercase-hex-hmac>
   ```
+- **MQTT Security Hardening** ([`src/infrastructure/notifications/mqtt.rs`](../src/infrastructure/notifications/mqtt.rs)): Validates broker addresses (including IPv6 brackets and cloud-metadata IP rejection), strips MQTT topic wildcards (`+`, `#`) from prefixes, and enforces payload size caps.
 
 ### Generic JSON Payload (`build_webhook_payload`)
 

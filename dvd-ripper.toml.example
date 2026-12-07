@@ -185,11 +185,14 @@ preset = "veryfast"
 # Destination file path when file_log_enabled = true (default: ~/.dvd-ripper/dvd-ripper.log)
 # log_file = "~/.dvd-ripper/dvd-ripper.log"
 
-# Automatically managed by the Desktop GUI on window move/resize/exit:
+# Automatically managed by the Desktop GUI on mode toggle, search, move/resize/exit:
+# simple_mode = true
+# recent_out_dirs = ["C:\\Videos\\DVD Rips"]
+# recent_searches = ["The Matrix"]
 # window_pos_x = 120.0
 # window_pos_y = 80.0
-# window_width = 880.0
-# window_height = 920.0
+# window_width = 860.0
+# window_height = 660.0
 # window_maximized = false
 # [subwindow_rects]
 # "ℹ️ About DVD Ripper" = [200.0, 150.0, 440.0, 260.0]

@@ -6,7 +6,7 @@
 
 ## 1. Launching & Window Persistence
 
-Launching `dvd-ripper` without CLI arguments starts the native desktop window (default size **`880×920`**, minimum **`800×800`**, window title **`"DVD & Blu-ray Ripper (Movies & TV Series)"`**):
+Launching `dvd-ripper` without CLI arguments starts the native desktop window (default size **`860×660`**, minimum **`760×520`**, window title **`"DVD & Blu-ray Ripper (Movies & TV Series)"`**):
 
 ```bash
 dvd-ripper
@@ -167,11 +167,11 @@ All persisted changes are written atomically to `~/.dvd-ripper/config.toml`:
 
 ---
 
-## 8. Pinned Telemetry Footer, Error Recovery, Undo & Cancellation
+## 8. Inline Telemetry, Error Recovery, Undo & Cancellation
 
-- **Pinned Bottom Panel (`TopBottomPanel::bottom`)**: Keeps the Progress & Telemetry bar, inline Error Recovery Banner, Undo Bar, and Collapsible Console Logs Drawer always visible while tab contents scroll independently above.
+- **Compact Inline Layout (`CentralPanel` + `ScrollArea`)**: Uses `theme::apply_compact_style` and full-width `theme::compact_card` containers to minimize excess whitespace across all 6 tabs. **Progress & Telemetry** and the **Collapsible Console Logs Drawer** render directly beneath the active tab content (`4px` gap) so there is no empty vertical void regardless of window height, while Error Recovery and Undo banners appear directly beneath the tab bar only when active.
 - **Progress & Telemetry Bar**: Driven by background worker threads communicating over Rust's standard `std::sync::mpsc` channels (`ProgressEvent`). Displays an indeterminate spinner and operation label during scans/probes/previews, plus animated progress bar, percentage, elapsed time (`MM:SS`), speed-stabilized ETA, FPS, speed multiplier, and severity-colored status message.
-- **Inline Error Recovery Banner (`src/gui/diagnostics.rs`)**: Translates backend errors into plain-English explanations, suggested fixes, collapsible technical details, and one-click recovery buttons (e.g., `✨ Switch Engine to Auto`, `📂 Choose Another Folder`, `⚙️ Open Settings`, `📋 View Console Logs`).
+- **Inline Error Recovery Banner (`src/gui/diagnostics.rs`)**: Translates backend errors into plain-English explanations, suggested fixes, collapsible technical details, and one-click recovery buttons (e.g., `✨ Switch Engine to Auto`, `📂 Choose Another Folder`, `⚙️ Open Settings`, `📋 View Console Logs`). See [GUI Diagnostics & Error Recovery](GUI_DIAGNOSTICS_AND_ERROR_RECOVERY.md).
 - **Single-Step Undo (`Ctrl+Z`) & Confirmation Modals**: Clearing history, clearing the job queue, or resetting defaults opens a tracked confirmation dialog over a backdrop scrim; queue removals, queue clears, and settings resets also surface an inline `↩ Undo (Ctrl+Z)` banner.
 - **Collapsible Console Logs Drawer**: Collapsed by default (`Console Logs (N)`), retaining a 500-line in-memory ring buffer (`VecDeque<String>`) with **`📋 Copy Logs`** and **`🗑 Clear`** actions, and optionally appending to `log_file` when `file_log_enabled` is checked.
 - **Non-Blocking Tab Navigation & Cooperative Cancellation**: Tabs (with live Queue/History counts) and Help/About remain accessible while ripping; mutating controls are locked. Clicking **`⏹ Cancel Ripping`** or pressing **`Esc`** opens **`⚠️ Confirm Operation Cancellation`**, which flips the atomic `cancel_flag` to cleanly terminate child processes and delete partial output files.

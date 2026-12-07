@@ -1,6 +1,6 @@
 # Universal Embedded Web Dashboard & Remote Controller — `dvd-ripper`
 
-`dvd-ripper` embeds a lightweight, self-contained HTML5/CSS3/JavaScript web dashboard (`EMBEDDED_DASHBOARD_HTML` in `src/api.rs`), enabling remote pool monitoring, live progress tracking, acoustic profile switching, candidate selection, rip triggering, cancellation, and tray ejection from any modern desktop or mobile browser on the local network.
+`dvd-ripper` embeds a lightweight, self-contained HTML5/CSS3/JavaScript web dashboard (`EMBEDDED_DASHBOARD_HTML` in [`src/api/dashboard.rs`](../src/api/dashboard.rs)), enabling remote pool monitoring, live progress tracking, acoustic profile switching, candidate selection, batch queue management, searchable history, rip triggering, cancellation, and tray ejection from any modern desktop or mobile browser.
 
 ---
 
@@ -13,100 +13,79 @@ dvd-ripper --daemon --drive-pool "D:\,E:\"
 ```
 
 Open a browser to:
-- **`http://localhost:8080/`**, **`http://localhost:8080/index.html`**, or **`http://localhost:8080/dashboard`**
-- From another device on your LAN: **`http://<SERVER_IP>:8080/dashboard`**
-- Interactive API docs (RapiDoc): **`http://<SERVER_IP>:8080/docs`**
+- **`http://127.0.0.1:8080/`**, **`http://127.0.0.1:8080/index.html`**, or **`http://127.0.0.1:8080/dashboard`**
+- From another device on your LAN (when bound with `--api-bind 0.0.0.0:8080 --api-key <KEY>`): **`http://<SERVER_IP>:8080/dashboard`**
+- Self-contained OpenAPI 3.0 viewer: **`http://<SERVER_IP>:8080/docs`** (also linked directly from the dashboard header)
 
 ---
 
 ## 2. Dashboard Interface & Capabilities
 
-The dashboard is organized into a top header bar and three stacked cards:
+The dashboard is organized into a top header bar (with live connection health badge, status badge, collapsible `❓ Quick Help`, and `📖 API Docs` link) and **four** stacked cards:
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│ 📀 DVD Ripper Embedded Appliance                              [ONLINE]  │
-├─────────────────────────────────────────────────────────────────────────┤
-│ Optical Drive Pool Status                        [🔄 Refresh History]   │
-│ ┌─────────────────────────────────────────────────────────────────────┐ │
-│ │ 💿 Optical Drive D:\                                   [ Ripping ]  │ │
-│ │ Drive: D:\ | Disc: THE_MATRIX | Title: The Matrix | FPS: 45 | 2.4x  │ │
-│ │ Progress                                                    64.2%   │ │
-│ │ [====================>                                           ]  │ │
-│ │ [▶ Start Rip]  [⏹ Cancel]  [⏏ Eject Tray]                           │ │
-│ └─────────────────────────────────────────────────────────────────────┘ │
-│ Drive Acoustic Profile: [🔇 Silent (4x)] [⚖️ Balanced (8x)] [🚀 Turbo]  │
-├─────────────────────────────────────────────────────────────────────────┤
-│ 🔍 IMDb Metadata Search & Candidate Selection                           │
-│ [ Search title or show name (e.g. Kill Bill, Aliens)... ] [🔍 Search]   │
-│   Kill Bill: Vol. 1 (2003)                                              │
-│   IMDb ID: tt0266697 | Type: movie                  [Select for D:\]    │
-├─────────────────────────────────────────────────────────────────────────┤
-│ Ripping History                                                         │
-│   The Matrix (Movie)                                         Completed  │
-│   Films/The Matrix (1999)/The Matrix.mp4           2026-11-03 14:12:00  │
-└─────────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────┐
+│ 📀 DVD & Blu-ray Ripper Appliance  [LIVE (SSE)] [Idle] [❓ Help] [📖 Docs] │
+├───────────────────────────────────────────────────────────────────────────┤
+│ Optical Drive Pool Status        [🔄 Refresh Queue] [🔄 Refresh History]  │
+│ ┌───────────────────────────────────────────────────────────────────────┐ │
+│ │ 💿 Optical Drive D:\                                     [ Ripping ]  │ │
+│ │ Drive: D:\ | Disc: THE_MATRIX | Title: The Matrix | FPS: 45 | 2.4x    │ │
+│ │ Progress                                                      64.2%   │ │
+│ │ [====================>                                             ]  │ │
+│ │ [▶ Start Rip]  [⏹ Cancel]  [⏏ Eject Tray]                             │ │
+│ └───────────────────────────────────────────────────────────────────────┘ │
+│ Drive Acoustic Profile: [🔇 Silent (4x)] [*⚖️ Balanced (8x)*] [🚀 Turbo]  │
+├───────────────────────────────────────────────────────────────────────────┤
+│ 🔍 Match Title Online (OMDb / IMDb)                                       │
+│ [ Search movie or TV show (press / to focus)... ]      [🔍 Match Title]   │
+│   Kill Bill: Vol. 1 (2003)                                                │
+│   IMDb ID: tt0266697 | Type: movie                    [Select for D:\]    │
+├───────────────────────────────────────────────────────────────────────────┤
+│ 📋 Batch Job Queue                                              1 queued  │
+│   The Matrix (Movie • D:\)   Status: Queued                   [✖ Remove]  │
+├───────────────────────────────────────────────────────────────────────────┤
+│ 📜 Ripping History         [ Filter by title, status... ] [🗑 Clear]      │
+│   The Matrix (Movie)                                           Completed  │
+│   Films/The Matrix (1999)/The Matrix.mp4             2026-11-03 14:12:00  │
+└───────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 2.1 Live Drive Pool Monitoring
+### 2.1 Live Drive Pool Monitoring & Error Callouts
+- **Connection Health Badge (`#connection-badge`)**: Displays `LIVE (SSE)` when Server-Sent Events are connected, `POLLING` when falling back to 3-second polling, and `OFFLINE — Reconnecting...` if the appliance host becomes unreachable.
 - **Multi-Drive Awareness**: Renders an independent card for every drive returned in the `pool` array from `GET /api/status` (falling back to the primary drive object when `pool` is empty).
-- **Hybrid Real-Time Updates**: Combines Server-Sent Events (`GET /api/events`, pushing primary-drive snapshots every 500 ms) with a 3-second `GET /api/status` polling timer (`setInterval(pollStatus, 3000)`) that keeps all multi-drive pool cards synchronized.
+- **Plain-Language Error Callouts**: When a drive status indicates an error or failure, the card renders a high-contrast `.error-callout` box with diagnostic recovery guidance.
 - **Encoding Telemetry**: Displays the drive path, detected disc volume label, selected title, percentage progress bar, and — when actively transcoding — live FPS and speed multiplier.
 
-### 2.2 Live Remote Control Buttons
+### 2.2 Live Remote Control, Non-Blocking Toasts & In-Page Modals
+The dashboard uses **zero** blocking browser `alert()` or `confirm()` dialogs:
+- **Non-Blocking Toast Stack (`showToast`)**: Corner notifications (`info`, `success`, `warning`, `error`) auto-dismiss after 5 seconds or on click.
+- **In-Page Confirmation Modal (`openConfirmModal`)**: Destructive actions (**Cancel Rip**, **Eject Tray**, **Remove Queued Job**, **Clear History**) open a styled modal dismissible via `Esc`, Cancel button, or backdrop click.
 - **Per-Drive Card Controls**:
-  - **`▶ Start Rip`**: Calls `POST /api/rip?drive=<DRIVE>`. Enabled only when a disc is present, a title has been selected (`has_selected_movie === true`), and the drive is not already ripping.
-  - **`⏹ Cancel`**: Calls `POST /api/cancel?drive=<DRIVE>` (after browser confirmation) to cooperatively stop the active worker for that drive.
-  - **`⏏ Eject Tray`**: Calls `POST /api/eject?drive=<DRIVE>` (after browser confirmation) to eject the tray and reset the drive to `"Idle"`.
+  - **`▶ Start Rip`**: Calls `POST /api/rip?drive=<DRIVE>` with an inline `⏳ Starting...` loading state. Enabled only when a disc is present, a title has been selected (`has_selected_movie === true`), and the drive is not already ripping.
+  - **`⏹ Cancel`**: Calls `POST /api/cancel?drive=<DRIVE>` after in-page modal confirmation.
+  - **`⏏ Eject Tray`**: Calls `POST /api/eject?drive=<DRIVE>` after in-page modal confirmation.
 - **Pool-Level Acoustic Profile Controls**:
-  - Displayed once at the bottom of the **Optical Drive Pool Status** card:
-    - `🔇 Silent (4x)` → `POST /api/acoustic?profile=silent`
-    - `⚖️ Balanced (8x)` → `POST /api/acoustic?profile=balanced`
-    - `🚀 Turbo (16x)` → `POST /api/acoustic?profile=turbo`
-  - From the dashboard UI, these pool-level buttons invoke `setAcoustic(profile)` without a specific `drive` parameter (applying to the server's default drive). To target an individual drive in a multi-drive pool, call `POST /api/acoustic?profile=<PROFILE>&drive=<DRIVE>` via the REST API.
+  - Highlights the active profile button (`.btn-active`) across `🔇 Silent (4x)`, `⚖️ Balanced (8x)`, and `🚀 Turbo (16x)` (`POST /api/acoustic?profile=...`).
 
-### 2.3 Interactive Title Search & Candidate Selection
-When an ambiguous volume label (e.g. `DVD_VIDEO`) is detected in controlled workflow mode:
-1. Enter a movie or TV show title in the search bar and press **Enter** or click **🔍 Search IMDb** (`GET /api/search?q=...`).
-2. Review the **text-only** candidate rows showing **title**, **release year**, **IMDb ID**, and **type** (`type_field` — movie or series; poster images are not rendered in the embedded web UI).
-3. Click **Select** (single-drive mode) or **Select for `<Drive>`** (multi-drive pool mode) to call `POST /api/select` and unlock the **▶ Start Rip** button for that drive.
-
-### 2.4 Ripping History Feed
-Loads recent entries from `GET /api/history` on initial page load and whenever **🔄 Refresh History** is clicked, displaying each record's `title`, `media_type`, `output_path`, `status` (green for `Success`/`Completed`, red otherwise), and `timestamp`.
+### 2.3 Interactive Title Search, Batch Job Queue & Searchable History
+- **Match Title Online**: Press `/` anywhere to focus `#search-input`, press `Enter` or click **🔍 Match Title** (`GET /api/search?q=...`, showing `⏳ Searching...` while in flight), and click **Select** / **Select for `<Drive>`** (`POST /api/select`).
+- **Batch Job Queue Card**: Loads queued jobs via `GET /api/queue/list`, displays live queue count, and supports removing jobs via `POST /api/queue/remove` behind the confirmation modal.
+- **Ripping History Card**: Loads records from `GET /api/history`, provides live client-side filtering (`#history-filter` by title, status, or path), and includes **`🗑 Clear History`** (`POST /api/history/clear` with confirmation modal).
 
 ---
 
 ## 3. Real-Time Telemetry: Hybrid SSE + 3-Second Polling
 
-The embedded dashboard script uses **both** `EventSource` and `setInterval` together:
-
-```javascript
-fetchHistory();
-if (!!window.EventSource) {
-    const evtSource = new EventSource('/api/events');
-    evtSource.onmessage = function(e) {
-        try {
-            const data = JSON.parse(e.data);
-            if (data && data.status) {
-                renderStatusData(data);
-            }
-        } catch(err) {}
-    };
-}
-setInterval(pollStatus, 3000);
-pollStatus();
-```
-
-- **`EventSource('/api/events')`**: Delivers low-latency 500 ms status updates (10 snapshots per stream, after which the browser automatically reconnects) for the primary appliance status.
-- **`setInterval(pollStatus, 3000)`**: Polls `GET /api/status` every 3 seconds so multi-drive `pool` arrays stay up to date across all drive cards and the UI remains functional even in browsers or proxies where SSE is disabled.
+The embedded dashboard combines `EventSource('/api/events')` (with `onopen`, `onerror`, and `onmessage` handlers updating the live connection health badge) with `setInterval(pollStatus, 3000)` (`GET /api/status`) so multi-drive `pool` arrays stay synchronized and the UI degrades cleanly if SSE disconnects or the server restarts.
 
 ---
 
-## 4. Responsive Layout & Offline Operation
+## 4. Responsive Layout, Shortcuts & Air-Gapped Operation
 
-- **Flexbox Layout**: Built with CSS **Flexbox** (`display: flex`, `flex-wrap: wrap`, `justify-content: space-between`) inside a centered `max-width: 900px` container so cards, search controls, and button bars adapt cleanly across phones, tablets, and desktop browsers.
-- **Dark Mode Palette**: High-contrast dark slate theme (`#0f172a` background, `#1e293b` cards, `#38bdf8` accent) tailored for low-light media closets and living rooms.
-- **Zero Runtime Dependencies**: The dashboard at `/` and `/dashboard` is 100% self-contained inline HTML, CSS, and vanilla JavaScript with zero external CDN scripts or CSS frameworks — it loads instantaneously on air-gapped LANs. *(Note: the separate `/docs` RapiDoc page loads `rapidoc-min.js` from unpkg.)*
+- **Keyboard Shortcuts**: `/` focuses title search; `Esc` closes any open confirmation modal; `Enter` submits search.
+- **Flexbox Dark Mode**: Responsive `max-width: 960px` dark slate layout (`#0f172a` background, `#1e293b` cards, `#38bdf8` accent) with XSS-safe `escapeHtml` rendering.
+- **100% Air-Gapped / Zero External Dependencies**: Both `/dashboard` and `/docs` are completely self-contained with zero external CDN scripts or stylesheets.
 
 ---
 

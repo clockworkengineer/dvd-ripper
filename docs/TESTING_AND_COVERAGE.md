@@ -29,12 +29,14 @@ graph TD
 
 | Test Target | Command | Count | Focus |
 | :--- | :--- | :---: | :--- |
-| Library Unit Tests | `cargo test --lib --all-features` | **343** | Domain entities/heuristics/naming, application use cases, engines, FFmpeg, optical IFO/ISO, storage/SHA-256, post-processors, REST API, daemon, GUI state/rendering |
+| Library Unit Tests | `cargo test --lib --all-features` | **425** | Domain entities/heuristics/naming, application use cases, engines, FFmpeg, optical IFO/ISO, storage/SHA-256, post-processors, REST API, daemon, GUI state/diagnostics/rendering |
 | Installer Binary Tests | `cargo test --bin dvd-ripper-installer` | **4** | Cross-platform installer path resolution and behavior |
+| API Integration Tests | `cargo test --test api_integration_tests` | **1** | End-to-end embedded HTTP server auth, security headers, CSRF, and route contracts |
 | CLI Integration Tests | `cargo test --test cli_tests` | **5** | `--help`/`--version` for both binaries and graceful failure on nonexistent drives |
+| Library API Tests | `cargo test --test library_api_tests` | **4** | Typed domain enums, `CancellationToken`, `prelude::*`, `VirtualOpticalDrive`, and `PipelineErrorPolicy` |
 | LSP Contract Tests | `cargo test --test lsp_contract_tests` | **15** | Behavioral subtyping across `HistoryRepository`, `DiskSpaceGuard`, `TrayController`, `Transcoder`, `PostProcessor`, `OpticalDrive`, `IsoArchiver`, `HttpRouter`, `MetricsExporter`, `SseBroadcastEngine` |
-| Rustdoc Doc-Tests | `cargo test --doc --all-features` | **20** | Verified compiling documentation examples across `lib.rs`, `prelude.rs`, use-case builders, `progress_parser.rs`, and `testing.rs` |
-| **Total** | `cargo test --all-features` | **387** | Full workspace verification |
+| Rustdoc Doc-Tests | `cargo test --doc --all-features` | **23** | Verified compiling documentation examples across `lib.rs`, `prelude.rs`, use-case builders, `progress_parser.rs`, and `testing.rs` |
+| **Total** | `cargo test --all-features` | **477** | Full workspace verification (~87% library line coverage) |
 
 ### Coverage Highlights by Module
 - **`domain::heuristics::*`** (`cluster_detector`, `speedup`, `telecine`, `tv_detector`): **97% – 100%**
