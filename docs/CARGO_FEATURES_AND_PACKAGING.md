@@ -1,6 +1,6 @@
 # Cargo Feature Flags & Packaging Architecture - `dvd-ripper`
 
-`dvd-ripper` (`v0.4.0`, Rust Edition 2024, MSRV `1.88`) is packaged as a dual-mode Rust crate:
+`dvd-ripper` (`v0.5.0`, Rust Edition 2024, MSRV `1.88`) is packaged as a dual-mode Rust crate:
 1. **A reusable, ultra-lean headless library crate** (`dvd_ripper` in [`src/lib.rs`](../src/lib.rs)) exposing domain entities, ports, heuristics, application use cases, and infrastructure adapters.
 2. **A native desktop application & CLI/Daemon binary** (`dvd-ripper` in [`src/main.rs`](../src/main.rs)) alongside a standalone cross-platform installer binary (`dvd-ripper-installer` in [`src/bin/installer.rs`](../src/bin/installer.rs)).
 
@@ -115,15 +115,15 @@ External Rust applications can depend on `dvd-ripper` in ultra-lean headless mod
 
 ```toml
 [dependencies]
-dvd-ripper = { version = "0.4.0", default-features = false, features = ["core"] }
+dvd-ripper = { version = "0.5.0", default-features = false, features = ["core"] }
 
 [dev-dependencies]
-dvd-ripper = { version = "0.4.0", default-features = false, features = ["core", "test-utils"] }
+dvd-ripper = { version = "0.5.0", default-features = false, features = ["core", "test-utils"] }
 ```
 
 Enable optional capabilities incrementally as needed:
 
 ```toml
 [dependencies]
-dvd-ripper = { version = "0.4.0", default-features = false, features = ["core", "config", "online-metadata", "api"] }
+dvd-ripper = { version = "0.5.0", default-features = false, features = ["core", "config", "online-metadata", "api"] }
 ```

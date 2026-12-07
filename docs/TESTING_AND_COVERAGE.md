@@ -1,6 +1,6 @@
 # Testing, Benchmarking & Code Coverage Guide - `dvd-ripper`
 
-`dvd-ripper` enforces automated testing across domain, application, infrastructure, and presentation layers. As of **v0.4.0**, the suite contains **387 passing automated tests** (`343` library unit tests, `4` installer binary tests, `5` CLI integration tests, `15` LSP architectural contract tests, and `20` doc-tests) plus **Criterion micro-benchmarks** in [`benches/benchmarks.rs`](../benches/benchmarks.rs), compiling cleanly under `cargo clippy --all-targets --all-features -- -D warnings`.
+`dvd-ripper` enforces automated testing across domain, application, infrastructure, and presentation layers. As of **v0.5.0**, the suite contains **477 passing automated tests** (`425` library unit tests, `4` installer binary tests, `25` integration/contract tests, and `23` doc-tests) plus **Criterion micro-benchmarks** in [`benches/benchmarks.rs`](../benches/benchmarks.rs), compiling cleanly under `cargo clippy --all-targets --all-features -- -D warnings`.
 
 ---
 
@@ -25,7 +25,7 @@ graph TD
     IntegrationTests -->|LSP & Binary Verification| FastExec
 ```
 
-### Verified Test Breakdown (`v0.4.0`)
+### Verified Test Breakdown (`v0.5.0`)
 
 | Test Target | Command | Count | Focus |
 | :--- | :--- | :---: | :--- |

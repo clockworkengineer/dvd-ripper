@@ -1,6 +1,6 @@
 # Developer Onboarding & Architecture Guide - `dvd-ripper`
 
-Welcome to the `dvd-ripper` developer documentation. This guide details the repository layout, compilation workflows, Clean Architecture boundaries, extending ports and adapters, writing in-memory mock tests, and coding conventions for `dvd-ripper` (`v0.4.0`, Rust Edition 2024).
+Welcome to the `dvd-ripper` developer documentation. This guide details the repository layout, compilation workflows, Clean Architecture boundaries, extending ports and adapters, writing in-memory mock tests, and coding conventions for `dvd-ripper` (`v0.5.0`, Rust Edition 2024).
 
 ---
 

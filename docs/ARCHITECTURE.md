@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-`dvd-ripper` (v0.4.0, Rust Edition 2024) is an automated DVD, Blu-ray (`BDMV`/AACS), and Audio CD backup and media processing appliance written in Rust. It features a **Clean Architecture** (Hexagonal / Ports & Adapters) design governed by the **SOLID Principles**, providing:
+`dvd-ripper` (v0.5.0, Rust Edition 2024) is an automated DVD, Blu-ray (`BDMV`/AACS), and Audio CD backup and media processing appliance written in Rust. It features a **Clean Architecture** (Hexagonal / Ports & Adapters) design governed by the **SOLID Principles**, providing:
 - A native desktop immediate-mode GUI powered by `eframe`/`egui` (`src/gui/`).
 - A command-line interface (CLI) powered by `clap` (`src/cli.rs`, `src/application/cli_runner.rs`).
 - An embedded HTTP REST API, OpenAPI v3 specification, Prometheus metrics exporter, and Server-Sent Events (SSE) server (`src/api.rs`).

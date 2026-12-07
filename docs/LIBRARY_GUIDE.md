@@ -1,6 +1,6 @@
 # Rust Library Crate Developer Guide - `dvd-ripper`
 
-`dvd-ripper` (`v0.4.0`, Rust Edition 2024) is designed as a modular Rust library adhering to **Clean Architecture** and **SOLID Principles**. It allows external Rust applications, background services, and automated media pipelines to inspect optical media, execute transcoding engines, query metadata, and orchestrate batch ripping workflows programmatically.
+`dvd-ripper` (`v0.5.0`, Rust Edition 2024) is designed as a modular Rust library adhering to **Clean Architecture** and **SOLID Principles**. It allows external Rust applications, background services, and automated media pipelines to inspect optical media, execute transcoding engines, query metadata, and orchestrate batch ripping workflows programmatically.
 
 ---
 
@@ -11,17 +11,17 @@ Add `dvd-ripper` to your `Cargo.toml`:
 ```toml
 [dependencies]
 # Minimal ultra-lean headless library (~29 crates; zero reqwest/tokio/clap/toml/eframe)
-dvd-ripper = { version = "0.4.0", default-features = false, features = ["core"] }
+dvd-ripper = { version = "0.5.0", default-features = false, features = ["core"] }
 
 # Headless CLI/API/Daemon appliance without desktop GUI crates (recommended for servers)
-# dvd-ripper = { version = "0.4.0", default-features = false, features = ["cli"] }
+# dvd-ripper = { version = "0.5.0", default-features = false, features = ["cli"] }
 
 # Full desktop distribution including the native immediate-mode GUI
-# dvd-ripper = { version = "0.4.0", features = ["full"] }
+# dvd-ripper = { version = "0.5.0", features = ["full"] }
 
 [dev-dependencies]
 # Deterministic in-memory test doubles for every domain port
-dvd-ripper = { version = "0.4.0", default-features = false, features = ["core", "test-utils"] }
+dvd-ripper = { version = "0.5.0", default-features = false, features = ["core", "test-utils"] }
 ```
 
 ### Cargo Feature Flags

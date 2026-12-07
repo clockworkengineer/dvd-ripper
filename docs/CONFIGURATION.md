@@ -25,7 +25,7 @@ Below is the complete set of all `AppConfig` keys supported by [`src/config.rs`]
 
 ```toml
 # ==============================================================================
-# DVD-RIPPER CONFIGURATION SPECIFICATION (v0.4.0)
+# DVD-RIPPER CONFIGURATION SPECIFICATION (v0.5.0)
 # ==============================================================================
 
 # --- Storage & Media Taxonomy ---

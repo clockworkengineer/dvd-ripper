@@ -1,6 +1,6 @@
 # DVD Ripper Documentation Hub
 
-Welcome to the central documentation index for **`dvd-ripper`** (`v0.4.0`, Rust Edition 2024). All guides are organized by workflow and verified against the Clean Architecture source tree under [`../src/`](../src/).
+Welcome to the central documentation index for **`dvd-ripper`** (`v0.5.0`, Rust Edition 2024). All guides are organized by workflow and verified against the Clean Architecture source tree under [`../src/`](../src/).
 
 ---
 

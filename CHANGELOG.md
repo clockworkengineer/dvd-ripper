@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
 ### Added
+- **Jakob Nielsen's 10 Usability Heuristics UI Refactor & Compact Layout**:
+  - Added typed status severity, active operation tracking, and plain-language error diagnostics (`src/gui/diagnostics.rs`) with an inline **Error Recovery Banner** (one-click fixes + collapsible technical details) and busy spinner feedback.
+  - Added single-step **Undo (`Ctrl+Z`)** and inline Undo banner for queue removals, queue clears, and factory settings resets, plus confirmation modals with backdrop scrim (`render_modal_scrim`) for Clear Queue and Reset Defaults.
+  - Extended pre-flight validation (`validate_rip_preflight_ext`) for free disk space, release year (`1888..=2100`), and chapter range (`start <= end`) across Rip and TV tabs; guarded `Enter` against text-field and modal triggers; added `Ctrl+1..6`, `F5`, `Ctrl+Q`, `Ctrl+Z`, `Ctrl+Shift+A`, and context-aware `Ctrl+F`.
+  - Persisted `simple_mode`, `recent_out_dirs`, and `recent_searches` in `config.toml`; upgraded `❓ Help (F1)` to a searchable modal (always accessible while ripping) and `ℹ️ About` with live external tool detection and `📋 Copy Diagnostics`.
+  - Upgraded the embedded Web Dashboard (`src/api/dashboard.rs`): replaced all blocking `alert()`/`confirm()` calls with non-blocking toasts and in-page modals, added SSE/Polling/Offline connection health badge, Job Queue card, History filter + Clear History, `/docs` link, collapsible Quick Help (`/` shortcut), and plain-language drive error callouts.
+  - Compacted all 6 desktop GUI tabs with tighter spacing, full-width cards (`theme::compact_card`), and Progress & Telemetry placed directly below tab content to eliminate empty vertical gaps.
+- **Expanded Unit Test Coverage**: Raised suite to **477 automated tests** (`425` library unit tests, `4` installer binary tests, `25` integration/contract tests, and `23` doc-tests).
 - **7-Phase Deep Security, DoS & Deployment Hardening**:
   - **Outbound Network, SSRF, DNS Rebinding, HMAC & MQTT**: Hardened `src/infrastructure/system/http.rs` against non-standard IPv4 encodings (integer/hex/octal/short-form), WHATWG backslash authority bypasses, IPv6 zone-IDs, trailing-dot cloud metadata hostnames (`metadata.google.internal`, AWS IPv6 `fd00:ec2::254`, Alibaba `100.100.100.200`), and DNS rebinding via `validate_resolved_http_url`. Replaced plaintext `X-Webhook-Secret` header with RFC 2104 HMAC-SHA256 `X-Hub-Signature-256` signatures (`src/infrastructure/storage/hash.rs`), and hardened MQTT broker IP checks, IPv6 addresses, wildcard stripping, and payload caps.
   - **Embedded REST API Hardening (`src/api/mod.rs`)**: Added HTTP request-smuggling rejection (`Transfer-Encoding` -> `501`, duplicate/invalid `Content-Length` -> `400`, header NUL check), 10s wall-clock Slowloris deadline (`408`), per-IP failed-auth rate limiter (`429`), dedicated concurrency slots for SSE (`8`), thumbnails (`2`), and benchmarks (`1`), restricted `?api_key=` to SSE `/api/events` only (supporting `Authorization: Bearer` & `X-API-Key`), required auth on `/api/openapi.json`, minimized `/api/health` to `{"status":"healthy"}`, enforced `Sec-Fetch-Site: cross-site` & `Referer` CSRF protection, validated `drive`/numeric/batch bounds, and redacted raw 500 errors.

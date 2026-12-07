@@ -2,7 +2,7 @@
 
 A production-grade software library is more than functional code; it is an artifact designed for others to use, understand, verify, and rely upon.
 
-`dvd-ripper` (`v0.4.0`, Rust Edition 2024, MSRV `1.88`) is engineered around the **10 Software Library Quality Attributes**, ensuring reliability, safety, testability, and architectural maintainability.
+`dvd-ripper` (`v0.5.0`, Rust Edition 2024, MSRV `1.88`) is engineered around the **10 Software Library Quality Attributes**, ensuring reliability, safety, testability, and architectural maintainability.
 
 ---
 

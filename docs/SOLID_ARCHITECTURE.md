@@ -2,7 +2,7 @@
 
 > **Document Version**: 1.1.0  
 > **Status**: Active Architecture Standard  
-> **Target Crate**: `dvd-ripper` (`v0.4.0`, Rust Edition 2024)
+> **Target Crate**: `dvd-ripper` (`v0.5.0`, Rust Edition 2024)
 
 ---
 
