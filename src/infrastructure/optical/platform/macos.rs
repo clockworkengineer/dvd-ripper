@@ -63,10 +63,11 @@ pub fn auto_detect_primary() -> Option<PathBuf> {
 fn extract_drutil_drive_arg(drive_path: &Path) -> Option<String> {
     let s = drive_path.to_string_lossy();
     let trimmed = s.trim();
-    if let Some(idx) = trimmed.strip_prefix("drutil:") {
-        if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(idx.to_string());
-        }
+    if let Some(idx) = trimmed.strip_prefix("drutil:")
+        && !idx.is_empty()
+        && idx.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(idx.to_string());
     }
     None
 }

@@ -1,7 +1,9 @@
 //! Concrete optical drive acoustic supervisor implementing SCSI speed control and laser thermal management.
 
 use crate::domain::ports::acoustic_supervisor::{AcousticSupervisor, DriveAcousticProfile};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use anyhow::anyhow;
 use std::path::Path;
 use std::time::Duration;
 
