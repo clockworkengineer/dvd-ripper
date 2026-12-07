@@ -664,12 +664,20 @@ mod tests {
         let out_path = outcome.last_output_file.unwrap();
         let canonical_fallback =
             std::fs::canonicalize(&fallback_dir).unwrap_or_else(|_| fallback_dir.clone());
+        let stripped_fallback = PathBuf::from(
+            canonical_fallback
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string(),
+        );
         assert!(
-            out_path.starts_with(&fallback_dir) || out_path.starts_with(&canonical_fallback),
+            out_path.starts_with(&fallback_dir)
+                || out_path.starts_with(&canonical_fallback)
+                || out_path.starts_with(&stripped_fallback),
             "expected '{}' to be under '{}' (or '{}')",
             out_path.display(),
             fallback_dir.display(),
-            canonical_fallback.display()
+            stripped_fallback.display()
         );
         assert!(out_path.to_string_lossy().contains("S01E04"));
 
