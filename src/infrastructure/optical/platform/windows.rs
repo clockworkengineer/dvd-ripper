@@ -16,6 +16,7 @@ pub fn auto_detect_primary() -> Option<PathBuf> {
 
 /// Extracts an explicit ASCII Windows drive letter from `drive_path`, resolving `"auto"` or empty
 /// strings through `auto_detect_dvd_drive()`. Returns `None` if no valid drive letter is present.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn resolve_windows_drive_letter(drive_path: &Path) -> Option<char> {
     let raw = drive_path.to_string_lossy();
     let trimmed = raw.trim();
