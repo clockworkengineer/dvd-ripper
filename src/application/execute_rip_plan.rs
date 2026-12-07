@@ -583,7 +583,9 @@ mod tests {
         struct PrimaryRejectingGuard(PathBuf);
         impl DiskSpaceGuard for PrimaryRejectingGuard {
             fn check_free_space(&self, path: &Path, _min_free_gb: u64) -> Result<()> {
-                if path.starts_with(&self.0) {
+                let canon_self = std::fs::canonicalize(&self.0).unwrap_or_else(|_| self.0.clone());
+                let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if path.starts_with(&self.0) || canon_path.starts_with(&canon_self) {
                     Err(anyhow!("primary disk full"))
                 } else {
                     Ok(())
@@ -660,7 +662,15 @@ mod tests {
         assert_eq!(outcome.ripped_episodes, 1);
         assert_eq!(override_tx.calls().len(), 1);
         let out_path = outcome.last_output_file.unwrap();
-        assert!(out_path.starts_with(&fallback_dir));
+        let canonical_fallback =
+            std::fs::canonicalize(&fallback_dir).unwrap_or_else(|_| fallback_dir.clone());
+        assert!(
+            out_path.starts_with(&fallback_dir) || out_path.starts_with(&canonical_fallback),
+            "expected '{}' to be under '{}' (or '{}')",
+            out_path.display(),
+            fallback_dir.display(),
+            canonical_fallback.display()
+        );
         assert!(out_path.to_string_lossy().contains("S01E04"));
 
         // Empty episode list in all_episodes mode returns descriptive error
