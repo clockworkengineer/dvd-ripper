@@ -82,245 +82,223 @@ pub fn render_settings_tab(
     let disc_is_encrypted = disc_ctx.is_encrypted;
     let engine_switch_notice = disc_ctx.engine_switch_notice;
 
-    ui.group(|ui| {
+    ui.horizontal(|ui| {
         ui.heading("⚙️ Application Settings & Preferences");
-        ui.label("Configure persistent transcoding defaults, storage limits, and integration hooks.");
-        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if render_destructive_button(
+                ui,
+                "↺ Reset to Factory Defaults",
+                "Restores all settings and transcoding profiles to standard defaults (confirmation required; undoable)",
+            ) {
+                action = Some(SettingsTabAction::ResetDefaults);
+            }
+        });
+    });
+    ui.add_space(3.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("🚀 Ripping & Transcoding Engine").strong());
-                    render_disc_format_pill(ui, disc_format, disc_is_encrypted);
-                });
+    theme::compact_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("🚀 Ripping & Transcoding Engine").strong());
+            render_disc_format_pill(ui, disc_format, disc_is_encrypted);
+        });
 
-                let _ = render_engine_selector(
-                    ui,
-                    state.engine,
-                    disc_format,
-                    disc_is_encrypted,
-                    engine_switch_notice,
-                );
+        let _ = render_engine_selector(
+            ui,
+            state.engine,
+            disc_format,
+            disc_is_encrypted,
+            engine_switch_notice,
+        );
 
-                ui.add_space(4.0);
-
-                if *state.engine == "handbrake" || *state.engine == "auto" {
-                    ui.horizontal_wrapped(|ui| {
-                        if render_path_browse_row(
-                            ui,
-                            "HandBrakeCLI Path:",
-                            state.handbrake_path,
-                            240.0,
-                            None,
-                            None,
-                        ) {
-                            action = Some(SettingsTabAction::BrowseHandBrake);
-                        }
-                        render_tool_status_badge(ui, state.tools.handbrake, "HandBrakeCLI");
-                    });
-                }
-
-                if *state.engine == "makemkv"
-                    || *state.engine == "makemkv+ffmpeg"
-                    || *state.engine == "auto"
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        if render_path_browse_row(
-                            ui,
-                            "MakeMKV (makemkvcon) Path:",
-                            state.makemkv_path,
-                            240.0,
-                            None,
-                            None,
-                        ) {
-                            action = Some(SettingsTabAction::BrowseMakeMkv);
-                        }
-                        render_tool_status_badge(ui, state.tools.makemkv, "MakeMKV");
-                    });
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("📁 Storage & Paths").strong());
+        if *state.engine == "handbrake" || *state.engine == "auto" {
+            ui.horizontal_wrapped(|ui| {
                 if render_path_browse_row(
                     ui,
-                    "Default Output Directory:",
-                    state.out_dir,
-                    320.0,
+                    "HandBrakeCLI Path:",
+                    state.handbrake_path,
+                    240.0,
                     None,
                     None,
                 ) {
-                    action = Some(SettingsTabAction::BrowseOutDir);
+                    action = Some(SettingsTabAction::BrowseHandBrake);
                 }
-
-                ui.horizontal(|ui| {
-                    ui.label("Films Subfolder Name:");
-                    ui.add(egui::TextEdit::singleline(state.films_dir).desired_width(120.0))
-                        .on_hover_text(
-                            "Subfolder name for Movie/Film rips within output directory (default: Films)",
-                        );
-
-                    ui.label("TV Subfolder Name:");
-                    ui.add(egui::TextEdit::singleline(state.tv_dir).desired_width(120.0))
-                        .on_hover_text(
-                            "Subfolder name for TV Series rips within output directory (default: TV)",
-                        );
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Minimum Free Disk Space Guard:");
-                    ui.add(
-                        egui::DragValue::new(state.min_free_gb)
-                            .range(1..=500)
-                            .suffix(" GB"),
-                    )
-                    .on_hover_text(
-                        "Aborts transcoding if free storage on target volume falls below this threshold",
-                    );
-                    render_inline_help_icon(
-                        ui,
-                        "Prevents filling up your drive mid-rip. Recommended: 10 GB for DVDs, 45 GB for Blu-rays.",
-                    );
-                });
+                render_tool_status_badge(ui, state.tools.handbrake, "HandBrakeCLI");
             });
+        }
 
-            ui.add_space(6.0);
-
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("🎞️ Transcoding & Quality Defaults").strong());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Default Codec:");
-                    render_codec_combo(ui, "settings_codec_combo", state.codec);
-
-                    ui.label("Default Profile:");
-                    render_profile_combo(ui, "settings_profile_combo", state.profile, false);
-
-                    ui.label("Speed Preset:");
-                    render_speed_preset_combo(ui, "settings_preset_combo", state.preset);
-                });
-
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        state.hwaccel_fallback,
-                        "⚡ Enable GPU Hardware Acceleration (NVENC/VAAPI/QuickSync)",
-                    )
-                    .on_hover_text(
-                        "Automatically falls back to software libx264/libx265 if GPU initialization fails",
-                    );
-                });
-            });
-
-            ui.add_space(6.0);
-
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("🔊 Audio & Post-Processing").strong());
-                ui.horizontal(|ui| {
-                    render_normalize_audio_controls(
-                        ui,
-                        state.normalize_audio,
-                        state.norm_target,
-                        "Normalize Volume (EBU R128)",
-                        "Target Loudness (LUFS)",
-                        Some("Ensures balanced audio levels across action sequences and whispered dialogue"),
-                        Some("Broadcast standard is -23 LUFS; streaming platforms use -14 to -16 LUFS"),
-                    );
-                    render_inline_help_icon(
-                        ui,
-                        "EBU R128 adjusts perceived loudness so dialogue and explosions stay balanced across your media library.",
-                    );
-                });
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(state.nfo, "📄 Generate Kodi / Jellyfin .nfo Metadata Files");
-                    ui.checkbox(state.checksum, "🔒 Generate SHA-256 Checksums (.sha256)");
-                    ui.checkbox(state.no_eject, "🚫 Do not eject disc upon completion");
-                });
-            });
-
-            ui.add_space(6.0);
-
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("🔔 Automation & Webhooks").strong());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Webhook URL:");
-                    ui.add(
-                        egui::TextEdit::singleline(state.webhook_url)
-                            .hint_text("https://discord.com/api/webhooks/...")
-                            .desired_width(320.0),
-                    )
-                    .on_hover_text(
-                        "Sends an automated HTTP POST notification when ripping starts, completes, or fails",
-                    );
-                    let trimmed_url = state.webhook_url.trim();
-                    if !trimmed_url.is_empty() {
-                        match crate::infrastructure::system::http::validate_safe_http_url(
-                            trimmed_url,
-                        ) {
-                            Ok(_) => {
-                                ui.label(
-                                    egui::RichText::new("✓ Valid URL")
-                                        .small()
-                                        .color(theme::SUCCESS_COLOR),
-                                );
-                            }
-                            Err(_) => {
-                                ui.label(
-                                    egui::RichText::new("⚠️ Must start with http:// or https://")
-                                        .small()
-                                        .color(theme::DANGER_COLOR),
-                                );
-                            }
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("📝 Application Logging").strong());
-                ui.horizontal(|ui| {
-                    ui.checkbox(state.file_log_enabled, "Enable Logging to File")
-                        .on_hover_text(
-                            "When enabled, all application console and transcode logs are appended to the configured log file",
-                        );
-                });
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Log File Path:");
-                    ui.add(egui::TextEdit::singleline(state.log_file).desired_width(280.0))
-                        .on_hover_text(
-                            "Path to the plain-text log file where messages are recorded",
-                        );
-                    if ui
-                        .button("📂 Browse...")
-                        .on_hover_text("Browse or choose destination log file")
-                        .clicked()
-                    {
-                        action = Some(SettingsTabAction::BrowseLogFile);
-                    }
-                    if ui
-                        .button("📄 Open Log File")
-                        .on_hover_text("Opens the log file with your system default text editor")
-                        .clicked()
-                    {
-                        action = Some(SettingsTabAction::OpenLogFile);
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
-
-            ui.horizontal(|ui| {
-                if render_destructive_button(
+        if *state.engine == "makemkv"
+            || *state.engine == "makemkv+ffmpeg"
+            || *state.engine == "auto"
+        {
+            ui.horizontal_wrapped(|ui| {
+                if render_path_browse_row(
                     ui,
-                    "↺ Reset to Factory Defaults",
-                    "Restores all settings and transcoding profiles to standard defaults (confirmation required; undoable)",
+                    "MakeMKV (makemkvcon) Path:",
+                    state.makemkv_path,
+                    240.0,
+                    None,
+                    None,
                 ) {
-                    action = Some(SettingsTabAction::ResetDefaults);
+                    action = Some(SettingsTabAction::BrowseMakeMkv);
                 }
+                render_tool_status_badge(ui, state.tools.makemkv, "MakeMKV");
             });
+        }
+    });
+
+    ui.add_space(3.0);
+    theme::compact_card(ui, |ui| {
+        ui.label(egui::RichText::new("📁 Storage & Paths").strong());
+        if render_path_browse_row(
+            ui,
+            "Default Output Directory:",
+            state.out_dir,
+            320.0,
+            None,
+            None,
+        ) {
+            action = Some(SettingsTabAction::BrowseOutDir);
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Films Subfolder:");
+            ui.add(egui::TextEdit::singleline(state.films_dir).desired_width(100.0))
+                .on_hover_text(
+                    "Subfolder name for Movie/Film rips within output directory (default: Films)",
+                );
+
+            ui.label("TV Subfolder:");
+            ui.add(egui::TextEdit::singleline(state.tv_dir).desired_width(100.0))
+                .on_hover_text(
+                    "Subfolder name for TV Series rips within output directory (default: TV)",
+                );
+
+            ui.separator();
+            ui.label("Min Free Space Guard:");
+            ui.add(
+                egui::DragValue::new(state.min_free_gb)
+                    .range(1..=500)
+                    .suffix(" GB"),
+            )
+            .on_hover_text(
+                "Aborts transcoding if free storage on target volume falls below this threshold",
+            );
+            render_inline_help_icon(
+                ui,
+                "Prevents filling up your drive mid-rip. Recommended: 10 GB for DVDs, 45 GB for Blu-rays.",
+            );
+        });
+    });
+
+    ui.add_space(3.0);
+
+    theme::compact_card(ui, |ui| {
+        ui.label(egui::RichText::new("🎞️ Transcoding & Quality Defaults").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Default Codec:");
+            render_codec_combo(ui, "settings_codec_combo", state.codec);
+
+            ui.label("Default Profile:");
+            render_profile_combo(ui, "settings_profile_combo", state.profile, false);
+
+            ui.label("Speed Preset:");
+            render_speed_preset_combo(ui, "settings_preset_combo", state.preset);
+        });
+
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                state.hwaccel_fallback,
+                "⚡ Enable GPU Hardware Acceleration (NVENC/VAAPI/QuickSync)",
+            )
+            .on_hover_text(
+                "Automatically falls back to software libx264/libx265 if GPU initialization fails",
+            );
+        });
+    });
+
+    ui.add_space(3.0);
+
+    theme::compact_card(ui, |ui| {
+        ui.label(egui::RichText::new("🔊 Audio & Post-Processing").strong());
+        ui.horizontal_wrapped(|ui| {
+            render_normalize_audio_controls(
+                ui,
+                state.normalize_audio,
+                state.norm_target,
+                "Normalize Volume (EBU R128)",
+                "Target Loudness (LUFS)",
+                Some("Ensures balanced audio levels across action sequences and whispered dialogue"),
+                Some("Broadcast standard is -23 LUFS; streaming platforms use -14 to -16 LUFS"),
+            );
+            render_inline_help_icon(
+                ui,
+                "EBU R128 adjusts perceived loudness so dialogue and explosions stay balanced across your media library.",
+            );
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(state.nfo, "📄 Generate Kodi / Jellyfin .nfo Metadata Files");
+            ui.checkbox(state.checksum, "🔒 Generate SHA-256 Checksums (.sha256)");
+            ui.checkbox(state.no_eject, "🚫 Do not eject disc upon completion");
+        });
+    });
+
+    ui.add_space(3.0);
+
+    theme::compact_card(ui, |ui| {
+        ui.label(egui::RichText::new("🔔 Automation, Webhooks & Logging").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Webhook URL:");
+            ui.add(
+                egui::TextEdit::singleline(state.webhook_url)
+                    .hint_text("https://discord.com/api/webhooks/...")
+                    .desired_width(300.0),
+            )
+            .on_hover_text(
+                "Sends an automated HTTP POST notification when ripping starts, completes, or fails",
+            );
+            let trimmed_url = state.webhook_url.trim();
+            if !trimmed_url.is_empty() {
+                match crate::infrastructure::system::http::validate_safe_http_url(trimmed_url) {
+                    Ok(_) => {
+                        ui.label(
+                            egui::RichText::new("✓ Valid URL")
+                                .small()
+                                .color(theme::SUCCESS_COLOR),
+                        );
+                    }
+                    Err(_) => {
+                        ui.label(
+                            egui::RichText::new("⚠️ Must start with http:// or https://")
+                                .small()
+                                .color(theme::DANGER_COLOR),
+                        );
+                    }
+                }
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(state.file_log_enabled, "📝 Log to File:")
+                .on_hover_text(
+                    "When enabled, all application console and transcode logs are appended to the configured log file",
+                );
+            ui.add(egui::TextEdit::singleline(state.log_file).desired_width(250.0))
+                .on_hover_text("Path to the plain-text log file where messages are recorded");
+            if ui
+                .button("📂 Browse...")
+                .on_hover_text("Browse or choose destination log file")
+                .clicked()
+            {
+                action = Some(SettingsTabAction::BrowseLogFile);
+            }
+            if ui
+                .button("📄 Open Log File")
+                .on_hover_text("Opens the log file with your system default text editor")
+                .clicked()
+            {
+                action = Some(SettingsTabAction::OpenLogFile);
+            }
         });
     });
 

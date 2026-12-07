@@ -52,7 +52,7 @@ pub fn render_queue_tab(
     let mut action = None;
 
     ui.add_enabled_ui(!is_busy, |ui| {
-        ui.group(|ui| {
+        theme::compact_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(format!("📋 Batch Job Queue ({})", jobs.len()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -68,7 +68,6 @@ pub fn render_queue_tab(
                 });
             });
 
-            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(
                     "Decouple fast optical disc reading (~5 mins) from CPU/GPU encoding so you can feed multiple discs back-to-back.",
@@ -77,8 +76,8 @@ pub fn render_queue_tab(
                 .small(),
             );
 
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .button(egui::RichText::new("➕ Add Current Disc Configuration to Queue").strong())
                     .on_hover_text("Enqueue the currently configured Movie or TV Series disc (Ctrl+Q)")
@@ -102,85 +101,82 @@ pub fn render_queue_tab(
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(3.0);
 
-        ui.group(|ui| {
+        theme::compact_card(ui, |ui| {
             if jobs.is_empty() {
                 ui.label(
                     egui::RichText::new(
-                        "No jobs currently queued. Configure a disc in the '🎬 Rip Disc' or '📺 TV Box Sets' tab and click '➕ Add Current Disc Configuration to Queue'.",
+                        "No jobs currently queued. Configure a disc in '🎬 Rip Disc' or '📺 TV Box Sets' and click '➕ Add to Queue' (Ctrl+Q).",
                     )
                     .weak()
                     .italics(),
                 );
             } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("queue_tab_scroll")
-                    .max_height(340.0)
-                    .show(ui, |ui| {
-                        for (idx, job) in jobs.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("#{}", idx + 1))
-                                        .monospace()
-                                        .strong(),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("[{}]", job.media_type))
-                                        .color(theme::ACCENT_COLOR)
-                                        .small(),
-                                );
-                                ui.label(egui::RichText::new(&job.title).strong());
-                                ui.label(
-                                    egui::RichText::new(format!("({})", job.drive))
-                                        .weak()
-                                        .small(),
-                                );
-                                ui.label(
-                                    egui::RichText::new(&job.status)
-                                        .color(job_status_color(&job.status))
-                                        .strong()
-                                        .small(),
-                                );
+                for (idx, job) in jobs.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("#{}", idx + 1))
+                                .monospace()
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("[{}]", job.media_type))
+                                .color(theme::ACCENT_COLOR)
+                                .small(),
+                        );
+                        ui.label(egui::RichText::new(&job.title).strong());
+                        ui.label(
+                            egui::RichText::new(format!("({})", job.drive))
+                                .weak()
+                                .small(),
+                        );
+                        ui.label(
+                            egui::RichText::new(&job.status)
+                                .color(job_status_color(&job.status))
+                                .strong()
+                                .small(),
+                        );
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .small_button("✖")
-                                            .on_hover_text("Remove job from queue (undoable)")
-                                            .clicked()
-                                        {
-                                            action = Some(QueueTabAction::RemoveJob(job.id.clone()));
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                idx + 1 < jobs.len(),
-                                                egui::Button::new("⬇").small(),
-                                            )
-                                            .on_hover_text("Move Down in priority")
-                                            .clicked()
-                                        {
-                                            action = Some(QueueTabAction::MoveDown(job.id.clone()));
-                                        }
-                                        if ui
-                                            .add_enabled(idx > 0, egui::Button::new("⬆").small())
-                                            .on_hover_text("Move Up in priority")
-                                            .clicked()
-                                        {
-                                            action = Some(QueueTabAction::MoveUp(job.id.clone()));
-                                        }
-                                    },
-                                );
-                            });
-                            ui.separator();
-                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .small_button("✖")
+                                    .on_hover_text("Remove job from queue (undoable)")
+                                    .clicked()
+                                {
+                                    action = Some(QueueTabAction::RemoveJob(job.id.clone()));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        idx + 1 < jobs.len(),
+                                        egui::Button::new("⬇").small(),
+                                    )
+                                    .on_hover_text("Move Down in priority")
+                                    .clicked()
+                                {
+                                    action = Some(QueueTabAction::MoveDown(job.id.clone()));
+                                }
+                                if ui
+                                    .add_enabled(idx > 0, egui::Button::new("⬆").small())
+                                    .on_hover_text("Move Up in priority")
+                                    .clicked()
+                                {
+                                    action = Some(QueueTabAction::MoveUp(job.id.clone()));
+                                }
+                            },
+                        );
                     });
+                    if idx + 1 < jobs.len() {
+                        ui.separator();
+                    }
+                }
             }
         });
 
         if !jobs.is_empty() {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             if render_primary_action_button(
                 ui,
                 "▶ Process Next Queued / Spooled Job",

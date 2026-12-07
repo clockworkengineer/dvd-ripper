@@ -21,15 +21,21 @@ pub fn render_benchmark_tab(
     let disc_format = disc_ctx.format;
     let disc_is_encrypted = disc_ctx.is_encrypted;
 
-    ui.group(|ui| {
+    theme::compact_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.heading("⚡ Optical Drive Read Benchmark");
             render_disc_format_pill(ui, disc_format, disc_is_encrypted);
         });
-        ui.label("Measures raw optical sector throughput to test drive read stability and mechanical health.");
-        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(
+                "Measures raw optical sector throughput to test drive read stability and mechanical health.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.add_space(3.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             render_drive_selector_with_drives(
                 ui,
                 "benchmark_drive_select",
@@ -62,51 +68,42 @@ pub fn render_benchmark_tab(
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(4.0);
 
         if let Some(report) = benchmark_report {
-            ui.group(|ui| {
+            theme::compact_card(ui, |ui| {
                 ui.label(egui::RichText::new("📊 Benchmark Diagnostic Report").strong());
-                ui.add_space(4.0);
+                egui::Grid::new("benchmark_report_grid")
+                    .num_columns(4)
+                    .spacing([14.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.label("Average Read Speed:");
+                        ui.label(
+                            egui::RichText::new(format!("{:.2} MB/s", report.read_speed_mbps))
+                                .strong()
+                                .color(theme::ACCENT_COLOR),
+                        );
+                        ui.label("Drive Speed Rating:");
+                        ui.label(
+                            egui::RichText::new(&report.rating_summary)
+                                .strong()
+                                .color(theme::SUCCESS_COLOR),
+                        );
+                        ui.end_row();
 
-                ui.horizontal(|ui| {
-                    ui.label("Average Read Speed:");
-                    ui.label(
-                        egui::RichText::new(format!("{:.2} MB/s", report.read_speed_mbps))
-                            .strong()
-                            .color(theme::ACCENT_COLOR),
-                    );
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Drive Speed Rating:");
-                    ui.label(
-                        egui::RichText::new(&report.rating_summary)
-                            .strong()
-                            .color(theme::SUCCESS_COLOR),
-                    );
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Demux Throughput:");
-                    ui.label(format!(
-                        "{:.2} MB/s ({} FPS)",
-                        report.demux_speed_mbps, report.fps
-                    ));
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Total Data Transferred:");
-                    ui.label(format!(
-                        "{:.1} MB",
-                        report.read_bytes as f64 / (1024.0 * 1024.0)
-                    ));
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("Benchmark Duration:");
-                    ui.label(format!("{} seconds", report.test_duration_secs));
-                });
+                        ui.label("Demux Throughput:");
+                        ui.label(format!(
+                            "{:.2} MB/s ({} FPS)",
+                            report.demux_speed_mbps, report.fps
+                        ));
+                        ui.label("Data / Duration:");
+                        ui.label(format!(
+                            "{:.1} MB in {}s",
+                            report.read_bytes as f64 / (1024.0 * 1024.0),
+                            report.test_duration_secs
+                        ));
+                        ui.end_row();
+                    });
             });
         } else {
             ui.label(
@@ -114,7 +111,8 @@ pub fn render_benchmark_tab(
                     "No benchmark has been run in this session. Insert a disc and click Run.",
                 )
                 .italics()
-                .weak(),
+                .weak()
+                .small(),
             );
         }
     });

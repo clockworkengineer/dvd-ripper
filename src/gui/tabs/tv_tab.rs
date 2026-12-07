@@ -135,29 +135,34 @@ pub fn render_tv_tab(
     let disc_is_encrypted = disc_ctx.is_encrypted;
     let engine_switch_notice = disc_ctx.engine_switch_notice;
 
-    ui.group(|ui| {
-        ui.horizontal(|ui| {
-            ui.heading("📺 TV Series Box Set Extraction");
-            render_disc_format_pill(ui, disc_format, disc_is_encrypted);
-        });
-        ui.label("Automatically discovers episodic titles, strips menu loops, and sequences multi-disc box sets.");
-        ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.heading("📺 TV Series Box Set Extraction");
+        render_disc_format_pill(ui, disc_format, disc_is_encrypted);
+    });
+    ui.label(
+        egui::RichText::new(
+            "Automatically discovers episodic titles, strips menu loops, and sequences multi-disc box sets.",
+        )
+        .weak()
+        .small(),
+    );
+    ui.add_space(3.0);
 
-        let default_end = if !state.detected_episodes.is_empty() {
-            *state.start_episode + state.detected_episodes.len() as u32 - 1
-        } else {
-            *state.start_episode
-        };
-        let effective_end = state.end_episode.unwrap_or(default_end);
-        let included_count = state
-            .detected_episodes
-            .iter()
-            .filter(|ep| ep.episode_num >= *state.start_episode && ep.episode_num <= effective_end)
-            .count();
+    let default_end = if !state.detected_episodes.is_empty() {
+        *state.start_episode + state.detected_episodes.len() as u32 - 1
+    } else {
+        *state.start_episode
+    };
+    let effective_end = state.end_episode.unwrap_or(default_end);
+    let included_count = state
+        .detected_episodes
+        .iter()
+        .filter(|ep| ep.episode_num >= *state.start_episode && ep.episode_num <= effective_end)
+        .count();
 
-        ui.add_enabled_ui(!is_busy, |ui| {
-            ui.group(|ui| {
-                ui.label(egui::RichText::new("1. Series Metadata & Episode Range").strong());
+    ui.add_enabled_ui(!is_busy, |ui| {
+        theme::compact_card(ui, |ui| {
+            ui.label(egui::RichText::new("1. Series Metadata & Episode Range").strong());
                 ui.horizontal(|ui| {
                     ui.label("Show Title:");
                     if ui
@@ -242,25 +247,25 @@ pub fn render_tv_tab(
                     }
                 });
 
-                ui.add_space(4.0);
-                let _ = render_engine_selector(
-                    ui,
-                    state.engine,
-                    disc_format,
-                    disc_is_encrypted,
-                    engine_switch_notice,
-                );
-            });
+            ui.add_space(2.0);
+            let _ = render_engine_selector(
+                ui,
+                state.engine,
+                disc_format,
+                disc_is_encrypted,
+                engine_switch_notice,
+            );
+        });
 
-            ui.add_space(8.0);
+        ui.add_space(3.0);
 
-            let done_count = state
-                .detected_episodes
-                .iter()
-                .filter(|ep| state.completed_episodes.contains(&ep.title_num))
-                .count();
+        let done_count = state
+            .detected_episodes
+            .iter()
+            .filter(|ep| state.completed_episodes.contains(&ep.title_num))
+            .count();
 
-            ui.group(|ui| {
+        theme::compact_card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!(
@@ -355,84 +360,78 @@ pub fn render_tv_tab(
                             }
                         });
                 }
-            });
+        });
+    });
+
+    ui.add_space(4.0);
+
+    if is_busy {
+        if render_cancel_rip_button(ui, 220.0, "Abort the active batch ripping operation (Esc)") {
+            outcome.cancel_rip = true;
+        }
+    } else {
+        let mut preflight_errs = match validate_rip_preflight_ext(&RipPreflightInput {
+            drive: state.input_drive,
+            is_iso: false,
+            is_tv: true,
+            title: state.show_name,
+            year: "",
+            out_dir: state.out_dir,
+            engine: state.engine,
+            disc_format,
+            is_encrypted: disc_is_encrypted,
+            cached_free_disk_gb: state.cached_free_disk_gb,
+            min_free_gb: state.min_free_gb,
+            start_chapter: None,
+            end_chapter: None,
+        }) {
+            Ok(()) => Vec::new(),
+            Err(e) => e,
+        };
+        if state.detected_episodes.is_empty() {
+            preflight_errs.push(
+                "Click 'Scan Disc for Episodes' to discover episode tracks first.".to_string(),
+            );
+        } else if included_count == 0 {
+            preflight_errs
+                .push("No episodes fall within the specified Start-End episode range.".to_string());
+        }
+
+        let can_rip = preflight_errs.is_empty();
+        let btn_text = if included_count > 0 && included_count < state.detected_episodes.len() {
+            format!(
+                "▶ Batch Rip Episodes (S{:02}E{:02}..S{:02}E{:02} • {} tracks)",
+                state.season_number,
+                state.start_episode,
+                state.season_number,
+                effective_end,
+                included_count
+            )
+        } else {
+            format!(
+                "▶ Batch Rip All Episodes ({} tracks)",
+                state.detected_episodes.len()
+            )
+        };
+        let disabled_tip = (!can_rip).then(|| {
+            format!(
+                "⚠️ Prerequisites incomplete:\n• {}",
+                preflight_errs.join("\n• ")
+            )
         });
 
-        ui.add_space(10.0);
-
-        if is_busy {
-            if render_cancel_rip_button(
-                ui,
-                220.0,
-                "Abort the active batch ripping operation (Esc)",
-            ) {
-                outcome.cancel_rip = true;
-            }
-        } else {
-            let mut preflight_errs = match validate_rip_preflight_ext(&RipPreflightInput {
-                drive: state.input_drive,
-                is_iso: false,
-                is_tv: true,
-                title: state.show_name,
-                year: "",
-                out_dir: state.out_dir,
-                engine: state.engine,
-                disc_format,
-                is_encrypted: disc_is_encrypted,
-                cached_free_disk_gb: state.cached_free_disk_gb,
-                min_free_gb: state.min_free_gb,
-                start_chapter: None,
-                end_chapter: None,
-            }) {
-                Ok(()) => Vec::new(),
-                Err(e) => e,
-            };
-            if state.detected_episodes.is_empty() {
-                preflight_errs
-                    .push("Click 'Scan Disc for Episodes' to discover episode tracks first.".to_string());
-            } else if included_count == 0 {
-                preflight_errs.push(
-                    "No episodes fall within the specified Start-End episode range.".to_string(),
-                );
-            }
-
-            let can_rip = preflight_errs.is_empty();
-            let btn_text =
-                if included_count > 0 && included_count < state.detected_episodes.len() {
-                    format!(
-                        "▶ Batch Rip Episodes (S{:02}E{:02}..S{:02}E{:02} • {} tracks)",
-                        state.season_number,
-                        state.start_episode,
-                        state.season_number,
-                        effective_end,
-                        included_count
-                    )
-                } else {
-                    format!(
-                        "▶ Batch Rip All Episodes ({} tracks)",
-                        state.detected_episodes.len()
-                    )
-                };
-            let disabled_tip = (!can_rip).then(|| {
-                format!(
-                    "⚠️ Prerequisites incomplete:\n• {}",
-                    preflight_errs.join("\n• ")
-                )
-            });
-
-            if render_primary_action_button(
-                ui,
-                &btn_text,
-                can_rip,
-                theme::ACCENT_COLOR,
-                220.0,
-                Some("Start ripping all selected TV episodes sequentially"),
-                disabled_tip.as_deref(),
-            ) {
-                outcome.start_batch_rip = true;
-            }
+        if render_primary_action_button(
+            ui,
+            &btn_text,
+            can_rip,
+            theme::ACCENT_COLOR,
+            220.0,
+            Some("Start ripping all selected TV episodes sequentially"),
+            disabled_tip.as_deref(),
+        ) {
+            outcome.start_batch_rip = true;
         }
-    });
+    }
 
     outcome
 }

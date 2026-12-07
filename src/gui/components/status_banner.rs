@@ -273,7 +273,7 @@ pub fn render_telemetry_bar_with_state(
     start_time: Option<Instant>,
     eta_seconds: Option<f64>,
 ) {
-    ui.group(|ui| {
+    super::super::theme::compact_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Progress & Telemetry").strong());
             if detecting && !is_ripping {
@@ -301,7 +301,7 @@ pub fn render_telemetry_bar_with_state(
             });
         });
 
-        ui.add_space(4.0);
+        ui.add_space(2.0);
 
         let max_w = (ui.clip_rect().width() - 40.0).max(180.0);
         let avail_w = (ui.available_width() - 8.0).min(max_w);

@@ -255,10 +255,10 @@ pub fn render_rip_tab(
             });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(3.0);
 
         // 1. Drive & Media Identification Card (no redundant pill — already shown in header + banner)
-        ui.group(|ui| {
+        theme::compact_card(ui, |ui| {
             ui.label(egui::RichText::new("1. Optical Drive & Disc Source").strong());
             ui.horizontal_wrapped(|ui| {
                 render_drive_selector_with_drives(
@@ -289,7 +289,7 @@ pub fn render_rip_tab(
                 );
             });
 
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             render_disc_format_banner(
                 ui,
                 disc_format,
@@ -299,11 +299,11 @@ pub fn render_rip_tab(
             );
         });
 
-        ui.add_space(6.0);
+        ui.add_space(3.0);
 
         // 2. Film Metadata Card
         if !*state.iso_mode {
-            ui.group(|ui| {
+            theme::compact_card(ui, |ui| {
                 ui.label(egui::RichText::new("2. Movie Identification & Artwork").strong());
 
                 ui.horizontal(|ui| {
@@ -387,11 +387,11 @@ pub fn render_rip_tab(
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(3.0);
         }
 
         // 3. Destination Directory Card
-        ui.group(|ui| {
+        theme::compact_card(ui, |ui| {
             ui.label(egui::RichText::new("3. Destination Folder & Output Preview").strong());
             ui.horizontal_wrapped(|ui| {
                 ui.label("Base Folder:");
@@ -447,11 +447,11 @@ pub fn render_rip_tab(
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(3.0);
 
         // 4. Transcoder, Quality & Video Profile Card
         if !*state.iso_mode {
-            ui.group(|ui| {
+            theme::compact_card(ui, |ui| {
                 ui.label(egui::RichText::new("4. Transcoder & Video Quality Profile").strong());
 
                 let _ = render_engine_selector(
@@ -462,9 +462,7 @@ pub fn render_rip_tab(
                     disc_ctx.engine_switch_notice,
                 );
 
-                ui.add_space(4.0);
                 ui.separator();
-                ui.add_space(4.0);
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Quality Profile:");
@@ -732,7 +730,7 @@ pub fn render_rip_tab(
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(3.0);
         }
     });
 

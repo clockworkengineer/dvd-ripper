@@ -50,11 +50,31 @@ pub const AUDIO_CD_BG: Color32 = Color32::from_rgb(6, 78, 59); // #064e3b - Deep
 pub const AUDIO_CD_TEXT: Color32 = Color32::from_rgb(110, 231, 183); // #6ee7b7 - Mint text
 
 /// Default `[width, height]` size in logical pixels for primary action buttons.
-pub const PRIMARY_BTN_SIZE: [f32; 2] = [160.0, 32.0];
+pub const PRIMARY_BTN_SIZE: [f32; 2] = [150.0, 28.0];
 /// Default `[width, height]` size in logical pixels for secondary action buttons.
-pub const SECONDARY_BTN_SIZE: [f32; 2] = [120.0, 28.0];
+pub const SECONDARY_BTN_SIZE: [f32; 2] = [110.0, 24.0];
 /// Default `[width, height]` size in logical pixels for compact icon/utility buttons.
-pub const SMALL_BTN_SIZE: [f32; 2] = [28.0, 24.0];
+pub const SMALL_BTN_SIZE: [f32; 2] = [26.0, 22.0];
+
+/// Applies compact spacing tokens to an [`egui::Context`] to minimize excess whitespace across tabs.
+pub fn apply_compact_style(ctx: &eframe::egui::Context) {
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = eframe::egui::vec2(6.0, 3.0);
+        style.spacing.button_padding = eframe::egui::vec2(6.0, 2.5);
+        style.spacing.window_margin = eframe::egui::Margin::same(6.0);
+        style.spacing.indent = 14.0;
+    });
+}
+
+/// Renders a full-width compact card container with reduced inner padding.
+pub fn compact_card(ui: &mut eframe::egui::Ui, add_contents: impl FnOnce(&mut eframe::egui::Ui)) {
+    eframe::egui::Frame::group(ui.style())
+        .inner_margin(eframe::egui::Margin::symmetric(8.0, 5.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
+}
 
 /// Single source of truth for visual styling tokens associated with an [`OpticalDiscFormat`].
 #[derive(Debug, Clone, Copy)]
@@ -167,8 +187,8 @@ mod tests {
     fn test_theme_constants() {
         assert_ne!(ACCENT_COLOR, DANGER_COLOR);
         assert_ne!(SUCCESS_COLOR, WARNING_COLOR);
-        assert_eq!(PRIMARY_BTN_SIZE, [160.0, 32.0]);
-        assert_eq!(SECONDARY_BTN_SIZE, [120.0, 28.0]);
-        assert_eq!(SMALL_BTN_SIZE, [28.0, 24.0]);
+        assert_eq!(PRIMARY_BTN_SIZE, [150.0, 28.0]);
+        assert_eq!(SECONDARY_BTN_SIZE, [110.0, 24.0]);
+        assert_eq!(SMALL_BTN_SIZE, [26.0, 22.0]);
     }
 }

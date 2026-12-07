@@ -57,7 +57,7 @@ pub fn render_history_tab_with_focus(
 ) -> Option<HistoryTabAction> {
     let mut action = None;
 
-    ui.group(|ui| {
+    theme::compact_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.heading(format!("📜 Ripping History Log ({})", history.len()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -74,8 +74,6 @@ pub fn render_history_tab_with_focus(
                 });
             });
         });
-
-        ui.add_space(4.0);
 
         ui.horizontal(|ui| {
             ui.label("🔍 Filter Records:");
@@ -94,7 +92,7 @@ pub fn render_history_tab_with_focus(
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(3.0);
 
         if history.is_empty() {
             ui.label(
@@ -121,94 +119,85 @@ pub fn render_history_tab_with_focus(
                         .italics(),
                 );
             } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("history_tab_scroll")
-                    .max_height(350.0)
-                    .show(ui, |ui| {
-                        for rec in filtered {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(&rec.timestamp)
-                                        .weak()
-                                        .monospace()
-                                        .small(),
-                                );
+                for rec in filtered {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&rec.timestamp)
+                                .weak()
+                                .monospace()
+                                .small(),
+                        );
 
-                                let tag_color = if rec.media_type == "TV Series" {
-                                    theme::TV_TAG_COLOR
-                                } else {
-                                    theme::MOVIE_TAG_COLOR
-                                };
-                                ui.label(
-                                    egui::RichText::new(format!("[{}]", rec.media_type))
-                                        .color(tag_color)
-                                        .small(),
-                                );
+                        let tag_color = if rec.media_type == "TV Series" {
+                            theme::TV_TAG_COLOR
+                        } else {
+                            theme::MOVIE_TAG_COLOR
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("[{}]", rec.media_type))
+                                .color(tag_color)
+                                .small(),
+                        );
 
-                                let status_color = if rec.status.eq_ignore_ascii_case("success")
-                                    || rec.status.eq_ignore_ascii_case("completed")
-                                {
-                                    theme::SUCCESS_COLOR
-                                } else if rec.status.to_lowercase().contains("cancel") {
-                                    theme::WARNING_COLOR
-                                } else {
-                                    theme::DANGER_COLOR
-                                };
-                                ui.label(
-                                    egui::RichText::new(&rec.status)
-                                        .color(status_color)
-                                        .strong()
-                                        .small(),
-                                );
+                        let status_color = if rec.status.eq_ignore_ascii_case("success")
+                            || rec.status.eq_ignore_ascii_case("completed")
+                        {
+                            theme::SUCCESS_COLOR
+                        } else if rec.status.to_lowercase().contains("cancel") {
+                            theme::WARNING_COLOR
+                        } else {
+                            theme::DANGER_COLOR
+                        };
+                        ui.label(
+                            egui::RichText::new(&rec.status)
+                                .color(status_color)
+                                .strong()
+                                .small(),
+                        );
 
-                                ui.label(egui::RichText::new(&rec.title).strong().small());
+                        ui.label(egui::RichText::new(&rec.title).strong().small());
 
-                                if let Some(sz) = rec.file_size_bytes.filter(|&b| b > 0) {
-                                    ui.label(
-                                        egui::RichText::new(format!("({})", format_human_bytes(sz)))
-                                            .weak()
-                                            .small(),
-                                    );
-                                }
-                                if let Some(dur) = rec.duration_secs.filter(|&d| d > 0.0) {
-                                    ui.label(
-                                        egui::RichText::new(format!("⏱ {}", format_human_duration(dur)))
-                                            .weak()
-                                            .small(),
-                                    );
-                                }
-
-                                if ui
-                                    .small_button("↗ Open")
-                                    .on_hover_text("Open enclosing folder in file manager")
-                                    .clicked()
-                                {
-                                    let p = std::path::Path::new(&rec.output_path);
-                                    if p.exists() {
-                                        action =
-                                            Some(HistoryTabAction::OpenFolder(p.to_path_buf()));
-                                    } else if let Some(parent) = p.parent()
-                                        && parent.exists()
-                                    {
-                                        action = Some(HistoryTabAction::OpenFolder(
-                                            parent.to_path_buf(),
-                                        ));
-                                    } else {
-                                        action = Some(HistoryTabAction::MissingPath(
-                                            rec.output_path.clone(),
-                                        ));
-                                    }
-                                }
-
-                                ui.label(
-                                    egui::RichText::new(&rec.output_path)
-                                        .weak()
-                                        .monospace()
-                                        .small(),
-                                );
-                            });
+                        if let Some(sz) = rec.file_size_bytes.filter(|&b| b > 0) {
+                            ui.label(
+                                egui::RichText::new(format!("({})", format_human_bytes(sz)))
+                                    .weak()
+                                    .small(),
+                            );
                         }
+                        if let Some(dur) = rec.duration_secs.filter(|&d| d > 0.0) {
+                            ui.label(
+                                egui::RichText::new(format!("⏱ {}", format_human_duration(dur)))
+                                    .weak()
+                                    .small(),
+                            );
+                        }
+
+                        if ui
+                            .small_button("↗ Open")
+                            .on_hover_text("Open enclosing folder in file manager")
+                            .clicked()
+                        {
+                            let p = std::path::Path::new(&rec.output_path);
+                            if p.exists() {
+                                action = Some(HistoryTabAction::OpenFolder(p.to_path_buf()));
+                            } else if let Some(parent) = p.parent()
+                                && parent.exists()
+                            {
+                                action = Some(HistoryTabAction::OpenFolder(parent.to_path_buf()));
+                            } else {
+                                action =
+                                    Some(HistoryTabAction::MissingPath(rec.output_path.clone()));
+                            }
+                        }
+
+                        ui.label(
+                            egui::RichText::new(&rec.output_path)
+                                .weak()
+                                .monospace()
+                                .small(),
+                        );
                     });
+                }
             }
         }
     });
