@@ -33,7 +33,63 @@ pub const CODEC_OPTIONS: &[(&str, &str)] = &[
 /// Canonical FFmpeg speed presets (single source of truth across Rip and Settings tabs).
 pub const SPEED_PRESET_OPTIONS: &[&str] = &["ultrafast", "superfast", "veryfast", "fast", "medium"];
 
-/// Renders the shared Quality Profile combo box.
+/// Human-friendly `(value, label)` pairs for encoder speed presets.
+pub const SPEED_PRESET_LABELS: &[(&str, &str)] = &[
+    ("ultrafast", "Ultrafast (Fastest, largest file)"),
+    ("superfast", "Superfast (Very fast)"),
+    ("veryfast", "Very Fast (Recommended)"),
+    ("fast", "Fast (Smaller file)"),
+    ("medium", "Medium (Best compression)"),
+];
+
+/// Human-friendly `(value, label)` pairs for deinterlacing algorithms.
+pub const DEINTERLACE_ALGO_LABELS: &[(&str, &str)] = &[
+    ("bwdif", "Highest Quality (bwdif)"),
+    ("yadif", "Fast Standard (yadif)"),
+    ("w3fdif", "Simple Film (w3fdif)"),
+];
+
+/// Resolves a human-friendly display label for a profile value.
+#[must_use]
+pub fn profile_display_label(value: &str) -> &str {
+    PROFILE_OPTIONS
+        .iter()
+        .find(|(v, _, _)| v.eq_ignore_ascii_case(value))
+        .map(|(_, compact, _)| *compact)
+        .unwrap_or(value)
+}
+
+/// Resolves a human-friendly display label for a video codec value.
+#[must_use]
+pub fn codec_display_label(value: &str) -> &str {
+    CODEC_OPTIONS
+        .iter()
+        .find(|(v, _)| v.eq_ignore_ascii_case(value))
+        .map(|(_, label)| *label)
+        .unwrap_or(value)
+}
+
+/// Resolves a human-friendly display label for a speed preset value.
+#[must_use]
+pub fn preset_display_label(value: &str) -> &str {
+    SPEED_PRESET_LABELS
+        .iter()
+        .find(|(v, _)| v.eq_ignore_ascii_case(value))
+        .map(|(_, label)| *label)
+        .unwrap_or(value)
+}
+
+/// Resolves a human-friendly display label for a deinterlace algorithm value.
+#[must_use]
+pub fn deinterlace_display_label(value: &str) -> &str {
+    DEINTERLACE_ALGO_LABELS
+        .iter()
+        .find(|(v, _)| v.eq_ignore_ascii_case(value))
+        .map(|(_, label)| *label)
+        .unwrap_or(value)
+}
+
+/// Renders the shared Quality Profile combo box with human-readable selected text.
 pub fn render_profile_combo(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -41,7 +97,7 @@ pub fn render_profile_combo(
     detailed_labels: bool,
 ) {
     egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(profile.as_str())
+        .selected_text(profile_display_label(profile))
         .show_ui(ui, |ui| {
             for &(value, compact, detailed) in PROFILE_OPTIONS {
                 let text = if detailed_labels { detailed } else { compact };
@@ -50,10 +106,10 @@ pub fn render_profile_combo(
         });
 }
 
-/// Renders the shared Video Codec combo box.
+/// Renders the shared Video Codec combo box with human-readable selected text.
 pub fn render_codec_combo(ui: &mut egui::Ui, id_salt: &str, codec: &mut String) {
     egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(codec.as_str())
+        .selected_text(codec_display_label(codec))
         .show_ui(ui, |ui| {
             for &(value, label) in CODEC_OPTIONS {
                 ui.selectable_value(codec, value.to_string(), label);
@@ -61,13 +117,13 @@ pub fn render_codec_combo(ui: &mut egui::Ui, id_salt: &str, codec: &mut String) 
         });
 }
 
-/// Renders the shared FFmpeg Speed Preset combo box.
+/// Renders the shared FFmpeg Speed Preset combo box with human-readable selected text.
 pub fn render_speed_preset_combo(ui: &mut egui::Ui, id_salt: &str, preset: &mut String) {
     egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(preset.as_str())
+        .selected_text(preset_display_label(preset))
         .show_ui(ui, |ui| {
-            for &value in SPEED_PRESET_OPTIONS {
-                ui.selectable_value(preset, value.to_string(), value);
+            for &(value, label) in SPEED_PRESET_LABELS {
+                ui.selectable_value(preset, value.to_string(), label);
             }
         });
 }
@@ -126,5 +182,10 @@ mod tests {
             });
         });
         assert!(SPEED_PRESET_OPTIONS.contains(&"superfast"));
+        assert!(profile_display_label("standard").contains("Standard"));
+        assert!(codec_display_label("hevc").contains("H.265"));
+        assert!(preset_display_label("superfast").contains("Superfast"));
+        assert!(deinterlace_display_label("bwdif").contains("bwdif"));
+        assert_eq!(profile_display_label("custom_unknown"), "custom_unknown");
     }
 }

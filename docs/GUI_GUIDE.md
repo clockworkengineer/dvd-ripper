@@ -62,8 +62,8 @@ The desktop interface exposes **6 top-level workflow tabs** defined in `ActiveTa
   - `💠 BLU-RAY (BDMV)` or `💠 BLU-RAY (BDMV • AACS)` (royal blue when AACS copy protection is present)
   - `🎵 AUDIO CD` (emerald)
   - `⚪ NO DISC` (slate)
-- **`❓ Help (F1)` Modal**: Interactive 3-step quick start, keyboard shortcut reference, and plain-English media glossary.
-- **`ℹ️ About` Modal**: Displays crate version, `MIT OR Apache-2.0` license, configured `FFmpeg` path, and project links.
+- **`❓ Help (F1)` Modal**: Searchable interactive guide with Task-Oriented Guides, Keyboard Shortcuts, Plain-English Glossary, and Troubleshooting FAQ — always accessible even while ripping.
+- **`ℹ️ About` Modal**: Displays crate version, detected external tool availability (`FFmpeg`, `HandBrakeCLI`, `MakeMKV`, `Tesseract OCR`), `📋 Copy Diagnostics` button, `MIT OR Apache-2.0` license, and project links.
 
 ---
 
@@ -167,11 +167,14 @@ All persisted changes are written atomically to `~/.dvd-ripper/config.toml`:
 
 ---
 
-## 8. Progress Telemetry, Logging & Cooperative Cancellation
+## 8. Pinned Telemetry Footer, Error Recovery, Undo & Cancellation
 
-- **Progress & Telemetry Bar**: Driven by background worker threads communicating over Rust's standard `std::sync::mpsc` channels (`ProgressEvent`). Shows animated progress bar, percentage, elapsed time (`MM:SS`), speed-stabilized ETA, FPS, speed multiplier, and live status message.
-- **Collapsible Console Logs Drawer**: Collapsed by default (`Console Logs (N)`), retaining a 500-line in-memory ring buffer (`VecDeque<String>`) and optionally appending to `log_file` when `file_log_enabled` is checked.
-- **Cooperative Cancellation**: While busy (`is_ripping || detecting`), navigation tabs and configuration controls are disabled. Clicking **`⏹ Cancel Ripping`** (shown in the active Rip or TV tab) or pressing **`Esc`** opens **`⚠️ Confirm Operation Cancellation`**, which flips the atomic `cancel_flag` to cleanly terminate child processes and delete partial output files.
+- **Pinned Bottom Panel (`TopBottomPanel::bottom`)**: Keeps the Progress & Telemetry bar, inline Error Recovery Banner, Undo Bar, and Collapsible Console Logs Drawer always visible while tab contents scroll independently above.
+- **Progress & Telemetry Bar**: Driven by background worker threads communicating over Rust's standard `std::sync::mpsc` channels (`ProgressEvent`). Displays an indeterminate spinner and operation label during scans/probes/previews, plus animated progress bar, percentage, elapsed time (`MM:SS`), speed-stabilized ETA, FPS, speed multiplier, and severity-colored status message.
+- **Inline Error Recovery Banner (`src/gui/diagnostics.rs`)**: Translates backend errors into plain-English explanations, suggested fixes, collapsible technical details, and one-click recovery buttons (e.g., `✨ Switch Engine to Auto`, `📂 Choose Another Folder`, `⚙️ Open Settings`, `📋 View Console Logs`).
+- **Single-Step Undo (`Ctrl+Z`) & Confirmation Modals**: Clearing history, clearing the job queue, or resetting defaults opens a tracked confirmation dialog over a backdrop scrim; queue removals, queue clears, and settings resets also surface an inline `↩ Undo (Ctrl+Z)` banner.
+- **Collapsible Console Logs Drawer**: Collapsed by default (`Console Logs (N)`), retaining a 500-line in-memory ring buffer (`VecDeque<String>`) with **`📋 Copy Logs`** and **`🗑 Clear`** actions, and optionally appending to `log_file` when `file_log_enabled` is checked.
+- **Non-Blocking Tab Navigation & Cooperative Cancellation**: Tabs (with live Queue/History counts) and Help/About remain accessible while ripping; mutating controls are locked. Clicking **`⏹ Cancel Ripping`** or pressing **`Esc`** opens **`⚠️ Confirm Operation Cancellation`**, which flips the atomic `cancel_flag` to cleanly terminate child processes and delete partial output files.
 
 ---
 
@@ -179,12 +182,17 @@ All persisted changes are written atomically to `~/.dvd-ripper/config.toml`:
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl + R` / `Enter` | Start Rip (when idle and pre-flight validation passes) |
-| `Escape` | Dismiss the active modal dialog, or prompt to cancel an active rip |
+| `Ctrl + 1 .. 6` | Switch between Rip, TV Box Sets, Job Queue, Benchmark, History, and Settings tabs |
+| `Ctrl + R` / `Enter` | Start Rip on the Rip tab (when idle, not typing in a field, and pre-flight checks pass) |
+| `Escape` | Dismiss the topmost open modal dialog, or prompt to cancel an active rip |
+| `F5` | Re-scan the optical drive for inserted media |
+| `Ctrl + F` | Match title online (Rip/TV tabs) or focus the record filter (History tab) |
 | `Ctrl + O` | Open the destination output folder in the OS file manager |
-| `Ctrl + F` | Trigger OMDb / IMDb metadata search for the entered title |
 | `Ctrl + B` | Browse and pick a custom destination base folder |
-| `F1` | Open the `❓ Help & Keyboard Shortcuts Guide` modal |
+| `Ctrl + Q` | Add the current disc configuration to the Job Queue |
+| `Ctrl + Z` | Undo the most recent queue removal or settings reset |
+| `Ctrl + Shift + A` | Toggle between Simple Mode and Advanced Mode (persisted) |
+| `F1` | Open the searchable `❓ Help & Keyboard Shortcuts Guide` modal (available even while ripping) |
 
 *(On macOS, `Cmd` works interchangeably with `Ctrl`.)*
 
@@ -194,8 +202,9 @@ All persisted changes are written atomically to `~/.dvd-ripper/config.toml`:
 
 The desktop UI is modularized under `src/gui/`:
 
-- [`src/gui/mod.rs`](../src/gui/mod.rs): `eframe::App` entry point, viewport geometry builder (`build_viewport_from_config`), keyboard accelerators, and top-level layout.
-- [`src/gui/state.rs`](../src/gui/state.rs): `DvdRipperApp` state container, `std::sync::mpsc` event polling, background drive/format caching, and window-state persistence.
+- [`src/gui/mod.rs`](../src/gui/mod.rs): `eframe::App` entry point, viewport geometry builder (`build_viewport_from_config`), keyboard accelerators, pinned telemetry footer, and top-level layout.
+- [`src/gui/diagnostics.rs`](../src/gui/diagnostics.rs): Typed `StatusSeverity`, `ActiveOperation`, `RecoveryAction`, and plain-language `translate_error_message` diagnostics.
+- [`src/gui/state.rs`](../src/gui/state.rs): `DvdRipperApp` state container, `UndoAction` / `SettingsSnapshot`, `std::sync::mpsc` event polling, background drive/format/tool caching, and window/preference persistence.
 - [`src/gui/controller.rs`](../src/gui/controller.rs): `GuiApplicationController` worker-thread orchestration over `AppContainer`.
 - [`src/gui/theme.rs`](../src/gui/theme.rs): Design tokens, button sizes, and `DiscFormatStyle` palettes for DVD, Blu-ray, and Audio CD.
 - `src/gui/tabs/`: `rip_tab.rs`, `tv_tab.rs`, `queue_tab.rs`, `benchmark_tab.rs`, `history_tab.rs`, and `settings_tab.rs`.

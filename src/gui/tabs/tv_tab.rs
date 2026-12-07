@@ -2,8 +2,9 @@
 //! Follows Jakob Nielsen's Heuristic #2 (Match Real World), #6 (Recognition), and #7 (Efficiency).
 
 use super::super::components::{
-    DiscViewContext, render_cancel_rip_button, render_disc_format_pill, render_dvd_only_button,
-    render_engine_selector,
+    DiscViewContext, RipPreflightInput, render_cancel_rip_button, render_disc_format_pill,
+    render_dvd_only_button, render_engine_selector, render_inline_help_icon,
+    render_primary_action_button, validate_rip_preflight_ext,
 };
 use super::super::theme;
 use crate::domain::entities::disc::TvEpisodeInfo;
@@ -14,6 +15,14 @@ use std::collections::{HashMap, HashSet};
 pub struct TvTabState<'a> {
     /// Active ripping/transcoding engine identifier.
     pub engine: &'a mut String,
+    /// Selected optical drive path or `"auto"`.
+    pub input_drive: &'a str,
+    /// Destination root directory path.
+    pub out_dir: &'a str,
+    /// Cached free disk space in GiB for pre-flight validation.
+    pub cached_free_disk_gb: Option<f64>,
+    /// Minimum free disk space threshold in GiB.
+    pub min_free_gb: u64,
     /// TV series title used for naming and metadata lookup.
     pub show_name: &'a mut String,
     /// Season number assigned to episodes extracted from the disc.
@@ -214,6 +223,10 @@ pub fn render_tv_tab(
                     ui.checkbox(state.auto_boxset, "📦 Auto BoxSet Mode").on_hover_text(
                         "Automatically remembers the last ripped episode number and increments across discs",
                     );
+                    render_inline_help_icon(
+                        ui,
+                        "Auto BoxSet Mode saves your progress after each disc so Disc 2 automatically starts at Episode 5 (no manual counting).",
+                    );
 
                     ui.checkbox(state.all_episodes, "Extract All Discovered Episodes")
                         .on_hover_text(
@@ -356,7 +369,34 @@ pub fn render_tv_tab(
                 outcome.cancel_rip = true;
             }
         } else {
-            let can_rip = !state.show_name.trim().is_empty() && included_count > 0;
+            let mut preflight_errs = match validate_rip_preflight_ext(&RipPreflightInput {
+                drive: state.input_drive,
+                is_iso: false,
+                is_tv: true,
+                title: state.show_name,
+                year: "",
+                out_dir: state.out_dir,
+                engine: state.engine,
+                disc_format,
+                is_encrypted: disc_is_encrypted,
+                cached_free_disk_gb: state.cached_free_disk_gb,
+                min_free_gb: state.min_free_gb,
+                start_chapter: None,
+                end_chapter: None,
+            }) {
+                Ok(()) => Vec::new(),
+                Err(e) => e,
+            };
+            if state.detected_episodes.is_empty() {
+                preflight_errs
+                    .push("Click 'Scan Disc for Episodes' to discover episode tracks first.".to_string());
+            } else if included_count == 0 {
+                preflight_errs.push(
+                    "No episodes fall within the specified Start-End episode range.".to_string(),
+                );
+            }
+
+            let can_rip = preflight_errs.is_empty();
             let btn_text =
                 if included_count > 0 && included_count < state.detected_episodes.len() {
                     format!(
@@ -373,33 +413,22 @@ pub fn render_tv_tab(
                         state.detected_episodes.len()
                     )
                 };
-
-            let mut rip_btn = ui.add_enabled(
-                can_rip,
-                egui::Button::new(
-                    egui::RichText::new(btn_text)
-                        .strong()
-                        .color(if can_rip {
-                            theme::ACCENT_COLOR
-                        } else {
-                            theme::MUTED_TEXT
-                        }),
+            let disabled_tip = (!can_rip).then(|| {
+                format!(
+                    "⚠️ Prerequisites incomplete:\n• {}",
+                    preflight_errs.join("\n• ")
                 )
-                .min_size(egui::vec2(220.0, theme::PRIMARY_BTN_SIZE[1])),
-            );
+            });
 
-            if !can_rip {
-                let reason = if state.show_name.trim().is_empty() {
-                    "⚠️ Enter a show title before batch ripping"
-                } else if state.detected_episodes.is_empty() {
-                    "⚠️ Click 'Scan Disc for Episodes' to discover titles first"
-                } else {
-                    "⚠️ No episodes within the specified Start-End episode range"
-                };
-                rip_btn = rip_btn.on_hover_text(reason);
-            }
-
-            if can_rip && rip_btn.clicked() {
+            if render_primary_action_button(
+                ui,
+                &btn_text,
+                can_rip,
+                theme::ACCENT_COLOR,
+                220.0,
+                Some("Start ripping all selected TV episodes sequentially"),
+                disabled_tip.as_deref(),
+            ) {
                 outcome.start_batch_rip = true;
             }
         }
@@ -437,6 +466,10 @@ mod tests {
                 );
                 let mut empty_state = TvTabState {
                     engine: &mut engine,
+                    input_drive: "D:\\",
+                    out_dir: "C:\\Videos",
+                    cached_free_disk_gb: Some(100.0),
+                    min_free_gb: 10,
                     show_name: &mut show_name,
                     season_number: &mut season,
                     start_episode: &mut start_ep,
@@ -479,6 +512,10 @@ mod tests {
                 );
                 let mut busy_state = TvTabState {
                     engine: &mut engine,
+                    input_drive: "D:\\",
+                    out_dir: "C:\\Videos",
+                    cached_free_disk_gb: Some(100.0),
+                    min_free_gb: 10,
                     show_name: &mut show_name,
                     season_number: &mut season,
                     start_episode: &mut start_ep,

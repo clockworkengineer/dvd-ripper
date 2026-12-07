@@ -2,9 +2,28 @@
 //! Allows users to enqueue multiple optical discs, spool discs to NVMe/SSD so the tray frees up in minutes,
 //! and reorder or manage background transcoding jobs.
 
+use super::super::components::{
+    render_destructive_button, render_inline_help_icon, render_primary_action_button,
+};
 use super::super::theme;
 use crate::domain::entities::JobItem;
 use eframe::egui;
+
+/// Maps a queue job status string to a semantic palette color (Nielsen Heuristic #6).
+fn job_status_color(status: &str) -> egui::Color32 {
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("complete") || lower == "done" {
+        theme::SUCCESS_COLOR
+    } else if lower.contains("fail") || lower.contains("error") {
+        theme::DANGER_COLOR
+    } else if lower.contains("encod") || lower.contains("spooling") || lower.contains("cancel") {
+        theme::WARNING_COLOR
+    } else if lower.contains("spooled") {
+        theme::ACCENT_COLOR
+    } else {
+        theme::QUEUED_COLOR
+    }
+}
 
 /// Typed user action emitted by the Batch Job Queue tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,10 +57,11 @@ pub fn render_queue_tab(
                 ui.heading(format!("📋 Batch Job Queue ({})", jobs.len()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !jobs.is_empty()
-                        && ui
-                            .button(egui::RichText::new("🗑 Clear Queue").color(theme::DANGER_COLOR))
-                            .on_hover_text("Remove all queued jobs")
-                            .clicked()
+                        && render_destructive_button(
+                            ui,
+                            "🗑 Clear Queue",
+                            "Remove all queued jobs (confirmation required; undoable)",
+                        )
                     {
                         action = Some(QueueTabAction::ClearQueue);
                     }
@@ -61,7 +81,7 @@ pub fn render_queue_tab(
             ui.horizontal(|ui| {
                 if ui
                     .button(egui::RichText::new("➕ Add Current Disc Configuration to Queue").strong())
-                    .on_hover_text("Enqueue the currently configured Movie or TV Series disc")
+                    .on_hover_text("Enqueue the currently configured Movie or TV Series disc (Ctrl+Q)")
                     .clicked()
                 {
                     action = Some(QueueTabAction::EnqueueCurrent);
@@ -70,10 +90,14 @@ pub fn render_queue_tab(
                 ui.separator();
                 ui.checkbox(
                     spool_mode,
-                    "⚡ Fast-Spool to SSD & Eject Immediately (Spool-Then-Encode)",
+                    "⚡ Fast-Spool to SSD & Eject Immediately",
                 )
                 .on_hover_text(
-                    "Dumps raw optical sectors to a temporary local spool folder at 16x speed and ejects the disc immediately before background transcoding",
+                    "Dumps raw optical sectors to a temporary local spool folder at full drive speed and ejects the disc immediately before background transcoding",
+                );
+                render_inline_help_icon(
+                    ui,
+                    "Fast-Spool copies raw disc sectors to your SSD in ~5 minutes so you can insert the next disc while encoding finishes in the background.",
                 );
             });
         });
@@ -114,7 +138,8 @@ pub fn render_queue_tab(
                                 );
                                 ui.label(
                                     egui::RichText::new(&job.status)
-                                        .color(theme::SUCCESS_COLOR)
+                                        .color(job_status_color(&job.status))
+                                        .strong()
                                         .small(),
                                 );
 
@@ -123,7 +148,7 @@ pub fn render_queue_tab(
                                     |ui| {
                                         if ui
                                             .small_button("✖")
-                                            .on_hover_text("Remove job from queue")
+                                            .on_hover_text("Remove job from queue (undoable)")
                                             .clicked()
                                         {
                                             action = Some(QueueTabAction::RemoveJob(job.id.clone()));
@@ -155,18 +180,16 @@ pub fn render_queue_tab(
         });
 
         if !jobs.is_empty() {
-            ui.add_space(4.0);
-            if ui
-                .button(
-                    egui::RichText::new("▶ Process Next Queued / Spooled Job")
-                        .strong()
-                        .color(theme::ACCENT_COLOR),
-                )
-                .on_hover_text(
-                    "Pop the highest-priority spooled or queued disc job and start encoding",
-                )
-                .clicked()
-            {
+            ui.add_space(6.0);
+            if render_primary_action_button(
+                ui,
+                "▶ Process Next Queued / Spooled Job",
+                !is_busy,
+                theme::ACCENT_COLOR,
+                230.0,
+                Some("Pop the highest-priority spooled or queued disc job and start encoding"),
+                Some("Wait for the current operation to finish before starting the next job"),
+            ) {
                 action = Some(QueueTabAction::ProcessNext);
             }
         }

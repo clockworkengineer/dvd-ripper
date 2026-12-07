@@ -41,7 +41,16 @@ pub fn render_benchmark_tab(
                 .add_enabled_ui(!is_busy, |ui| {
                     render_dvd_only_button(
                         ui,
-                        egui::Button::new(egui::RichText::new("▶ Run 10s Benchmark").strong()),
+                        egui::Button::new(
+                            egui::RichText::new("▶ Run 10s Benchmark")
+                                .strong()
+                                .color(if disc_format.is_bluray() {
+                                    theme::MUTED_TEXT
+                                } else {
+                                    theme::ACCENT_COLOR
+                                }),
+                        )
+                        .min_size(egui::vec2(170.0, theme::PRIMARY_BTN_SIZE[1])),
                         disc_format.is_bluray(),
                         "DVD-Video only: drive throughput benchmark uses FFmpeg's dvdvideo demuxer.",
                         "Execute a 10-second sequential read benchmark against the loaded DVD",

@@ -51,40 +51,60 @@ impl ActiveTab {
         }
     }
 
-    /// Short tooltip describing the purpose of the tab.
+    /// Short tooltip describing the purpose of the tab and its keyboard accelerator.
     pub fn tooltip(&self) -> &'static str {
         match self {
-            Self::Rip => "Single movie and 1:1 ISO dump extraction",
-            Self::TvSeries => "Multi-episode TV series season box set batch ripper",
-            Self::Queue => "Decoupled batch job queue and fast optical spooling",
-            Self::Benchmark => "Optical drive read throughput and speed diagnostic",
-            Self::History => "Persistent ripping activity log and recorded files",
-            Self::Settings => "Global configuration, hardware acceleration, and defaults",
+            Self::Rip => "Single movie and 1:1 ISO dump extraction (Ctrl+1)",
+            Self::TvSeries => "Multi-episode TV series season box set batch ripper (Ctrl+2)",
+            Self::Queue => "Decoupled batch job queue and fast optical spooling (Ctrl+3)",
+            Self::Benchmark => "Optical drive read throughput and speed diagnostic (Ctrl+4)",
+            Self::History => "Persistent ripping activity log and recorded files (Ctrl+5)",
+            Self::Settings => "Global configuration, hardware acceleration, and defaults (Ctrl+6)",
         }
     }
 }
 
-/// Renders the horizontal tab navigation bar.
-pub fn render_tab_bar(ui: &mut egui::Ui, current_tab: &mut ActiveTab, is_busy: bool) {
-    ui.horizontal(|ui| {
+/// Renders the horizontal tab navigation bar with live queue/history count badges.
+/// Keeps non-destructive navigation accessible even while a rip is running (Nielsen Heuristic #3 & #7).
+pub fn render_tab_bar_with_badges(
+    ui: &mut egui::Ui,
+    current_tab: &mut ActiveTab,
+    is_ripping: bool,
+    queued_count: usize,
+    history_count: usize,
+) {
+    ui.horizontal_wrapped(|ui| {
         for tab in ActiveTab::ALL {
             let is_selected = *current_tab == tab;
+            let text = match tab {
+                ActiveTab::Queue if queued_count > 0 => {
+                    format!("{} ({})", tab.label(), queued_count)
+                }
+                ActiveTab::History if history_count > 0 => {
+                    format!("{} ({})", tab.label(), history_count)
+                }
+                ActiveTab::Rip if is_ripping => format!("{} •", tab.label()),
+                _ => tab.label().to_string(),
+            };
             let rich_text = if is_selected {
-                egui::RichText::new(tab.label())
+                egui::RichText::new(text)
                     .strong()
                     .color(super::theme::ACCENT_COLOR)
             } else {
-                egui::RichText::new(tab.label())
+                egui::RichText::new(text)
             };
 
-            let resp = ui
-                .add_enabled(!is_busy, egui::Button::new(rich_text))
-                .on_hover_text(tab.tooltip());
+            let resp = ui.button(rich_text).on_hover_text(tab.tooltip());
             if resp.clicked() {
                 *current_tab = tab;
             }
         }
     });
+}
+
+/// Renders the horizontal tab navigation bar (backward-compatible wrapper).
+pub fn render_tab_bar(ui: &mut egui::Ui, current_tab: &mut ActiveTab, is_busy: bool) {
+    render_tab_bar_with_badges(ui, current_tab, is_busy, 0, 0);
 }
 
 #[cfg(test)]

@@ -92,6 +92,78 @@ pub fn render_optional_u32_drag(
     }
 }
 
+/// Renders a standardized primary action button using consistent design tokens across all tabs
+/// (Nielsen Heuristic #4 — Consistency & Standards).
+pub fn render_primary_action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    accent: egui::Color32,
+    min_width: f32,
+    enabled_hover: Option<&str>,
+    disabled_hover: Option<&str>,
+) -> bool {
+    let mut resp = ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(label).strong().color(if enabled {
+            accent
+        } else {
+            theme::MUTED_TEXT
+        }))
+        .min_size(egui::vec2(min_width, theme::PRIMARY_BTN_SIZE[1])),
+    );
+    if enabled {
+        if let Some(tip) = enabled_hover {
+            resp = resp.on_hover_text(tip);
+        }
+        resp.clicked()
+    } else {
+        if let Some(tip) = disabled_hover {
+            resp.on_disabled_hover_text(tip);
+        }
+        false
+    }
+}
+
+/// Renders a standardized destructive action button styled with `DANGER_COLOR`.
+pub fn render_destructive_button(ui: &mut egui::Ui, label: &str, hover: &str) -> bool {
+    ui.add(egui::Button::new(
+        egui::RichText::new(label).color(theme::DANGER_COLOR),
+    ))
+    .on_hover_text(hover)
+    .clicked()
+}
+
+/// Renders a subtle inline contextual help badge (`❓`) with a plain-English hover tooltip
+/// (Nielsen Heuristic #10 — Help & Documentation).
+pub fn render_inline_help_icon(ui: &mut egui::Ui, tooltip: &str) {
+    ui.label(egui::RichText::new("❓").small().color(theme::MUTED_TEXT))
+        .on_hover_text(tooltip);
+}
+
+/// Renders a compact availability status badge (`✓ Found` or `⚠️ Not found`) next to external tool paths
+/// (Nielsen Heuristic #6 — Recognition Rather Than Recall).
+pub fn render_tool_status_badge(ui: &mut egui::Ui, is_available: bool, tool_name: &str) {
+    let (label, color, tip) = if is_available {
+        (
+            "✓ Found",
+            theme::SUCCESS_COLOR,
+            format!("{} is available and ready to use.", tool_name),
+        )
+    } else {
+        (
+            "⚠️ Not found",
+            theme::WARNING_COLOR,
+            format!(
+                "{} was not found at this path or on system PATH. Click Browse to locate it.",
+                tool_name
+            ),
+        )
+    };
+    ui.label(egui::RichText::new(label).small().strong().color(color))
+        .on_hover_text(tip);
+}
+
 /// Renders an optional `u8` DragValue where `0` represents `None`.
 pub fn render_optional_u8_drag(
     ui: &mut egui::Ui,

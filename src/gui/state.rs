@@ -9,11 +9,15 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use super::components::DiscViewContext;
+use super::components::dialogs::ToolAvailabilitySnapshot;
 use super::controller::{GuiApplicationController, RipTaskSpecification};
+use super::diagnostics::{
+    ActiveOperation, RecoveryAction, StatusSeverity, UserFacingError, translate_error_message,
+};
 use super::tabs::ActiveTab;
 use crate::domain::defaults;
 use crate::domain::entities::disc::TvEpisodeInfo;
-use crate::domain::entities::{ProgressEvent, RipRecord};
+use crate::domain::entities::{JobItem, ProgressEvent, RipRecord};
 use crate::domain::naming::format_episode_name;
 use crate::infrastructure::optical::normalize_dvd_path;
 
@@ -97,6 +101,115 @@ fn load_egui_texture_from_bytes(
     Some(ctx.load_texture(name, color_image, Default::default()))
 }
 
+/// Checks whether an executable path or command name exists on disk or in `PATH` without spawning a subprocess.
+pub(crate) fn is_binary_available(path_or_cmd: &str) -> bool {
+    let trimmed = path_or_cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.is_file() {
+        return true;
+    }
+    if p.components().count() > 1 {
+        return false;
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    let candidates: Vec<String> = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        vec![trimmed.to_string()]
+    } else {
+        vec![trimmed.to_string(), format!("{trimmed}.exe")]
+    };
+    #[cfg(not(target_os = "windows"))]
+    let candidates: Vec<String> = vec![trimmed.to_string()];
+
+    for dir in std::env::split_paths(&path_var) {
+        for cand in &candidates {
+            if dir.join(cand).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Snapshot of user-editable settings captured before a Factory Reset so the user can Undo (Heuristic #3).
+#[derive(Debug, Clone)]
+pub struct SettingsSnapshot {
+    pub(crate) simple_mode: bool,
+    pub(crate) out_dir: String,
+    pub(crate) films_dir: String,
+    pub(crate) tv_dir: String,
+    pub(crate) engine: String,
+    pub(crate) handbrake_path: String,
+    pub(crate) makemkv_path: String,
+    pub(crate) codec: String,
+    pub(crate) profile: String,
+    pub(crate) preset: String,
+    pub(crate) all_audio: bool,
+    pub(crate) normalize_audio: bool,
+    pub(crate) norm_target: f64,
+    pub(crate) dual_audio: bool,
+    pub(crate) audio_lang: String,
+    pub(crate) subtitles: bool,
+    pub(crate) sub_lang: String,
+    pub(crate) sub_format: String,
+    pub(crate) sub_forced_only: bool,
+    pub(crate) sub_external_srt: bool,
+    pub(crate) ocr: bool,
+    pub(crate) ocr_lang: String,
+    pub(crate) hwaccel_fallback: bool,
+    pub(crate) min_free_gb: u64,
+    pub(crate) webhook_url: String,
+    pub(crate) no_overwrite: bool,
+    pub(crate) auto_boxset: bool,
+    pub(crate) no_eject: bool,
+    pub(crate) checksum: bool,
+    pub(crate) nfo: bool,
+    pub(crate) file_log_enabled: bool,
+    pub(crate) log_file: String,
+    pub(crate) mkv: bool,
+    pub(crate) iso_mode: bool,
+    pub(crate) transcode: bool,
+    pub(crate) deinterlace: bool,
+    pub(crate) deinterlace_algo: String,
+    pub(crate) denoise: bool,
+    pub(crate) auto_crop: bool,
+    pub(crate) detelecine: bool,
+    pub(crate) start_chapter: Option<u32>,
+    pub(crate) end_chapter: Option<u32>,
+    pub(crate) split_chapters: bool,
+    pub(crate) angle: Option<u32>,
+    pub(crate) custom_crf: Option<u8>,
+    pub(crate) spool_mode: bool,
+}
+
+/// Reversible destructive action held in the single-step Undo buffer (Nielsen Heuristic #3).
+#[derive(Debug, Clone)]
+pub enum UndoAction {
+    /// A single job removed from the batch queue.
+    RemovedQueueJob(Box<JobItem>),
+    /// All jobs cleared from the batch queue.
+    ClearedQueue(Vec<JobItem>),
+    /// Settings reset to factory defaults.
+    ResetSettings(Box<SettingsSnapshot>),
+}
+
+impl UndoAction {
+    /// Returns a concise, plain-language summary for the Undo toast banner.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::RemovedQueueJob(job) => format!("Removed '{}' from the job queue.", job.title),
+            Self::ClearedQueue(jobs) => format!("Cleared {} job(s) from the queue.", jobs.len()),
+            Self::ResetSettings(_) => "Reset settings to factory defaults.".to_string(),
+        }
+    }
+}
+
 /// Main application state for the eframe GUI.
 pub struct DvdRipperApp {
     // Navigation & UX mode flags
@@ -106,8 +219,12 @@ pub struct DvdRipperApp {
     pub simple_mode: bool,
     /// Recently chosen output directories for quick selection in the UI.
     pub recent_out_dirs: Vec<String>,
+    /// Recently searched metadata titles for quick recall in the UI.
+    pub recent_searches: Vec<String>,
     /// Current search/filter text applied to the rip history table.
     pub history_filter: String,
+    /// One-shot flag requesting keyboard focus on the History filter input (e.g. `Ctrl+F` on History tab).
+    pub focus_history_filter: bool,
     /// Wall-clock start instant of the active title/episode rip for elapsed time and ETA.
     pub start_time: Option<Instant>,
     /// Estimated remaining seconds for the currently active rip, if available.
@@ -120,8 +237,32 @@ pub struct DvdRipperApp {
     pub show_confirm_cancel: bool,
     /// Whether the clear-history confirmation modal is currently open.
     pub show_confirm_clear: bool,
+    /// Whether the clear-queue confirmation modal is currently open.
+    pub show_confirm_clear_queue: bool,
+    /// Whether the reset-settings confirmation modal is currently open.
+    pub show_confirm_reset_settings: bool,
     /// Whether the Help & Keyboard Shortcuts modal is currently open.
     pub show_help_modal: bool,
+    /// Live search filter inside the Help & Documentation modal.
+    pub help_search_query: String,
+
+    // Typed Status, Diagnostics & Undo State (Heuristics #1, #3, #9)
+    /// Semantic severity of `status_message`.
+    pub status_severity: StatusSeverity,
+    /// Currently running asynchronous background operation, if any.
+    pub active_operation: Option<ActiveOperation>,
+    /// Structured plain-language error displayed in the inline Error Recovery Banner.
+    pub last_error: Option<UserFacingError>,
+    /// Whether the technical detail expander inside the error banner is open.
+    pub show_error_tech_details: bool,
+    /// One-shot flag requesting the collapsible log drawer to expand.
+    pub force_open_logs: bool,
+    /// Single-step reversible destructive action for the Undo banner (`Ctrl+Z`).
+    pub undo_action: Option<UndoAction>,
+    /// Cached external tool availability snapshot (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`, `tesseract`).
+    pub cached_tool_status: ToolAvailabilitySnapshot,
+    /// Dirty flag indicating external tool availability should be re-probed.
+    pub tool_status_dirty: bool,
 
     // Primary Disc & Storage Fields
     /// Active optical drive path, mount point, or source ISO/directory path.
@@ -386,18 +527,40 @@ impl Default for DvdRipperApp {
             .and_then(|(w, h)| sanitize_window_size(w, h, 400.0));
         let initial_window_maximized = cfg.window_maximized.unwrap_or(false);
         let initial_subwindow_rects = cfg.subwindow_rects.unwrap_or_default();
+        let initial_simple_mode = cfg.simple_mode.unwrap_or(true);
+        let mut initial_recent_out_dirs = cfg.recent_out_dirs.clone().unwrap_or_default();
+        if !initial_recent_out_dirs.contains(&default_out) {
+            initial_recent_out_dirs.insert(0, default_out.clone());
+        }
+        initial_recent_out_dirs.truncate(5);
+        let mut initial_recent_searches = cfg.recent_searches.clone().unwrap_or_default();
+        initial_recent_searches.truncate(5);
         Self {
             active_tab: ActiveTab::Rip,
-            simple_mode: true,
-            recent_out_dirs: vec![default_out.clone()],
+            simple_mode: initial_simple_mode,
+            recent_out_dirs: initial_recent_out_dirs,
+            recent_searches: initial_recent_searches,
             history_filter: String::new(),
+            focus_history_filter: false,
             start_time: None,
             eta_seconds: None,
             benchmark_report: None,
 
             show_confirm_cancel: false,
             show_confirm_clear: false,
+            show_confirm_clear_queue: false,
+            show_confirm_reset_settings: false,
             show_help_modal: false,
+            help_search_query: String::new(),
+
+            status_severity: StatusSeverity::Idle,
+            active_operation: None,
+            last_error: None,
+            show_error_tech_details: false,
+            force_open_logs: false,
+            undo_action: None,
+            cached_tool_status: ToolAvailabilitySnapshot::default(),
+            tool_status_dirty: true,
 
             input_drive: defaults::DEFAULT_ENGINE.to_string(),
             cached_drives: Vec::new(),
@@ -667,6 +830,256 @@ impl DvdRipperApp {
         self.is_ripping || self.detecting
     }
 
+    /// Returns `true` if any modal dialog window is currently open.
+    pub fn has_open_modal(&self) -> bool {
+        self.show_help_modal
+            || self.show_about_modal
+            || self.show_search_modal
+            || self.show_confirm_cancel
+            || self.show_confirm_clear
+            || self.show_confirm_clear_queue
+            || self.show_confirm_reset_settings
+    }
+
+    /// Closes the topmost open modal dialog, returning `true` if a modal was closed.
+    pub fn close_topmost_modal(&mut self) -> bool {
+        if self.show_confirm_cancel {
+            self.show_confirm_cancel = false;
+            true
+        } else if self.show_confirm_clear {
+            self.show_confirm_clear = false;
+            true
+        } else if self.show_confirm_clear_queue {
+            self.show_confirm_clear_queue = false;
+            true
+        } else if self.show_confirm_reset_settings {
+            self.show_confirm_reset_settings = false;
+            true
+        } else if self.show_search_modal {
+            self.show_search_modal = false;
+            true
+        } else if self.show_help_modal {
+            self.show_help_modal = false;
+            true
+        } else if self.show_about_modal {
+            self.show_about_modal = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a search query in the MRU `recent_searches` list (max 5 entries) and persists it.
+    pub fn record_recent_search(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_searches
+            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+        self.recent_searches.insert(0, trimmed.to_string());
+        self.recent_searches.truncate(5);
+        self.save_persisted_preferences();
+    }
+
+    /// Captures all user-editable settings into a [`SettingsSnapshot`] for Undo support.
+    #[must_use]
+    pub fn capture_settings_snapshot(&self) -> SettingsSnapshot {
+        SettingsSnapshot {
+            simple_mode: self.simple_mode,
+            out_dir: self.out_dir.clone(),
+            films_dir: self.films_dir.clone(),
+            tv_dir: self.tv_dir.clone(),
+            engine: self.engine.clone(),
+            handbrake_path: self.handbrake_path.clone(),
+            makemkv_path: self.makemkv_path.clone(),
+            codec: self.codec.clone(),
+            profile: self.profile.clone(),
+            preset: self.preset.clone(),
+            all_audio: self.all_audio,
+            normalize_audio: self.normalize_audio,
+            norm_target: self.norm_target,
+            dual_audio: self.dual_audio,
+            audio_lang: self.audio_lang.clone(),
+            subtitles: self.subtitles,
+            sub_lang: self.sub_lang.clone(),
+            sub_format: self.sub_format.clone(),
+            sub_forced_only: self.sub_forced_only,
+            sub_external_srt: self.sub_external_srt,
+            ocr: self.ocr,
+            ocr_lang: self.ocr_lang.clone(),
+            hwaccel_fallback: self.hwaccel_fallback,
+            min_free_gb: self.min_free_gb,
+            webhook_url: self.webhook_url.clone(),
+            no_overwrite: self.no_overwrite,
+            auto_boxset: self.auto_boxset,
+            no_eject: self.no_eject,
+            checksum: self.checksum,
+            nfo: self.nfo,
+            file_log_enabled: self.file_log_enabled,
+            log_file: self.log_file.clone(),
+            mkv: self.mkv,
+            iso_mode: self.iso_mode,
+            transcode: self.transcode,
+            deinterlace: self.deinterlace,
+            deinterlace_algo: self.deinterlace_algo.clone(),
+            denoise: self.denoise,
+            auto_crop: self.auto_crop,
+            detelecine: self.detelecine,
+            start_chapter: self.start_chapter,
+            end_chapter: self.end_chapter,
+            split_chapters: self.split_chapters,
+            angle: self.angle,
+            custom_crf: self.custom_crf,
+            spool_mode: self.spool_mode,
+        }
+    }
+
+    /// Restores all user-editable settings from a previously captured [`SettingsSnapshot`].
+    pub fn restore_settings_snapshot(&mut self, snap: SettingsSnapshot) {
+        self.simple_mode = snap.simple_mode;
+        self.out_dir = snap.out_dir;
+        self.films_dir = snap.films_dir;
+        self.tv_dir = snap.tv_dir;
+        self.engine = snap.engine;
+        self.handbrake_path = snap.handbrake_path;
+        self.makemkv_path = snap.makemkv_path;
+        self.codec = snap.codec;
+        self.profile = snap.profile;
+        self.preset = snap.preset;
+        self.all_audio = snap.all_audio;
+        self.normalize_audio = snap.normalize_audio;
+        self.norm_target = snap.norm_target;
+        self.dual_audio = snap.dual_audio;
+        self.audio_lang = snap.audio_lang;
+        self.subtitles = snap.subtitles;
+        self.sub_lang = snap.sub_lang;
+        self.sub_format = snap.sub_format;
+        self.sub_forced_only = snap.sub_forced_only;
+        self.sub_external_srt = snap.sub_external_srt;
+        self.ocr = snap.ocr;
+        self.ocr_lang = snap.ocr_lang;
+        self.hwaccel_fallback = snap.hwaccel_fallback;
+        self.min_free_gb = snap.min_free_gb;
+        self.webhook_url = snap.webhook_url;
+        self.no_overwrite = snap.no_overwrite;
+        self.auto_boxset = snap.auto_boxset;
+        self.no_eject = snap.no_eject;
+        self.checksum = snap.checksum;
+        self.nfo = snap.nfo;
+        self.file_log_enabled = snap.file_log_enabled;
+        self.log_file = snap.log_file;
+        self.mkv = snap.mkv;
+        self.iso_mode = snap.iso_mode;
+        self.transcode = snap.transcode;
+        self.deinterlace = snap.deinterlace;
+        self.deinterlace_algo = snap.deinterlace_algo;
+        self.denoise = snap.denoise;
+        self.auto_crop = snap.auto_crop;
+        self.detelecine = snap.detelecine;
+        self.start_chapter = snap.start_chapter;
+        self.end_chapter = snap.end_chapter;
+        self.split_chapters = snap.split_chapters;
+        self.angle = snap.angle;
+        self.custom_crf = snap.custom_crf;
+        self.spool_mode = snap.spool_mode;
+        self.tool_status_dirty = true;
+    }
+
+    /// Executes the pending single-step [`UndoAction`], if one is available.
+    pub fn perform_undo(&mut self) -> bool {
+        let Some(action) = self.undo_action.take() else {
+            return false;
+        };
+        let queue_repo = self.controller.container().job_queue_repo.clone();
+        match action {
+            UndoAction::RemovedQueueJob(job) => {
+                let title = job.title.clone();
+                let _ = queue_repo.add_job_with_details(
+                    &job.title,
+                    &job.media_type,
+                    &job.drive,
+                    job.title_number,
+                    job.season,
+                    job.episode,
+                );
+                self.queued_jobs = queue_repo.list_jobs();
+                self.status_severity = StatusSeverity::Info;
+                self.status_message = format!("Restored '{}' to the job queue.", title);
+            }
+            UndoAction::ClearedQueue(jobs) => {
+                let count = jobs.len();
+                for job in jobs {
+                    let _ = queue_repo.add_job_with_details(
+                        &job.title,
+                        &job.media_type,
+                        &job.drive,
+                        job.title_number,
+                        job.season,
+                        job.episode,
+                    );
+                }
+                self.queued_jobs = queue_repo.list_jobs();
+                self.status_severity = StatusSeverity::Info;
+                self.status_message = format!("Restored {} job(s) to the queue.", count);
+            }
+            UndoAction::ResetSettings(snap) => {
+                self.restore_settings_snapshot(*snap);
+                self.save_persisted_preferences();
+                self.status_severity = StatusSeverity::Info;
+                self.status_message = "Restored previous settings.".to_string();
+            }
+        }
+        true
+    }
+
+    /// Executes a one-click [`RecoveryAction`] from the inline Error Recovery Banner.
+    pub fn apply_recovery_action(&mut self, action: RecoveryAction) {
+        match action {
+            RecoveryAction::SwitchEngineToAuto => {
+                self.engine = defaults::DEFAULT_ENGINE.to_string();
+                self.engine_switch_notice = None;
+                self.last_error = None;
+                self.show_error_tech_details = false;
+                self.status_severity = StatusSeverity::Info;
+                self.status_message =
+                    "Switched transcoder engine to Auto. Ready to retry.".to_string();
+                self.save_persisted_preferences();
+            }
+            RecoveryAction::BrowseOutputDir => {
+                self.pick_output_dir();
+                self.last_error = None;
+                self.show_error_tech_details = false;
+            }
+            RecoveryAction::OpenSettings => {
+                self.active_tab = ActiveTab::Settings;
+            }
+            RecoveryAction::OpenLogs => {
+                self.force_open_logs = true;
+            }
+            RecoveryAction::RetryScan => {
+                self.last_error = None;
+                self.show_error_tech_details = false;
+                self.trigger_detection();
+            }
+        }
+    }
+
+    /// Re-probes availability of external binaries (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`, `tesseract`)
+    /// when `tool_status_dirty` is set, without spawning subprocesses.
+    pub fn refresh_tool_availability(&mut self) {
+        if !self.tool_status_dirty {
+            return;
+        }
+        self.cached_tool_status = ToolAvailabilitySnapshot {
+            ffmpeg: is_binary_available(&self.ffmpeg_path),
+            handbrake: is_binary_available(&self.handbrake_path),
+            makemkv: is_binary_available(&self.makemkv_path),
+            tesseract: is_binary_available(&self.tesseract),
+        };
+        self.tool_status_dirty = false;
+    }
+
     /// Builds an immutable [`DiscViewContext`] snapshot for rendering tabs without duplicating arguments.
     pub fn disc_view_context(&self) -> DiscViewContext<'_> {
         DiscViewContext::new(
@@ -749,16 +1162,14 @@ impl DvdRipperApp {
         };
         if let Some(folder) = self
             .controller
-            .pick_folder(starting, "Select Default Output Folder for Ripped DVDs")
+            .pick_folder(starting, "Select Default Output Folder for Ripped Media")
         {
             let path_str = folder.to_string_lossy().to_string();
             self.out_dir = path_str.clone();
-            if !self.recent_out_dirs.contains(&path_str) {
-                self.recent_out_dirs.insert(0, path_str);
-                if self.recent_out_dirs.len() > 5 {
-                    self.recent_out_dirs.pop();
-                }
-            }
+            self.recent_out_dirs
+                .retain(|existing| existing != &path_str);
+            self.recent_out_dirs.insert(0, path_str);
+            self.recent_out_dirs.truncate(5);
             self.save_current_output_dir_preference();
         }
     }
@@ -795,6 +1206,7 @@ impl DvdRipperApp {
             self.pick_executable_binary(&self.handbrake_path, "Select HandBrakeCLI Executable")
         {
             self.handbrake_path = selected;
+            self.tool_status_dirty = true;
             self.save_engine_preferences();
         }
     }
@@ -806,6 +1218,7 @@ impl DvdRipperApp {
             "Select MakeMKV CLI Binary (makemkvcon / makemkvcon64)",
         ) {
             self.makemkv_path = selected;
+            self.tool_status_dirty = true;
             self.save_engine_preferences();
         }
     }
@@ -821,6 +1234,9 @@ impl DvdRipperApp {
             cfg.makemkv = Some(self.makemkv_path.clone());
             cfg.file_log_enabled = Some(self.file_log_enabled);
             cfg.log_file = Some(self.log_file.clone());
+            cfg.simple_mode = Some(self.simple_mode);
+            cfg.recent_out_dirs = Some(self.recent_out_dirs.clone());
+            cfg.recent_searches = Some(self.recent_searches.clone());
         });
     }
 
@@ -921,6 +1337,7 @@ impl DvdRipperApp {
         self.angle = def.angle;
         self.custom_crf = def.custom_crf;
         self.spool_mode = def.spool_mode;
+        self.tool_status_dirty = true;
     }
 
     /// Builds a [`crate::cli::EncodingOptions`] snapshot from the current GUI controls.
@@ -1102,16 +1519,21 @@ impl DvdRipperApp {
     pub fn trigger_custom_search(&mut self) {
         let query = self.film_name.trim().to_string();
         if query.is_empty() {
+            self.status_severity = StatusSeverity::Warning;
             self.status_message =
                 "Please enter a title/show name first (e.g. Doctor Who).".to_string();
             return;
         }
+        self.record_recent_search(&query);
         self.trigger_detection_with_query(Some(query));
     }
 
     /// Fetches full OMDb/IMDb metadata details for the selected IMDb candidate ID.
     pub fn select_candidate_by_id(&mut self, imdb_id: &str) {
         self.detecting = true;
+        self.active_operation = Some(ActiveOperation::SearchingMetadata);
+        self.status_severity = StatusSeverity::Busy;
+        self.last_error = None;
         self.status_message = "Loading selected title details...".to_string();
         self.controller.start_search_lookup(imdb_id);
     }
@@ -1130,7 +1552,16 @@ impl DvdRipperApp {
         self.capture_current_disc_fingerprint();
 
         self.detecting = true;
-        self.status_message = "Searching metadata...".to_string();
+        self.last_error = None;
+        self.show_error_tech_details = false;
+        self.status_severity = StatusSeverity::Busy;
+        if query_override.is_some() {
+            self.active_operation = Some(ActiveOperation::SearchingMetadata);
+            self.status_message = "Searching online metadata...".to_string();
+        } else {
+            self.active_operation = Some(ActiveOperation::ScanningDrive);
+            self.status_message = "Scanning optical drive and disc metadata...".to_string();
+        }
         self.controller
             .start_detection(&self.input_drive, query_override);
     }
@@ -1145,6 +1576,9 @@ impl DvdRipperApp {
         self.capture_current_disc_fingerprint();
 
         self.detecting = true;
+        self.active_operation = Some(ActiveOperation::ScanningTvEpisodes);
+        self.status_severity = StatusSeverity::Busy;
+        self.last_error = None;
         self.status_message = "Scanning disc for TV episode titles...".to_string();
         self.controller.start_tv_scan(
             &self.input_drive,
@@ -1161,6 +1595,7 @@ impl DvdRipperApp {
         }
         let target_title = title_num.max(1);
         self.is_fetching_thumb = true;
+        self.status_severity = StatusSeverity::Busy;
         self.status_message = format!("Capturing preview thumbnail for Title #{}...", target_title);
         self.controller
             .start_thumbnail_preview(&self.input_drive, target_title);
@@ -1173,6 +1608,9 @@ impl DvdRipperApp {
         }
 
         self.detecting = true;
+        self.active_operation = Some(ActiveOperation::RunningBenchmark);
+        self.status_severity = StatusSeverity::Busy;
+        self.last_error = None;
         self.status_message = "Running 10-second optical drive throughput benchmark...".to_string();
         self.controller.start_benchmark(&self.input_drive);
     }
@@ -1186,6 +1624,10 @@ impl DvdRipperApp {
         args.apply_encoding_options(self.build_encoding_options());
         args.transcode = true;
         args.preset = defaults::DEFAULT_PRESET.to_string();
+        self.detecting = true;
+        self.active_operation = Some(ActiveOperation::GeneratingPreview);
+        self.status_severity = StatusSeverity::Busy;
+        self.last_error = None;
         self.status_message = "Generating 10s live video preview sample...".to_string();
         self.controller
             .start_preview_clip(&self.input_drive, self.title_number.max(1), args);
@@ -1237,6 +1679,7 @@ impl DvdRipperApp {
             episode,
         );
         self.queued_jobs = queue_repo.list_jobs();
+        self.status_severity = StatusSeverity::Success;
         self.status_message = format!("Added '{}' to batch job queue.", title);
     }
 
@@ -1246,6 +1689,9 @@ impl DvdRipperApp {
             return;
         }
         self.detecting = true;
+        self.active_operation = Some(ActiveOperation::ProbingAutoCrf);
+        self.status_severity = StatusSeverity::Busy;
+        self.last_error = None;
         self.status_message = "Probing optimal CRF (98% SSIM target)...".to_string();
         self.controller
             .start_auto_crf(&self.input_drive, self.title_number.max(1), &self.codec);
@@ -1368,8 +1814,15 @@ impl DvdRipperApp {
         let drive = self.input_drive.clone();
         let dvd_path = normalize_dvd_path(&drive);
         if !dvd_path.exists() {
-            self.status_message =
-                format!("Error: DVD path does not exist ({})", dvd_path.display());
+            let err_msg = format!(
+                "Error: disc source path does not exist ({})",
+                dvd_path.display()
+            );
+            self.status_severity = StatusSeverity::Error;
+            self.active_operation = None;
+            self.last_error = Some(translate_error_message(&err_msg));
+            self.show_error_tech_details = false;
+            self.status_message = err_msg;
             return;
         }
         self.current_disc_fingerprint = Some(
@@ -1380,6 +1833,10 @@ impl DvdRipperApp {
         );
 
         self.is_ripping = true;
+        self.active_operation = Some(ActiveOperation::Ripping);
+        self.status_severity = StatusSeverity::Busy;
+        self.last_error = None;
+        self.show_error_tech_details = false;
         self.current_ripping_title = None;
         self.reset_episode_rip_telemetry();
         self.status_message = "Starting ripping process...".to_string();
@@ -1440,6 +1897,10 @@ impl DvdRipperApp {
         self.is_ripping = false;
         self.is_processing_queue = false;
         self.detecting = false;
+        self.active_operation = None;
+        self.last_error = None;
+        self.show_error_tech_details = false;
+        self.status_severity = StatusSeverity::Warning;
         self.current_ripping_title = None;
         self.reset_episode_rip_telemetry();
         self.status_message = "Ripping process cancelled by user.".to_string();
@@ -1490,6 +1951,7 @@ impl DvdRipperApp {
     pub fn poll_events(&mut self, ctx: &egui::Context) {
         self.process_events();
         self.refresh_system_caches_if_due();
+        self.refresh_tool_availability();
 
         if !self.is_busy() {
             let drive_changed = self.input_drive != self.last_polled_input_drive;
@@ -1577,14 +2039,25 @@ impl DvdRipperApp {
                 }
                 ProgressEvent::DetectionFailed(msg) => {
                     self.detecting = false;
+                    self.active_operation = None;
+                    self.status_severity = StatusSeverity::Error;
+                    self.last_error = Some(translate_error_message(&msg));
+                    self.show_error_tech_details = false;
                     self.status_message = msg;
                 }
                 ProgressEvent::BenchmarkFailed(msg) => {
                     self.detecting = false;
+                    self.active_operation = None;
+                    self.status_severity = StatusSeverity::Error;
+                    self.last_error = Some(translate_error_message(&msg));
+                    self.show_error_tech_details = false;
                     self.status_message = msg;
                 }
                 ProgressEvent::AutoCrfReady { crf, mean_ssim } => {
                     self.detecting = false;
+                    self.active_operation = None;
+                    self.status_severity = StatusSeverity::Success;
+                    self.last_error = None;
                     self.custom_crf = Some(crf);
                     self.status_message = format!(
                         "Auto-CRF tuned to {} (target SSIM {:.1}%)",
@@ -1594,13 +2067,16 @@ impl DvdRipperApp {
                 }
                 ProgressEvent::SearchResults(candidates) => {
                     self.detecting = false;
+                    self.active_operation = None;
                     if candidates.len() == 1 {
                         let id = candidates[0].imdb_id.clone();
                         self.select_candidate_by_id(&id);
                     } else if candidates.len() > 1 {
+                        self.status_severity = StatusSeverity::Info;
                         self.search_candidates = candidates;
                         self.show_search_modal = true;
                     } else {
+                        self.status_severity = StatusSeverity::Warning;
                         self.status_message = "No search results found.".to_string();
                     }
                 }
@@ -1636,6 +2112,9 @@ impl DvdRipperApp {
                         }
                     }
                     self.detecting = false;
+                    self.active_operation = None;
+                    self.status_severity = StatusSeverity::Success;
+                    self.last_error = None;
                 }
                 ProgressEvent::TvEpisodesDetected(episodes) => {
                     self.advance_start_episode_for_next_disc();
@@ -1658,6 +2137,9 @@ impl DvdRipperApp {
                     }
                     self.completed_episodes.clear();
                     self.detecting = false;
+                    self.active_operation = None;
+                    self.status_severity = StatusSeverity::Success;
+                    self.last_error = None;
                     self.status_message = format!(
                         "Found {} TV episode titles on disc.",
                         self.detected_episodes.len()
@@ -1685,6 +2167,9 @@ impl DvdRipperApp {
                 }
                 ProgressEvent::BenchmarkFinished(report) => {
                     self.detecting = false;
+                    self.active_operation = None;
+                    self.status_severity = StatusSeverity::Success;
+                    self.last_error = None;
                     self.status_message = format!("Benchmark complete: {}", report.rating_summary);
                     self.benchmark_report = Some(report);
                 }
@@ -1727,6 +2212,10 @@ impl DvdRipperApp {
                     self.apply_detected_disc_format(format, volume_label, drive_path, is_encrypted);
                 }
                 ProgressEvent::PreviewClipReady(path) => {
+                    self.detecting = false;
+                    self.active_operation = None;
+                    self.status_severity = StatusSeverity::Success;
+                    self.last_error = None;
                     self.status_message = format!("Preview sample ready: {}", path.display());
                     if let Some(parent) = path.parent() {
                         self.controller.open_folder(parent);
@@ -1778,6 +2267,9 @@ impl DvdRipperApp {
                         continue;
                     }
                     self.is_ripping = false;
+                    self.active_operation = None;
+                    self.status_severity = StatusSeverity::Success;
+                    self.last_error = None;
                     self.start_time = None;
                     self.eta_seconds = None;
                     self.progress_percent = 1.0;
@@ -1879,12 +2371,19 @@ impl DvdRipperApp {
                     self.is_ripping = false;
                     self.is_processing_queue = false;
                     self.detecting = false;
+                    self.active_operation = None;
                     self.current_ripping_title = None;
                     self.reset_episode_rip_telemetry();
 
                     if msg.contains("cancelled by user") || msg.contains("Ripping cancelled") {
+                        self.status_severity = StatusSeverity::Warning;
+                        self.last_error = None;
+                        self.show_error_tech_details = false;
                         self.status_message = "Ripping process cancelled by user.".to_string();
                     } else {
+                        self.status_severity = StatusSeverity::Error;
+                        self.last_error = Some(translate_error_message(&msg));
+                        self.show_error_tech_details = false;
                         self.status_message = format!("Stopped: {}", msg);
                     }
                     self.append_log(format!("[ERROR] {}", msg));

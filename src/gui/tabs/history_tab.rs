@@ -5,7 +5,11 @@ use crate::domain::entities::RipRecord;
 use eframe::egui;
 use std::path::PathBuf;
 
+use super::super::components::render_destructive_button;
 use super::super::theme;
+
+/// Stable widget ID for the History filter box so `Ctrl+F` focuses it directly.
+pub const HISTORY_FILTER_INPUT_ID: &str = "history_tab_filter_input";
 
 /// User action emitted by the History tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,13 +18,42 @@ pub enum HistoryTabAction {
     RequestClear,
     /// Requests opening the specified output file or enclosing directory in the OS file manager.
     OpenFolder(PathBuf),
+    /// Emitted when the user tries to open an output path that no longer exists on disk.
+    MissingPath(String),
 }
 
-/// Renders the persistent history tab view and returns any triggered [`HistoryTabAction`].
-pub fn render_history_tab(
+fn format_human_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else {
+        format!("{} KB", (bytes / 1024).max(1))
+    }
+}
+
+fn format_human_duration(secs: f64) -> String {
+    let total = secs.round().max(0.0) as u64;
+    let mins = total / 60;
+    let rem_secs = total % 60;
+    if mins >= 60 {
+        format!("{}h {:02}m", mins / 60, mins % 60)
+    } else if mins > 0 {
+        format!("{}m {:02}s", mins, rem_secs)
+    } else {
+        format!("{}s", rem_secs)
+    }
+}
+
+/// Renders the persistent history tab view with optional `Ctrl+F` filter focus and returns any triggered [`HistoryTabAction`].
+pub fn render_history_tab_with_focus(
     ui: &mut egui::Ui,
     history: &[RipRecord],
     filter_query: &mut String,
+    focus_filter: &mut bool,
+    is_busy: bool,
 ) -> Option<HistoryTabAction> {
     let mut action = None;
 
@@ -28,16 +61,17 @@ pub fn render_history_tab(
         ui.horizontal(|ui| {
             ui.heading(format!("📜 Ripping History Log ({})", history.len()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !history.is_empty()
-                    && ui
-                        .add(egui::Button::new(
-                            egui::RichText::new("🗑 Clear History").color(theme::DANGER_COLOR),
-                        ))
-                        .on_hover_text("Safely clear all local ripping activity history records")
-                        .clicked()
-                {
-                    action = Some(HistoryTabAction::RequestClear);
-                }
+                ui.add_enabled_ui(!is_busy, |ui| {
+                    if !history.is_empty()
+                        && render_destructive_button(
+                            ui,
+                            "🗑 Clear History",
+                            "Safely clear all local ripping activity history records (saved videos are never deleted)",
+                        )
+                    {
+                        action = Some(HistoryTabAction::RequestClear);
+                    }
+                });
             });
         });
 
@@ -45,11 +79,16 @@ pub fn render_history_tab(
 
         ui.horizontal(|ui| {
             ui.label("🔍 Filter Records:");
-            ui.add(
+            let resp = ui.add(
                 egui::TextEdit::singleline(filter_query)
-                    .hint_text("Search by title, status, or path...")
-                    .desired_width(260.0),
+                    .id(egui::Id::new(HISTORY_FILTER_INPUT_ID))
+                    .hint_text("Search by title, status, or path... (Ctrl+F)")
+                    .desired_width(280.0),
             );
+            if *focus_filter {
+                resp.request_focus();
+                *focus_filter = false;
+            }
             if !filter_query.is_empty() && ui.small_button("✖").clicked() {
                 filter_query.clear();
             }
@@ -124,6 +163,21 @@ pub fn render_history_tab(
 
                                 ui.label(egui::RichText::new(&rec.title).strong().small());
 
+                                if let Some(sz) = rec.file_size_bytes.filter(|&b| b > 0) {
+                                    ui.label(
+                                        egui::RichText::new(format!("({})", format_human_bytes(sz)))
+                                            .weak()
+                                            .small(),
+                                    );
+                                }
+                                if let Some(dur) = rec.duration_secs.filter(|&d| d > 0.0) {
+                                    ui.label(
+                                        egui::RichText::new(format!("⏱ {}", format_human_duration(dur)))
+                                            .weak()
+                                            .small(),
+                                    );
+                                }
+
                                 if ui
                                     .small_button("↗ Open")
                                     .on_hover_text("Open enclosing folder in file manager")
@@ -138,6 +192,10 @@ pub fn render_history_tab(
                                     {
                                         action = Some(HistoryTabAction::OpenFolder(
                                             parent.to_path_buf(),
+                                        ));
+                                    } else {
+                                        action = Some(HistoryTabAction::MissingPath(
+                                            rec.output_path.clone(),
                                         ));
                                     }
                                 }
@@ -156,6 +214,16 @@ pub fn render_history_tab(
     });
 
     action
+}
+
+/// Renders the persistent history tab view (backward-compatible wrapper).
+pub fn render_history_tab(
+    ui: &mut egui::Ui,
+    history: &[RipRecord],
+    filter_query: &mut String,
+) -> Option<HistoryTabAction> {
+    let mut focus = false;
+    render_history_tab_with_focus(ui, history, filter_query, &mut focus, false)
 }
 
 #[cfg(test)]

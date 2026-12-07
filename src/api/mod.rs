@@ -2436,7 +2436,7 @@ mod tests {
 
         let (r_dash, _) = test_handle_client_route(b"GET /dashboard HTTP/1.1\r\n\r\n");
         assert!(r_dash.contains("200 OK"));
-        assert!(r_dash.contains("DVD Ripper Embedded Appliance"));
+        assert!(r_dash.contains("DVD &amp; Blu-ray Ripper Appliance"));
 
         let (r_ac, _) = test_handle_client_route(
             b"POST /api/acoustic?profile=silent&drive=D: HTTP/1.1\r\n\r\n",

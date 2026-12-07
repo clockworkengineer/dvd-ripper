@@ -21,11 +21,11 @@ graph LR
 
 ### Implementation
 - **Header Status Pills (`src/gui/components/status_banner.rs`)**:
-  - **Drive Status Pill (`SystemDriveState`)**: `🟢 READY`, `🟡 SCANNING`, `🔵 RIPPING`, `⚪ NO DISC`, and `🔴 ERROR`.
+  - **Drive Status Pill (`SystemDriveState`)**: `🟢 READY`, `🟡 SCANNING`, `🔵 RIPPING`, `⚪ NO DISC`, and `🔴 ERROR` (driven by typed `StatusSeverity` in [`src/gui/diagnostics.rs`](../src/gui/diagnostics.rs)).
   - **Disc Format Pill (`OpticalDiscFormat`)**: Distinct high-contrast color badges for `📀 DVD-VIDEO`, `💠 BLU-RAY (BDMV)` / `💠 BLU-RAY (BDMV • AACS)`, `🎵 AUDIO CD`, and `⚪ NO DISC`, paired with an inline Disc Format Banner on the Rip tab.
-- **Progress & Telemetry Bar**: Displays animated percentage (`0.0%`–`100.0%`), elapsed wall-clock timer (`MM:SS`), speed-stabilized ETA, live FPS, speed multiplier (`1.9x`), and active status message.
-- **Collapsible Console Drawer**: Streams real-time engine and transcoder logs into a 500-line ring buffer (`Console Logs (N)`).
-- **Web Dashboard Telemetry**: Uses hybrid SSE (`/api/events`) and 3-second polling (`GET /api/status`) to keep remote clients synchronized.
+- **Pinned Footer Telemetry & Spinner**: Fixed bottom panel (`TopBottomPanel::bottom`) always visible regardless of tab scroll position, displaying an indeterminate spinner and `ActiveOperation` label during background scans/probes/previews, animated rip percentage (`0.0%`–`100.0%`), elapsed wall-clock timer (`MM:SS`), speed-stabilized ETA, live FPS, speed multiplier (`1.9x`), and severity-colored status message with full hover tooltip.
+- **Collapsible Console Drawer**: Streams real-time engine and transcoder logs into a 500-line ring buffer (`Console Logs (N)`) with one-click `📋 Copy Logs` and `🗑 Clear` buttons.
+- **Web Dashboard Telemetry (`src/api/dashboard.rs`)**: Uses hybrid SSE (`/api/events`) and 3-second polling (`GET /api/status`) with a live connection health badge (`LIVE (SSE)`, `POLLING`, or `OFFLINE — Reconnecting...`), active acoustic profile highlighting, and inline loading states.
 
 ---
 
@@ -50,9 +50,11 @@ graph LR
 
 ### Implementation
 - **Cooperative Cancellation**: Clicking **`⏹ Cancel Ripping`** or pressing **`Esc`** opens **`⚠️ Confirm Operation Cancellation`** (preventing accidental mid-rip aborts) and, once confirmed, sets an `Arc<AtomicBool>` cancellation flag to cleanly terminate child processes (`ffmpeg`, `HandBrakeCLI`, `makemkvcon`) and remove incomplete output files.
-- **Safe Destructive Actions**: Clearing history (`🗑 Clear History`) triggers **`🗑 Confirm Clear History`**, explicitly clarifying that output video files are never deleted.
-- **Global Factory Reset**: The Settings tab provides **`↺ Reset to Factory Defaults`** to restore all persistent configuration, engine paths, and filter toggles without touching rip history or box set progress.
-- **Modal Escape Hatch**: Pressing `Esc` closes any open modal dialog (Help, About, OMDb Search Match, Cancel, or Clear History).
+- **Safe Destructive Actions & Single-Step Undo (`Ctrl+Z`)**:
+  - Clearing history (`🗑 Clear History`), clearing the job queue (`🗑 Clear Queue`), and resetting defaults (`↺ Reset to Factory Defaults`) all require explicit confirmation via tracked modal dialogs over a backdrop scrim (`render_modal_scrim`).
+  - Removing a queue job, clearing the queue, or resetting settings captures an `UndoAction` snapshot and surfaces an inline **Undo Banner (`↩ Undo (Ctrl+Z)`)** in the pinned footer for instant one-click recovery.
+- **Non-Blocking Tab Navigation During Rips**: Users can freely switch tabs (e.g., browse `📜 History`, inspect `📋 Job Queue`, or open `❓ Help (F1)`) while a rip runs; only mutating controls are locked.
+- **Modal Escape Hatch**: Pressing `Esc` closes the topmost open modal dialog, and the Web Dashboard replaces blocking browser `alert()`/`confirm()` popups with in-page modals and non-blocking toast notifications.
 
 ---
 
@@ -78,14 +80,16 @@ graph LR
 > *Even better than good error messages is a design that carefully prevents problems from occurring in the first place.*
 
 ### Implementation
-- **Pre-Flight Validation Guard (`validate_rip_preflight` in [`src/gui/components/disk_guard.rs`](../src/gui/components/disk_guard.rs))**: The primary Start Rip button is disabled with a multi-bullet tooltip listing every unmet prerequisite until:
-  1. An input drive (`auto` or explicit path) is non-empty.
+- **Extended Pre-Flight Validation Guard (`validate_rip_preflight_ext` in [`src/gui/components/disk_guard.rs`](../src/gui/components/disk_guard.rs))**: Both the Rip and TV Box Sets primary action buttons are disabled with a multi-bullet tooltip listing every unmet prerequisite until:
+  1. An optical input drive (`auto` or explicit path) is non-empty.
   2. A Movie Title or TV Show Name is provided (bypassed in 1:1 ISO mode).
-  3. A destination output directory is specified.
-  4. The selected transcoder engine is compatible with the detected disc format and encryption state (e.g., blocking DVD-only `ffmpeg`/`native` on Blu-ray and `handbrake` on AACS-encrypted Blu-ray).
+  3. Any entered release year is a valid 4-digit year (`1888..=2100`) and any chapter range satisfies `Start Chapter <= End Chapter`.
+  4. A destination output directory is specified with sufficient free disk space against `min_free_gb`.
+  5. The selected transcoder engine is compatible with the detected disc format and encryption state (e.g., blocking DVD-only `ffmpeg`/`native` on Blu-ray and `handbrake` on AACS-encrypted Blu-ray).
+- **Inline Settings Validation & Tool Detection**: Settings validates webhook URLs live via `validate_safe_http_url` and displays `✓ Found` / `⚠️ Not found` badges for configured external binaries (`HandBrakeCLI`, `makemkvcon`).
+- **Safe Keyboard Accelerator Guards**: Pressing `Enter` never starts a rip while typing in any text field (`!ctx.wants_keyboard_input()`), while a modal is open, or on non-Rip tabs.
 - **Automatic Incompatible-Engine Reconciliation**: Inserting a Blu-ray while a DVD-only engine (`ffmpeg` or `native`) is selected automatically switches the engine to `auto` and surfaces an explanatory banner notice.
-- **Cached Free Disk Space Gauge & Runtime Guard**: Displays a color-coded disk gauge in the Rip tab (`10 GB` estimated for DVD, `45 GB` for Blu-ray) and enforces `check_disk_space_guard` ([`src/infrastructure/storage/disk_guard.rs`](../src/infrastructure/storage/disk_guard.rs)) before ripping starts.
-- **Busy-State UI Lockdown**: All tabs, inputs, and destructive buttons are disabled while `is_busy()` (`is_ripping || detecting`) is true.
+- **Cached Free Disk Space Gauge & Recovery Action**: Displays a color-coded disk gauge (`10 GB` estimated for DVD, `45 GB` for Blu-ray) with a direct **`📂 Change Folder`** button when critically low, and enforces `check_disk_space_guard` ([`src/infrastructure/storage/disk_guard.rs`](../src/infrastructure/storage/disk_guard.rs)) before ripping starts.
 - **Collision Protection**: `--no-overwrite` appends numeric suffixes (`_1`, `_2`, ...) instead of clobbering existing files.
 
 ---
@@ -108,14 +112,19 @@ graph LR
 > *Design the application to cater to both novice and expert users with shortcuts, accelerators, and advanced configurations.*
 
 ### Implementation
-- **Simple vs. Advanced Mode Toggle**: Novices stay in `✨ Simple Mode` (drive, title, destination, profile, and MKV toggle), while power users switch to `🛠️ Advanced Mode` for codec/preset controls, deinterlacing, denoising, OCR, Pro Video Pipeline (Auto-Crop, IVTC, chapters, angles, Auto-CRF SSIM), and 10-second live preview clips.
+- **Simple vs. Advanced Mode Toggle (Persisted)**: Novices stay in `✨ Simple Mode` (drive, title, destination, profile, MKV toggle, and `➕ Add to Queue`), while power users toggle `🛠️ Advanced Mode` (`Ctrl + Shift + A`) for collapsible Video/Audio/Subtitles/Pro Pipeline sections. Mode preference, recent folders, and recent searches persist to `config.toml`.
 - **Keyboard Accelerators (`src/gui/mod.rs`)**:
-  - `Ctrl + R` / `Enter`: Start Rip (when pre-flight checks pass)
-  - `Esc`: Dismiss active modal or prompt to cancel active rip
+  - `Ctrl + 1 .. 6`: Switch between Rip, TV Box Sets, Job Queue, Benchmark, History, and Settings tabs
+  - `Ctrl + R` / `Enter`: Start Rip on the Rip tab (when not typing in a field and pre-flight checks pass)
+  - `Esc`: Dismiss topmost modal or prompt to cancel active rip
+  - `F5`: Re-scan optical drive for inserted media
+  - `Ctrl + F`: Match title online (Rip/TV tabs) or focus record filter (History tab)
   - `Ctrl + O`: Open destination folder
-  - `Ctrl + F`: Search OMDb metadata
   - `Ctrl + B`: Browse destination directory
-  - `F1`: Open Help & Keyboard Shortcuts guide
+  - `Ctrl + Q`: Add current disc configuration to the Job Queue
+  - `Ctrl + Z`: Undo most recent queue removal or settings reset
+  - `Ctrl + Shift + A`: Toggle Simple / Advanced Mode
+  - `F1`: Open searchable Help & Keyboard Shortcuts guide (available even while ripping)
 - **Fast-Spool to SSD & Multi-Mode Execution**: Batch users can spool discs to SSD in `📋 Job Queue`, while headless operators can run `--cli`, `--daemon`, `--drive-pool`, and `--acoustic-profile` via CLI/TOML/Web Dashboard.
 - **Persisted Window & Subwindow Geometry**: Restores main viewport and modal bounds automatically across sessions.
 
@@ -137,6 +146,7 @@ graph LR
 > *Error messages should be expressed in plain language, precisely indicate the problem, and constructively suggest a solution.*
 
 ### Implementation
+- **Inline Error Recovery Banner (`src/gui/diagnostics.rs` & `status_banner.rs`)**: Translates raw backend/engine error strings via `translate_error_message` into plain-language headlines, explanations, constructive suggestions, collapsible technical details, and one-click recovery buttons (`✨ Switch Engine to Auto`, `📂 Choose Another Folder`, `⚙️ Open Settings`, `📋 View Console Logs`, `🔍 Re-Scan Drive`).
 - **Plain-Language Safeguard Messages**:
   - *Disk Space Guard* ([`src/infrastructure/storage/disk_guard.rs`](../src/infrastructure/storage/disk_guard.rs)):
     `"Disk Space Guard Safeguard Triggered: Only 3.40 GB free space available in '...', but minimum threshold is 10 GB."`
@@ -151,6 +161,7 @@ graph LR
 > *Provide information that is easy to search, focused on the user's task, and lists concrete steps.*
 
 ### Implementation
-- **Built-In `❓ Help (F1)` Modal (`src/gui/components/dialogs.rs`)**: Always accessible from the top-right header or via `F1`, containing a 3-step quick start, keyboard shortcut table, and plain-English glossary (Deinterlacing, Transcoding, Stream Copy, Audio Normalization, and 1:1 ISO Dump).
-- **Rich Hover Tooltips**: Every button, disabled guard, engine chip, checkbox, and drag control carries contextual hover help.
-- **Interactive API Docs & CLI Help**: Daemon mode serves RapiDoc interactive docs at `GET /docs` and OpenAPI JSON at `GET /api/openapi.json`; terminal users can run `dvd-ripper --help`. See also the [Desktop GUI Guide](GUI_GUIDE.md) and [Documentation Index](README.md).
+- **Searchable `❓ Help (F1)` Modal (`src/gui/components/dialogs.rs`)**: Always accessible from the top-right header or via `F1` (even while ripping), featuring a live search box filtering **Task-Oriented Guides**, **Keyboard Shortcuts**, **Plain-English Glossary**, and **Troubleshooting FAQ**.
+- **About Diagnostics & Tool Detection**: `ℹ️ About` displays detected external tool availability (`FFmpeg`, `HandBrakeCLI`, `MakeMKV`, `Tesseract OCR`) with a **`📋 Copy Diagnostics`** button for troubleshooting.
+- **Inline `❓` Help Badges & Tooltips**: Technical controls (Auto BoxSet, Fast-Spool, LUFS target, Disk Guard, Webhooks) include visible `❓` inline help icons alongside rich hover tooltips.
+- **Interactive API Docs & Web Help**: Daemon mode serves interactive OpenAPI docs at `GET /docs` (linked directly from the Web Dashboard header alongside a collapsible `❓ Quick Help` panel) and OpenAPI JSON at `GET /api/openapi.json`; terminal users can run `dvd-ripper --help`. See also the [Desktop GUI Guide](GUI_GUIDE.md) and [Documentation Index](README.md).

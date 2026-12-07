@@ -2,14 +2,18 @@
 //! Follows Jakob Nielsen's Heuristic #7 (Flexibility & Efficiency of Use) and #10 (Help & Documentation).
 
 use super::super::components::{
-    DiscViewContext, render_codec_combo, render_disc_format_pill, render_engine_selector,
+    DiscViewContext, ToolAvailabilitySnapshot, render_codec_combo, render_destructive_button,
+    render_disc_format_pill, render_engine_selector, render_inline_help_icon,
     render_normalize_audio_controls, render_path_browse_row, render_profile_combo,
-    render_speed_preset_combo,
+    render_speed_preset_combo, render_tool_status_badge,
 };
+use super::super::theme;
 use eframe::egui;
 
 /// Borrowed mutable state slice rendered by the Settings tab.
 pub struct SettingsTabState<'a> {
+    /// Cached availability of external CLI tools (FFmpeg, HandBrakeCLI, MakeMKV, Tesseract).
+    pub tools: ToolAvailabilitySnapshot,
     /// Default root output directory for ripped media.
     pub out_dir: &'a mut String,
     /// Subdirectory name under `out_dir` for movie outputs.
@@ -100,32 +104,39 @@ pub fn render_settings_tab(
 
                 ui.add_space(4.0);
 
-                if (*state.engine == "handbrake" || *state.engine == "auto")
-                    && render_path_browse_row(
-                        ui,
-                        "HandBrakeCLI Path:",
-                        state.handbrake_path,
-                        260.0,
-                        None,
-                        None,
-                    )
-                {
-                    action = Some(SettingsTabAction::BrowseHandBrake);
+                if *state.engine == "handbrake" || *state.engine == "auto" {
+                    ui.horizontal_wrapped(|ui| {
+                        if render_path_browse_row(
+                            ui,
+                            "HandBrakeCLI Path:",
+                            state.handbrake_path,
+                            240.0,
+                            None,
+                            None,
+                        ) {
+                            action = Some(SettingsTabAction::BrowseHandBrake);
+                        }
+                        render_tool_status_badge(ui, state.tools.handbrake, "HandBrakeCLI");
+                    });
                 }
 
-                if (*state.engine == "makemkv"
+                if *state.engine == "makemkv"
                     || *state.engine == "makemkv+ffmpeg"
-                    || *state.engine == "auto")
-                    && render_path_browse_row(
-                        ui,
-                        "MakeMKV (makemkvcon) Path:",
-                        state.makemkv_path,
-                        260.0,
-                        None,
-                        None,
-                    )
+                    || *state.engine == "auto"
                 {
-                    action = Some(SettingsTabAction::BrowseMakeMkv);
+                    ui.horizontal_wrapped(|ui| {
+                        if render_path_browse_row(
+                            ui,
+                            "MakeMKV (makemkvcon) Path:",
+                            state.makemkv_path,
+                            240.0,
+                            None,
+                            None,
+                        ) {
+                            action = Some(SettingsTabAction::BrowseMakeMkv);
+                        }
+                        render_tool_status_badge(ui, state.tools.makemkv, "MakeMKV");
+                    });
                 }
             });
 
@@ -167,6 +178,10 @@ pub fn render_settings_tab(
                     .on_hover_text(
                         "Aborts transcoding if free storage on target volume falls below this threshold",
                     );
+                    render_inline_help_icon(
+                        ui,
+                        "Prevents filling up your drive mid-rip. Recommended: 10 GB for DVDs, 45 GB for Blu-rays.",
+                    );
                 });
             });
 
@@ -174,14 +189,14 @@ pub fn render_settings_tab(
 
             ui.group(|ui| {
                 ui.label(egui::RichText::new("🎞️ Transcoding & Quality Defaults").strong());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Default Codec:");
                     render_codec_combo(ui, "settings_codec_combo", state.codec);
 
                     ui.label("Default Profile:");
                     render_profile_combo(ui, "settings_profile_combo", state.profile, false);
 
-                    ui.label("FFmpeg Speed Preset:");
+                    ui.label("Speed Preset:");
                     render_speed_preset_combo(ui, "settings_preset_combo", state.preset);
                 });
 
@@ -205,14 +220,18 @@ pub fn render_settings_tab(
                         ui,
                         state.normalize_audio,
                         state.norm_target,
-                        "EBU R128 Loudness Normalization",
-                        "Target LUFS",
+                        "Normalize Volume (EBU R128)",
+                        "Target Loudness (LUFS)",
                         Some("Ensures balanced audio levels across action sequences and whispered dialogue"),
                         Some("Broadcast standard is -23 LUFS; streaming platforms use -14 to -16 LUFS"),
                     );
+                    render_inline_help_icon(
+                        ui,
+                        "EBU R128 adjusts perceived loudness so dialogue and explosions stay balanced across your media library.",
+                    );
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.checkbox(state.nfo, "📄 Generate Kodi / Jellyfin .nfo Metadata Files");
                     ui.checkbox(state.checksum, "🔒 Generate SHA-256 Checksums (.sha256)");
                     ui.checkbox(state.no_eject, "🚫 Do not eject disc upon completion");
@@ -223,16 +242,37 @@ pub fn render_settings_tab(
 
             ui.group(|ui| {
                 ui.label(egui::RichText::new("🔔 Automation & Webhooks").strong());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Webhook URL:");
                     ui.add(
                         egui::TextEdit::singleline(state.webhook_url)
                             .hint_text("https://discord.com/api/webhooks/...")
-                            .desired_width(340.0),
+                            .desired_width(320.0),
                     )
                     .on_hover_text(
                         "Sends an automated HTTP POST notification when ripping starts, completes, or fails",
                     );
+                    let trimmed_url = state.webhook_url.trim();
+                    if !trimmed_url.is_empty() {
+                        match crate::infrastructure::system::http::validate_safe_http_url(
+                            trimmed_url,
+                        ) {
+                            Ok(_) => {
+                                ui.label(
+                                    egui::RichText::new("✓ Valid URL")
+                                        .small()
+                                        .color(theme::SUCCESS_COLOR),
+                                );
+                            }
+                            Err(_) => {
+                                ui.label(
+                                    egui::RichText::new("⚠️ Must start with http:// or https://")
+                                        .small()
+                                        .color(theme::DANGER_COLOR),
+                                );
+                            }
+                        }
+                    }
                 });
             });
 
@@ -247,7 +287,7 @@ pub fn render_settings_tab(
                         );
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Log File Path:");
                     ui.add(egui::TextEdit::singleline(state.log_file).desired_width(280.0))
                         .on_hover_text(
@@ -273,11 +313,11 @@ pub fn render_settings_tab(
             ui.add_space(10.0);
 
             ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new("↺ Reset to Factory Defaults"))
-                    .on_hover_text("Restores all settings and transcoding profiles to standard defaults")
-                    .clicked()
-                {
+                if render_destructive_button(
+                    ui,
+                    "↺ Reset to Factory Defaults",
+                    "Restores all settings and transcoding profiles to standard defaults (confirmation required; undoable)",
+                ) {
                     action = Some(SettingsTabAction::ResetDefaults);
                 }
             });
@@ -324,6 +364,7 @@ mod tests {
                     None,
                 );
                 let mut state = SettingsTabState {
+                    tools: ToolAvailabilitySnapshot::default(),
                     out_dir: &mut out_dir,
                     films_dir: &mut films_dir,
                     tv_dir: &mut tv_dir,

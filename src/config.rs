@@ -153,6 +153,15 @@ pub struct AppConfig {
     /// Bind address (`host:port`) for the embedded daemon HTTP REST API server.
     #[serde(default)]
     pub api_bind_addr: Option<String>,
+    /// Persisted GUI complexity toggle (`true` = Simple Mode, `false` = Advanced Mode).
+    #[serde(default)]
+    pub simple_mode: Option<bool>,
+    /// Recently chosen output directories for quick recall in the GUI (up to 5).
+    #[serde(default)]
+    pub recent_out_dirs: Option<Vec<String>>,
+    /// Recently searched movie/TV titles for quick recall in the GUI (up to 5).
+    #[serde(default)]
+    pub recent_searches: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -691,6 +700,25 @@ mod tests {
             load_config(Some(&corrupt.to_string_lossy()))
                 .out_dir
                 .is_none()
+        );
+
+        // GUI UX preference persistence roundtrip (simple_mode, recent_out_dirs, recent_searches)
+        let ux_cfg = AppConfig {
+            simple_mode: Some(false),
+            recent_out_dirs: Some(vec!["D:\\Rips".to_string(), "E:\\Archive".to_string()]),
+            recent_searches: Some(vec!["Inception".to_string(), "The Office".to_string()]),
+            ..Default::default()
+        };
+        let ux_toml = toml::to_string_pretty(&ux_cfg).unwrap();
+        let parsed_ux = parse_config_toml(&ux_toml).unwrap();
+        assert_eq!(parsed_ux.simple_mode, Some(false));
+        assert_eq!(
+            parsed_ux.recent_out_dirs.as_deref(),
+            Some(&["D:\\Rips".to_string(), "E:\\Archive".to_string()][..])
+        );
+        assert_eq!(
+            parsed_ux.recent_searches.as_deref(),
+            Some(&["Inception".to_string(), "The Office".to_string()][..])
         );
     }
 }

@@ -3,16 +3,96 @@
 //! Follows Jakob Nielsen's Heuristics #1, #2, #5, #7, #8.
 
 use super::super::components::{
-    DiscViewContext, render_cancel_rip_button, render_codec_combo, render_disc_format_banner,
-    render_disc_format_pill, render_disk_space_gauge_cached, render_drive_selector_with_drives,
-    render_dvd_only_button, render_engine_selector, render_normalize_audio_controls,
-    render_optional_u8_drag, render_optional_u32_drag, render_profile_combo,
-    render_speed_preset_combo, validate_rip_preflight,
+    DEINTERLACE_ALGO_LABELS, DiscViewContext, RipPreflightInput, deinterlace_display_label,
+    render_cancel_rip_button, render_codec_combo, render_disc_format_banner,
+    render_disk_space_gauge_with_action, render_drive_selector_with_drives, render_dvd_only_button,
+    render_engine_selector, render_inline_help_icon, render_normalize_audio_controls,
+    render_optional_u8_drag, render_optional_u32_drag, render_primary_action_button,
+    render_profile_combo, render_speed_preset_combo, validate_rip_preflight_ext,
 };
 use super::super::theme;
 use crate::domain::entities::disc::TitleStreamDetails;
 use eframe::egui;
 use std::collections::HashMap;
+
+const COMMON_LANG_CODES: &[(&str, &str)] = &[
+    ("", "Any / Default"),
+    ("eng", "English (eng)"),
+    ("spa", "Spanish (spa)"),
+    ("fra", "French (fra)"),
+    ("deu", "German (deu)"),
+    ("ita", "Italian (ita)"),
+    ("jpn", "Japanese (jpn)"),
+];
+
+/// Renders a recognition-friendly language selector populated with probed disc languages and common presets.
+fn render_language_selector(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut String,
+    probed_langs: &[String],
+) {
+    let selected_label = if value.trim().is_empty() {
+        "Any"
+    } else {
+        value.as_str()
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_label)
+        .width(90.0)
+        .show_ui(ui, |ui| {
+            for &(code, label) in COMMON_LANG_CODES {
+                ui.selectable_value(value, code.to_string(), label);
+            }
+            for lang in probed_langs {
+                if !lang.is_empty()
+                    && lang != "und"
+                    && !COMMON_LANG_CODES.iter().any(|(c, _)| c == lang)
+                {
+                    ui.selectable_value(value, lang.clone(), format!("Disc Track ({})", lang));
+                }
+            }
+        });
+}
+
+/// Computes a live preview of the resolved movie/ISO output path for Card 3 (Heuristic #6).
+pub fn format_rip_output_preview(state: &RipTabState<'_>) -> String {
+    let ext = if *state.iso_mode {
+        "iso"
+    } else if *state.mkv || state.profile.eq_ignore_ascii_case("archival") {
+        "mkv"
+    } else if *state.transcode
+        || (!state.profile.eq_ignore_ascii_case("archival")
+            && !state.codec.eq_ignore_ascii_case("copy"))
+    {
+        "mp4"
+    } else {
+        "mpg"
+    };
+    let films_root =
+        crate::domain::naming::resolve_films_root_custom(state.out_dir, state.films_dir);
+    let title = state.film_name.trim();
+    if title.is_empty() {
+        films_root
+            .join(format!("output.{}", ext))
+            .display()
+            .to_string()
+    } else {
+        let clean = crate::domain::value_objects::sanitize_filename(title);
+        let safe = if clean.is_empty() {
+            "DVD_Rip".to_string()
+        } else {
+            clean
+        };
+        let year = state.film_year.trim().parse::<u32>().ok();
+        let folder = crate::domain::naming::format_title_folder_name(&safe, year);
+        films_root
+            .join(&folder)
+            .join(format!("{}.{}", folder, ext))
+            .display()
+            .to_string()
+    }
+}
 
 /// Borrowed state slice rendered by the primary Rip Disc tab.
 pub struct RipTabState<'a> {
@@ -24,12 +104,16 @@ pub struct RipTabState<'a> {
     pub detected_drives: &'a [String],
     /// Cached free disk space in gigabytes at the current output directory, if available.
     pub cached_free_disk_gb: Option<f64>,
+    /// Minimum free disk space threshold in gigabytes configured by the user.
+    pub min_free_gb: u64,
     /// Selected ripping/transcoding engine identifier.
     pub engine: &'a mut String,
     /// User-entered or auto-detected movie or show title.
     pub film_name: &'a mut String,
     /// User-entered or auto-detected release year string.
     pub film_year: &'a mut String,
+    /// Recently searched movie/TV titles shown for quick recall.
+    pub recent_searches: &'a [String],
     /// Root output directory path for ripped files.
     pub out_dir: &'a mut String,
     /// Recently selected output directories shown for quick recall.
@@ -173,13 +257,10 @@ pub fn render_rip_tab(
 
         ui.add_space(6.0);
 
-        // 1. Drive & Media Identification Card
+        // 1. Drive & Media Identification Card (no redundant pill — already shown in header + banner)
         ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("1. Optical Drive & Disc Source").strong());
-                render_disc_format_pill(ui, disc_format, disc_is_encrypted);
-            });
-            ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("1. Optical Drive & Disc Source").strong());
+            ui.horizontal_wrapped(|ui| {
                 render_drive_selector_with_drives(
                     ui,
                     "rip_tab_drive_combo",
@@ -190,7 +271,7 @@ pub fn render_rip_tab(
                 if ui
                     .add_enabled(!is_busy, egui::Button::new(fmt_style.rescan_label))
                     .on_hover_text(
-                        "Inspect optical drive for DVD or Blu-ray disc, detect copy protection, and query metadata",
+                        "Inspect optical drive for DVD, Blu-ray, or Audio CD, detect copy protection, and query metadata (F5)",
                     )
                     .clicked()
                 {
@@ -231,25 +312,41 @@ pub fn render_rip_tab(
                     }
 
                     ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Movie Title:");
                             ui.add(
                                 egui::TextEdit::singleline(state.film_name)
                                     .hint_text("e.g. Inception")
-                                    .desired_width(220.0),
+                                    .desired_width(200.0),
                             );
+
+                            if !state.recent_searches.is_empty() {
+                                egui::ComboBox::from_id_salt("recent_searches_combo")
+                                    .selected_text("Recent ▾")
+                                    .width(85.0)
+                                    .show_ui(ui, |ui| {
+                                        for prev in state.recent_searches {
+                                            if ui
+                                                .selectable_label(state.film_name == prev, prev)
+                                                .clicked()
+                                            {
+                                                *state.film_name = prev.clone();
+                                            }
+                                        }
+                                    });
+                            }
 
                             ui.label("Year:");
                             ui.add(
                                 egui::TextEdit::singleline(state.film_year)
                                     .hint_text("2010")
-                                    .desired_width(45.0),
+                                    .desired_width(48.0),
                             );
 
                             if ui
-                                .add_enabled(!is_busy, egui::Button::new("🔍 Search OMDb"))
+                                .add_enabled(!is_busy, egui::Button::new("🔍 Match Title Online"))
                                 .on_hover_text(
-                                    "Search OMDb / IMDb online for high-res posters, plot, genre, and exact release year",
+                                    "Match title online (IMDb / OMDb / TMDB) for high-res posters, plot, genre, and exact release year (Ctrl+F)",
                                 )
                                 .clicked()
                             {
@@ -295,10 +392,10 @@ pub fn render_rip_tab(
 
         // 3. Destination Directory Card
         ui.group(|ui| {
-            ui.label(egui::RichText::new("3. Destination Base Directory").strong());
-            ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("3. Destination Folder & Output Preview").strong());
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Base Folder:");
-                ui.add(egui::TextEdit::singleline(state.out_dir).desired_width(300.0));
+                ui.add(egui::TextEdit::singleline(state.out_dir).desired_width(290.0));
 
                 if !state.recent_out_dirs.is_empty() {
                     egui::ComboBox::from_id_salt("recent_dirs_combo")
@@ -314,7 +411,7 @@ pub fn render_rip_tab(
 
                 if ui
                     .button("📂 Browse...")
-                    .on_hover_text("Select custom destination base folder")
+                    .on_hover_text("Select custom destination base folder (Ctrl+B)")
                     .clicked()
                 {
                     action = Some(RipTabAction::BrowseOutDir);
@@ -322,33 +419,32 @@ pub fn render_rip_tab(
 
                 if ui
                     .button("↗ Open")
-                    .on_hover_text("Open current destination directory in File Explorer")
+                    .on_hover_text("Open current destination directory in File Explorer (Ctrl+O)")
                     .clicked()
                 {
                     action = Some(RipTabAction::OpenOutDir);
                 }
             });
 
-            ui.horizontal(|ui| {
-                let films_dest =
-                    crate::domain::naming::resolve_films_root_custom(state.out_dir, state.films_dir);
-                let tv_dest =
-                    crate::domain::naming::resolve_tv_root_custom(state.out_dir, state.tv_dir);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Rips will be saved to: {} ({}) or {} ({})",
-                        films_dest.display(),
-                        state.films_dir,
-                        tv_dest.display(),
-                        state.tv_dir
-                    ))
+            let output_preview = format_rip_output_preview(state);
+            ui.label(
+                egui::RichText::new(format!("Output File Preview: {}", output_preview))
                     .weak()
                     .small(),
-                );
-            });
+            );
 
-            let estimated_required_gb = if disc_format.is_bluray() { 45 } else { 10 };
-            render_disk_space_gauge_cached(ui, state.cached_free_disk_gb, estimated_required_gb);
+            let estimated_required_gb = if disc_format.is_bluray() {
+                state.min_free_gb.max(45)
+            } else {
+                state.min_free_gb.max(10)
+            };
+            if render_disk_space_gauge_with_action(
+                ui,
+                state.cached_free_disk_gb,
+                estimated_required_gb,
+            ) {
+                action = Some(RipTabAction::BrowseOutDir);
+            }
         });
 
         ui.add_space(6.0);
@@ -370,268 +466,293 @@ pub fn render_rip_tab(
                 ui.separator();
                 ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Quality Profile:");
                     render_profile_combo(ui, "rip_profile_combo", state.profile, true);
 
                     if *state.simple_mode {
-                        ui.checkbox(state.mkv, "Use .mkv format");
+                        ui.checkbox(state.mkv, "Save as Matroska (.mkv)");
                     }
                 });
 
                 if !*state.simple_mode {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.checkbox(state.transcode, "Re-encode Video Streams");
-                        ui.checkbox(state.mkv, "Matroska Container (.mkv)");
+                    let probed_audio_langs: Vec<String> = state
+                        .probed_stream_details
+                        .map(|d| d.audio_streams.iter().map(|s| s.language.clone()).collect())
+                        .unwrap_or_default();
+                    let probed_sub_langs: Vec<String> = state
+                        .probed_stream_details
+                        .map(|d| {
+                            d.subtitle_streams
+                                .iter()
+                                .map(|s| s.language.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
 
-                        ui.label("Codec:");
-                        render_codec_combo(ui, "rip_codec_combo", state.codec);
+                    egui::CollapsingHeader::new("🎞 Video Codec & Picture Filters")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(state.transcode, "Re-encode Video");
+                                ui.checkbox(state.mkv, "Matroska Container (.mkv)");
+                                ui.label("Codec:");
+                                render_codec_combo(ui, "rip_codec_combo", state.codec);
+                                ui.label("Speed:");
+                                render_speed_preset_combo(ui, "rip_preset_combo", state.preset);
+                            });
 
-                        ui.label("Speed:");
-                        render_speed_preset_combo(ui, "rip_preset_combo", state.preset);
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.checkbox(state.deinterlace, "🧹 Motion-Adaptive Deinterlacing");
-                        if *state.deinterlace {
-                            egui::ComboBox::from_id_salt("rip_deint_algo")
-                                .selected_text(state.deinterlace_algo.as_str())
-                                .show_ui(ui, |ui| {
-                                    for (val, label) in [
-                                        ("bwdif", "bwdif (Highest quality)"),
-                                        ("yadif", "yadif (Fast standard)"),
-                                        ("w3fdif", "w3fdif (Simple)"),
-                                    ] {
-                                        ui.selectable_value(
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(state.deinterlace, "🧹 Deinterlace Video");
+                                if *state.deinterlace {
+                                    egui::ComboBox::from_id_salt("rip_deint_algo")
+                                        .selected_text(deinterlace_display_label(
                                             state.deinterlace_algo,
-                                            val.to_string(),
-                                            label,
-                                        );
-                                    }
-                                });
-                        }
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for &(val, label) in DEINTERLACE_ALGO_LABELS {
+                                                ui.selectable_value(
+                                                    state.deinterlace_algo,
+                                                    val.to_string(),
+                                                    label,
+                                                );
+                                            }
+                                        });
+                                }
+                                ui.checkbox(state.denoise, "✨ Smooth Film Grain (Denoise)")
+                                    .on_hover_text("Applies spatial-temporal video noise reduction (hqdn3d)");
+                                ui.checkbox(state.hwaccel_fallback, "⚡ GPU Acceleration");
+                            });
+                        });
 
-                        ui.checkbox(state.denoise, "✨ Noise Reduction (hqdn3d)");
-                        ui.checkbox(state.hwaccel_fallback, "⚡ GPU Acceleration");
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.checkbox(state.all_audio, "All Audio Tracks");
-                        render_normalize_audio_controls(
-                            ui,
-                            state.normalize_audio,
-                            state.norm_target,
-                            "🔊 Normalize Volume",
-                            "LUFS",
-                            None,
-                            None,
-                        );
-                        ui.checkbox(state.dual_audio, "📻 Dual Audio");
-                        ui.label("Lang:");
-                        ui.add(
-                            egui::TextEdit::singleline(state.audio_lang)
-                                .hint_text("eng")
-                                .desired_width(35.0),
-                        );
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.checkbox(state.subtitles, "Extract Subtitles");
-                        ui.checkbox(state.sub_forced_only, "Forced Only");
-                        ui.checkbox(state.sub_external_srt, "External .srt");
-                        ui.checkbox(state.ocr, "🔤 OCR (.srt)");
-                        if *state.ocr {
-                            ui.label("OCR Lang:");
-                            ui.add(
-                                egui::TextEdit::singleline(state.ocr_lang)
-                                    .hint_text("eng")
-                                    .desired_width(35.0),
-                            );
-                        }
-                        ui.label("Sub Lang:");
-                        ui.add(
-                            egui::TextEdit::singleline(state.sub_lang)
-                                .hint_text("eng")
-                                .desired_width(35.0),
-                        );
-                        let bitmap_sub_label = if disc_format.is_bluray() {
-                            "PGS Bitmap (Blu-ray)"
-                        } else {
-                            "Bitmap (dvdsub)"
-                        };
-                        ui.label("Format:");
-                        egui::ComboBox::from_id_salt("rip_sub_fmt")
-                            .selected_text(if *state.sub_format == "subrip" {
-                                "Text (.srt)"
-                            } else {
-                                bitmap_sub_label
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    state.sub_format,
-                                    "dvdsub".to_string(),
-                                    bitmap_sub_label,
+                    egui::CollapsingHeader::new("🔊 Audio Tracks & Volume Normalization")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(state.all_audio, "Keep All Audio Tracks");
+                                render_normalize_audio_controls(
+                                    ui,
+                                    state.normalize_audio,
+                                    state.norm_target,
+                                    "🔊 Normalize Volume",
+                                    "Target Loudness (LUFS)",
+                                    Some("Balances quiet dialogue and loud action scenes (EBU R128)"),
+                                    Some("-23 LUFS = broadcast standard; -16 LUFS = streaming/mobile"),
                                 );
-                                ui.selectable_value(
-                                    state.sub_format,
-                                    "subrip".to_string(),
-                                    "Text (.srt)",
+                                ui.checkbox(state.dual_audio, "📻 Dual Audio (Stereo + Surround)");
+                                ui.label("Preferred Language:");
+                                render_language_selector(
+                                    ui,
+                                    "rip_audio_lang_combo",
+                                    state.audio_lang,
+                                    &probed_audio_langs,
                                 );
                             });
-                    });
+                        });
 
-                    ui.horizontal(|ui| {
-                        ui.label("Title Selection #:");
-                        ui.add(egui::DragValue::new(state.title_number).range(0..=99));
-                        if *state.title_number == 0 {
-                            ui.label(
-                                egui::RichText::new("(Auto-rank feature film)")
-                                    .weak()
-                                    .small(),
-                            );
-                        }
+                    egui::CollapsingHeader::new("💬 Subtitles & OCR")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(state.subtitles, "Include Subtitles");
+                                ui.checkbox(state.sub_forced_only, "Forced Only");
+                                ui.checkbox(state.sub_external_srt, "External .srt");
+                                ui.checkbox(state.ocr, "🔤 Convert to Text (OCR)");
+                                if *state.ocr {
+                                    ui.label("OCR Lang:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(state.ocr_lang)
+                                            .hint_text("eng")
+                                            .desired_width(40.0),
+                                    );
+                                }
+                                ui.label("Language:");
+                                render_language_selector(
+                                    ui,
+                                    "rip_sub_lang_combo",
+                                    state.sub_lang,
+                                    &probed_sub_langs,
+                                );
+                                let bitmap_sub_label = if disc_format.is_bluray() {
+                                    "PGS Bitmap (Blu-ray)"
+                                } else {
+                                    "DVD Bitmap (dvdsub)"
+                                };
+                                let is_text_sub = matches!(
+                                    state.sub_format.trim().to_ascii_lowercase().as_str(),
+                                    "srt" | "subrip" | "mov_text"
+                                );
+                                ui.label("Format:");
+                                egui::ComboBox::from_id_salt("rip_sub_fmt")
+                                    .selected_text(if is_text_sub {
+                                        "Text (.srt)"
+                                    } else {
+                                        bitmap_sub_label
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            state.sub_format,
+                                            "dvdsub".to_string(),
+                                            bitmap_sub_label,
+                                        );
+                                        ui.selectable_value(
+                                            state.sub_format,
+                                            "subrip".to_string(),
+                                            "Text (.srt)",
+                                        );
+                                    });
+                            });
+                        });
 
-                        let active = (*state.title_number).max(1);
-                        if let Some((_, Some(texture))) = state.title_thumbnails.get(&active) {
-                            ui.add(egui::Image::new(texture).max_height(28.0).rounding(2.0))
-                                .on_hover_text(format!("Title #{} video preview snapshot", active));
-                        } else if render_dvd_only_button(
-                            ui,
-                            egui::Button::new("📸 Preview").small(),
-                            disc_format.is_bluray(),
-                            "DVD-Video only: thumbnail preview uses FFmpeg's dvdvideo demuxer.",
-                            "Capture video preview thumbnail from this title",
-                        ) {
-                            action = Some(RipTabAction::PreviewThumb(*state.title_number));
-                        }
-                    });
+                    egui::CollapsingHeader::new("🔬 Title, Chapters, Angles & Quality Probing")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(details) = state.probed_stream_details {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Probed: {} Chapters | {} Audio | {} Subtitles | {} Angle(s)",
+                                            details.chapters.len(),
+                                            details.audio_streams.len(),
+                                            details.subtitle_streams.len(),
+                                            details.angles
+                                        ))
+                                        .small()
+                                        .color(theme::ACCENT_COLOR),
+                                    );
+                                }
+                                render_inline_help_icon(
+                                    ui,
+                                    "Pro Video Pipeline controls: Auto-Crop removes letterbox bars, IVTC restores 24fps film cadence, and Auto-CRF probes 98% SSIM quality.",
+                                );
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Title #:");
+                                ui.add(egui::DragValue::new(state.title_number).range(0..=99));
+                                if *state.title_number == 0 {
+                                    ui.label(
+                                        egui::RichText::new("(Auto-select main feature)")
+                                            .weak()
+                                            .small(),
+                                    );
+                                }
+                                let active = (*state.title_number).max(1);
+                                if let Some((_, Some(texture))) = state.title_thumbnails.get(&active)
+                                {
+                                    ui.add(egui::Image::new(texture).max_height(28.0).rounding(2.0))
+                                        .on_hover_text(format!(
+                                            "Title #{} video preview snapshot",
+                                            active
+                                        ));
+                                } else if render_dvd_only_button(
+                                    ui,
+                                    egui::Button::new("📸 Preview Frame").small(),
+                                    disc_format.is_bluray(),
+                                    "DVD-Video only: thumbnail preview uses FFmpeg's dvdvideo demuxer.",
+                                    "Capture video preview thumbnail from this title",
+                                ) {
+                                    action = Some(RipTabAction::PreviewThumb(*state.title_number));
+                                }
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(state.auto_crop, "✂ Auto-Crop Black Bars")
+                                    .on_hover_text(
+                                        "Automatically detect and crop letterbox/pillarbox borders (-vf cropdetect)",
+                                    );
+                                ui.checkbox(state.detelecine, "🎞 Restore 24fps Film (IVTC)")
+                                    .on_hover_text(
+                                        "Inverse Telecine: restores 29.97fps telecined NTSC film to 23.976fps progressive",
+                                    );
+                                ui.checkbox(state.split_chapters, "🔪 Split by Chapters")
+                                    .on_hover_text(
+                                        "Split Play-All / Concert / Anthology titles into one file per chapter",
+                                    );
+
+                                ui.separator();
+                                render_optional_u32_drag(
+                                    ui,
+                                    "Ch Start:",
+                                    state.start_chapter,
+                                    0..=99,
+                                    0,
+                                    "0 = Start from Chapter 1",
+                                );
+                                render_optional_u32_drag(
+                                    ui,
+                                    "End:",
+                                    state.end_chapter,
+                                    0..=99,
+                                    0,
+                                    "0 = Rip through final chapter",
+                                );
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                render_optional_u32_drag(
+                                    ui,
+                                    "Angle:",
+                                    state.angle,
+                                    1..=9,
+                                    1,
+                                    "Select multi-angle camera track (1..9)",
+                                );
+                                ui.separator();
+                                render_optional_u8_drag(
+                                    ui,
+                                    "Quality Factor (CRF):",
+                                    state.custom_crf,
+                                    0..=40,
+                                    "0 = Use profile default; lower CRF (16-22) = higher quality",
+                                );
+
+                                let is_bluray = disc_format.is_bluray();
+                                if render_dvd_only_button(
+                                    ui,
+                                    egui::Button::new("🎯 Auto-CRF (98% Quality)"),
+                                    is_bluray,
+                                    "DVD-Video only: Auto-CRF probing uses FFmpeg's dvdvideo demuxer.",
+                                    "Probe video complexity to calculate optimal CRF for 98% SSIM perceptual quality",
+                                ) {
+                                    action = Some(RipTabAction::AutoCrf);
+                                }
+                                if render_dvd_only_button(
+                                    ui,
+                                    egui::Button::new("🎬 Preview 10s Sample"),
+                                    is_bluray,
+                                    "DVD-Video only: live 10s preview uses FFmpeg's dvdvideo demuxer.",
+                                    "Encode a 10-second sample clip with active filters to verify quality before ripping",
+                                ) {
+                                    action = Some(RipTabAction::PreviewClip);
+                                }
+                            });
+                        });
                 }
             });
 
             ui.add_space(6.0);
-
-            // Pro Video Pipeline, Chapters & Live Preview Card (Advanced mode)
-            if !*state.simple_mode {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("🔬 Pro Video Pipeline, Chapters & Live Preview")
-                                .strong(),
-                        );
-                        if let Some(details) = state.probed_stream_details {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "• {} Chapters | {} Audio | {} Subtitles | {} Angle(s)",
-                                    details.chapters.len(),
-                                    details.audio_streams.len(),
-                                    details.subtitle_streams.len(),
-                                    details.angles
-                                ))
-                                .small()
-                                .color(theme::ACCENT_COLOR),
-                            );
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.checkbox(state.auto_crop, "✂ Auto-Crop Black Bars").on_hover_text(
-                            "Automatically detect and crop letterbox/pillarbox borders (-vf cropdetect)",
-                        );
-                        ui.checkbox(state.detelecine, "🎞 Inverse Telecine (IVTC)").on_hover_text(
-                            "Restore 29.97fps telecined NTSC film to 23.976fps progressive (-vf fieldmatch,yadif,decimate)",
-                        );
-                        ui.checkbox(state.split_chapters, "🔪 Split by Chapters").on_hover_text(
-                            "Split Play-All / Concert / Anthology titles by chapter markers",
-                        );
-
-                        ui.separator();
-                        render_optional_u32_drag(
-                            ui,
-                            "Ch Start:",
-                            state.start_chapter,
-                            0..=99,
-                            0,
-                            "0 = Start from Chapter 1",
-                        );
-                        render_optional_u32_drag(
-                            ui,
-                            "End:",
-                            state.end_chapter,
-                            0..=99,
-                            0,
-                            "0 = Rip through final chapter",
-                        );
-                    });
-
-                    ui.horizontal(|ui| {
-                        render_optional_u32_drag(
-                            ui,
-                            "Angle:",
-                            state.angle,
-                            1..=9,
-                            1,
-                            "Select multi-angle camera track (1..9)",
-                        );
-
-                        ui.separator();
-                        render_optional_u8_drag(
-                            ui,
-                            "CRF:",
-                            state.custom_crf,
-                            0..=40,
-                            "0 = Use profile default; 16-24 = custom Constant Rate Factor",
-                        );
-
-                        let is_bluray = disc_format.is_bluray();
-                        if render_dvd_only_button(
-                            ui,
-                            egui::Button::new("🎯 Auto-CRF (SSIM)"),
-                            is_bluray,
-                            "DVD-Video only: Auto-CRF probing uses FFmpeg's dvdvideo demuxer.",
-                            "Probe video complexity to calculate optimal CRF for 98% SSIM perceptual quality",
-                        ) {
-                            action = Some(RipTabAction::AutoCrf);
-                        }
-
-                        ui.separator();
-                        if render_dvd_only_button(
-                            ui,
-                            egui::Button::new("🎬 Preview 10s Sample"),
-                            is_bluray,
-                            "DVD-Video only: live 10s preview uses FFmpeg's dvdvideo demuxer.",
-                            "Encode a 10-second sample clip with active filters to verify quality before ripping",
-                        ) {
-                            action = Some(RipTabAction::PreviewClip);
-                        }
-
-                        if ui
-                            .button("➕ Add to Queue")
-                            .on_hover_text("Add this disc to the batch job queue")
-                            .clicked()
-                        {
-                            action = Some(RipTabAction::EnqueueCurrent);
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-            }
         }
     });
 
-    // 5. Execution Controls
+    // 5. Execution Controls (consistent across Simple & Advanced modes)
     ui.horizontal(|ui| {
-        let preflight = validate_rip_preflight(
-            state.input_drive,
-            *state.iso_mode,
-            false,
-            state.film_name,
-            state.out_dir,
-            state.engine,
+        let preflight = validate_rip_preflight_ext(&RipPreflightInput {
+            drive: state.input_drive,
+            is_iso: *state.iso_mode,
+            is_tv: false,
+            title: state.film_name,
+            year: state.film_year,
+            out_dir: state.out_dir,
+            engine: state.engine,
             disc_format,
-            disc_is_encrypted,
-        );
+            is_encrypted: disc_is_encrypted,
+            cached_free_disk_gb: state.cached_free_disk_gb,
+            min_free_gb: state.min_free_gb,
+            start_chapter: *state.start_chapter,
+            end_chapter: *state.end_chapter,
+        });
 
         if !is_busy {
             let can_start = preflight.is_ok();
@@ -640,24 +761,36 @@ pub fn render_rip_tab(
             } else {
                 fmt_style.rip_label
             };
-            let active_color = theme::primary_action_color(disc_format);
-            let start_btn = ui.add_enabled(
+            let disabled_tip = preflight
+                .as_ref()
+                .err()
+                .map(|errs| format!("⚠️ Prerequisites incomplete:\n• {}", errs.join("\n• ")));
+            if render_primary_action_button(
+                ui,
+                btn_text,
                 can_start,
-                egui::Button::new(egui::RichText::new(btn_text).strong().color(if can_start {
-                    active_color
-                } else {
-                    theme::MUTED_TEXT
-                }))
-                .min_size(egui::vec2(170.0, theme::PRIMARY_BTN_SIZE[1])),
-            );
-
-            if let Err(preflight_errors) = preflight {
-                start_btn.on_disabled_hover_text(format!(
-                    "⚠️ Prerequisites incomplete:\n• {}",
-                    preflight_errors.join("\n• ")
-                ));
-            } else if start_btn.clicked() {
+                theme::primary_action_color(disc_format),
+                180.0,
+                Some("Start ripping now (Ctrl+R)"),
+                disabled_tip.as_deref(),
+            ) {
                 action = Some(RipTabAction::StartRip);
+            }
+
+            let queue_btn = ui.add_enabled(
+                can_start,
+                egui::Button::new("➕ Add to Queue")
+                    .min_size(egui::vec2(130.0, theme::PRIMARY_BTN_SIZE[1])),
+            );
+            if can_start {
+                if queue_btn
+                    .on_hover_text("Add this disc to the batch job queue (Ctrl+Q)")
+                    .clicked()
+                {
+                    action = Some(RipTabAction::EnqueueCurrent);
+                }
+            } else if let Some(ref tip) = disabled_tip {
+                queue_btn.on_disabled_hover_text(tip);
             }
         } else if render_cancel_rip_button(
             ui,
@@ -732,9 +865,11 @@ mod tests {
                         input_drive: &mut input_drive,
                         detected_drives: &drives,
                         cached_free_disk_gb: Some(120.0),
+                        min_free_gb: 10,
                         engine: &mut engine,
                         film_name: &mut film_name,
                         film_year: &mut film_year,
+                        recent_searches: &["Inception".to_string()],
                         out_dir: &mut out_dir,
                         recent_out_dirs: &recent_out_dirs,
                         films_dir: "Films",
