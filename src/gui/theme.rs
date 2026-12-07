@@ -56,7 +56,7 @@ pub const SECONDARY_BTN_SIZE: [f32; 2] = [110.0, 24.0];
 /// Default `[width, height]` size in logical pixels for compact icon/utility buttons.
 pub const SMALL_BTN_SIZE: [f32; 2] = [26.0, 22.0];
 
-/// Applies compact spacing tokens to an [`egui::Context`] to minimize excess whitespace across tabs.
+/// Applies compact spacing tokens to an [`eframe::egui::Context`] to minimize excess whitespace across tabs.
 pub fn apply_compact_style(ctx: &eframe::egui::Context) {
     ctx.style_mut(|style| {
         style.spacing.item_spacing = eframe::egui::vec2(6.0, 3.0);
