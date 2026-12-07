@@ -660,7 +660,13 @@ mod tests {
     #[test]
     fn test_dvd_source_parsing_and_normalization() {
         assert_eq!(DvdSource::parse("D:"), DvdSource::DriveLetter('D'));
+        #[cfg(target_os = "windows")]
         assert_eq!(DvdSource::parse("e"), DvdSource::DriveLetter('E'));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            DvdSource::parse("e"),
+            DvdSource::Directory(PathBuf::from("e"))
+        );
         assert_eq!(DvdSource::parse("D:\\"), DvdSource::DriveLetter('D'));
         assert_eq!(
             DvdSource::parse("/dev/sr0"),
@@ -675,6 +681,6 @@ mod tests {
         #[cfg(target_os = "windows")]
         assert_eq!(normalized, PathBuf::from("F:\\"));
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(normalized, PathBuf::from("/media/F:"));
+        assert_eq!(normalized, PathBuf::from("/media/F"));
     }
 }

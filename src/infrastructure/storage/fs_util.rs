@@ -556,10 +556,13 @@ mod tests {
         assert!(ensure_path_contained(dir.path(), Path::new("../escape.mkv")).is_err());
         assert!(ensure_path_contained(dir.path(), Path::new("movie.mkv:secret")).is_err());
         assert!(ensure_path_contained(dir.path(), Path::new(r"\\.\PhysicalDrive0")).is_err());
+        #[cfg(windows)]
         assert!(
             ensure_path_contained(dir.path(), Path::new(r"\\nonexistent-host-xyz\share\a.mkv"))
                 .is_err()
         );
+        #[cfg(not(windows))]
+        assert!(ensure_path_contained(dir.path(), Path::new("/etc/passwd")).is_err());
     }
 
     #[test]

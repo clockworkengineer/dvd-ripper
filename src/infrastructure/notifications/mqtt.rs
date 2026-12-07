@@ -334,10 +334,8 @@ mod tests {
             let mut captured = Vec::new();
             for _ in 0..5 {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 2048];
-                    if let Ok(n) = stream.read(&mut buf) {
-                        captured.extend_from_slice(&buf[..n]);
-                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.read_to_end(&mut captured);
                 }
             }
             captured
@@ -425,10 +423,8 @@ mod tests {
         let server = thread::spawn(move || {
             let mut captured = Vec::new();
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                if let Ok(n) = stream.read(&mut buf) {
-                    captured.extend_from_slice(&buf[..n]);
-                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.read_to_end(&mut captured);
             }
             captured
         });

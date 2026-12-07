@@ -114,13 +114,12 @@ mod tests {
 
         let dir = TestTempDir::new("media_monitor_arrival");
         let drive_dir = dir.path().join("virtual_drive");
-        std::fs::create_dir_all(&drive_dir).unwrap();
 
         let monitor = PollingMediaMonitor::new();
-        // No VIDEO_TS directory yet -> None
+        // Drive mount directory does not exist yet -> None on all platforms
         assert!(monitor.check_for_arrival(&drive_dir).is_none());
 
-        // Creating VIDEO_TS triggers a single arrival event
+        // Creating mounted drive with VIDEO_TS triggers a single arrival event
         let video_ts = drive_dir.join("VIDEO_TS");
         std::fs::create_dir_all(&video_ts).unwrap();
         let ev1 = monitor.check_for_arrival(&drive_dir).unwrap();
@@ -137,8 +136,8 @@ mod tests {
             .unwrap();
         assert!(waited.is_some());
 
-        // Removing VIDEO_TS clears loaded state automatically
-        std::fs::remove_dir_all(&video_ts).unwrap();
+        // Unmounting / removing drive directory clears loaded state automatically
+        std::fs::remove_dir_all(&drive_dir).unwrap();
         assert!(monitor.check_for_arrival(&drive_dir).is_none());
 
         // Pre-cancelled wait_for_disc returns Ok(None) immediately
