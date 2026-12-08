@@ -76,36 +76,44 @@ pub fn is_safe_openable_file_path(path: &Path) -> bool {
     )
 }
 
-/// Opens a directory path in the operating system's native file explorer.
+/// Opens a directory path (or a file's enclosing directory) in the operating system's native file explorer.
 pub fn open_folder_in_explorer(path: &Path) {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().any(|c| c.is_control() || c == '\0')
         || trimmed.contains("://")
-        || !path.is_dir()
     {
         return;
     }
+
+    let target_dir = if path.is_dir() {
+        path
+    } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+        parent
+    } else {
+        return;
+    };
 
     #[cfg(target_os = "windows")]
     {
         let mut cmd = std::process::Command::new(
             crate::infrastructure::system::win32::resolve_system32_tool("explorer.exe"),
         );
-        cmd.arg(path);
+        cmd.arg(target_dir);
         spawn_and_reap(cmd);
     }
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");
-        cmd.arg("--").arg(path);
+        cmd.arg("--").arg(target_dir);
         spawn_and_reap(cmd);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(crate::infrastructure::system::process::sanitize_cli_path_arg(trimmed));
+        let target_str = target_dir.to_string_lossy();
+        cmd.arg(crate::infrastructure::system::process::sanitize_cli_path_arg(&target_str));
         spawn_and_reap(cmd);
     }
 }

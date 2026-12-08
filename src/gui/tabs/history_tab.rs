@@ -47,6 +47,21 @@ fn format_human_duration(secs: f64) -> String {
     }
 }
 
+/// Resolves the existing enclosing directory to open for a history record's `output_path`.
+///
+/// If `output_path` is an existing directory, returns it directly; if it is a file (whether
+/// currently present or deleted) whose parent directory exists, returns that parent directory.
+pub(crate) fn resolve_enclosing_folder(output_path: &str) -> Option<PathBuf> {
+    let p = std::path::Path::new(output_path);
+    if p.is_dir() {
+        Some(p.to_path_buf())
+    } else {
+        p.parent()
+            .filter(|parent| parent.is_dir())
+            .map(std::path::Path::to_path_buf)
+    }
+}
+
 /// Renders the persistent history tab view with optional `Ctrl+F` filter focus and returns any triggered [`HistoryTabAction`].
 pub fn render_history_tab_with_focus(
     ui: &mut egui::Ui,
@@ -177,13 +192,8 @@ pub fn render_history_tab_with_focus(
                             .on_hover_text("Open enclosing folder in file manager")
                             .clicked()
                         {
-                            let p = std::path::Path::new(&rec.output_path);
-                            if p.exists() {
-                                action = Some(HistoryTabAction::OpenFolder(p.to_path_buf()));
-                            } else if let Some(parent) = p.parent()
-                                && parent.exists()
-                            {
-                                action = Some(HistoryTabAction::OpenFolder(parent.to_path_buf()));
+                            if let Some(dir) = resolve_enclosing_folder(&rec.output_path) {
+                                action = Some(HistoryTabAction::OpenFolder(dir));
                             } else {
                                 action =
                                     Some(HistoryTabAction::MissingPath(rec.output_path.clone()));
@@ -242,5 +252,43 @@ mod tests {
                 assert!(render_history_tab(ui, &history, &mut no_match).is_none());
             });
         });
+    }
+
+    #[test]
+    fn test_resolve_enclosing_folder_handles_files_dirs_and_missing_paths() {
+        use crate::domain::ports::testing::TestTempDir;
+
+        let dir = TestTempDir::new("history_open_folder");
+        let movie_dir = dir.path().join("The Matrix (1999)");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        let movie_file = movie_dir.join("The Matrix (1999).mp4");
+        std::fs::write(&movie_file, b"video").unwrap();
+
+        // Existing file -> returns enclosing parent directory (NOT the file itself)
+        assert_eq!(
+            resolve_enclosing_folder(&movie_file.to_string_lossy()),
+            Some(movie_dir.clone())
+        );
+        // Existing directory -> returns directory itself
+        assert_eq!(
+            resolve_enclosing_folder(&movie_dir.to_string_lossy()),
+            Some(movie_dir.clone())
+        );
+        // Deleted file with existing parent -> still returns enclosing parent directory
+        let deleted_file = movie_dir.join("deleted.mp4");
+        assert_eq!(
+            resolve_enclosing_folder(&deleted_file.to_string_lossy()),
+            Some(movie_dir)
+        );
+        // Completely nonexistent tree -> None
+        assert_eq!(
+            resolve_enclosing_folder(
+                &dir.path()
+                    .join("nonexistent_dir")
+                    .join("missing.mp4")
+                    .to_string_lossy()
+            ),
+            None
+        );
     }
 }

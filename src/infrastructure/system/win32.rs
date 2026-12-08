@@ -45,6 +45,12 @@ pub fn resolve_system32_tool(exe_name: &str) -> std::path::PathBuf {
             return full;
         }
     }
+    if exe_name.eq_ignore_ascii_case("explorer.exe") {
+        let full = std::path::PathBuf::from(&sys_root).join("explorer.exe");
+        if full.exists() {
+            return full;
+        }
+    }
     let full = std::path::PathBuf::from(&sys_root)
         .join("System32")
         .join(exe_name);
